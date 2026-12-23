@@ -22,6 +22,9 @@ Mock UI открывается по `http://127.0.0.1:4173`. Он слушает
 ### Реализовано
 
 - Скелет HTTP API с явными setup/listener gates, bootstrap token и короткой сессией в HttpOnly cookie.
+- После mock `beginConnect()` API возвращает `CONNECTING` и запускает независимый `OperationTracker`. Он ограничен интервалом, общим timeout, timeout одного status вызова и максимальным числом опросов; HTTP соединение клиента на него не влияет.
+- `OperationCompletionHandler` переводит операцию в `CONNECTED` при IPv4 или `RECOVERY` при ошибке/timeout. Обработанный terminal result дедуплицируется; GET status handler не запускает.
+- Интеграционные тесты могут явно открыть `allowMockConnectForTests`; настройка принимается только с `MockNetworkManagerAdapter`. В `npm run dev:mock` она выключена, `radioGate` во всех текущих командах остаётся выключенным.
 - Только один активный bootstrap token: повторный GET выдаёт новый и инвалидирует прежний. Каждый token действует до 10 минут и обменивается ровно один раз; повторный POST после принятого обмена возвращает 401. Если ответ GET/POST потерян, клиент запрашивает новый bootstrap и начинает сессию заново. Token не включается в URL или localStorage.
 - GET статуса операции только читает её. Отдельный `OperationCompletionHandler` переводит `CONNECTING` в `CONNECTED` только с IPv4 или в `RECOVERY` при ошибке; повторная обработка терминального результата идемпотентна и rollback не вызывает.
 - Rollback вынесен в отдельный POST с закрытым по умолчанию radio gate. Mock-test gate принимает только `MockNetworkManagerAdapter`; с другим адаптером конфигурация сервера отклоняется.

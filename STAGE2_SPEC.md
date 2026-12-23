@@ -107,6 +107,8 @@ miroli-device-setup-service/
 6. `CONNECTED` — NetworkManager сообщает activated и присутствует IPv4; завершить операцию, AP выключается в будущей разрешённой радиореализации.
 7. `RECOVERY` — ошибка нового соединения; вернуть AP, повторно открыть setup API и дать пользователю безопасно повторить ввод.
 
+После `beginConnect()` отдельный ограниченный `OperationTracker` отслеживает результат независимо от HTTP клиента: заданный интервал, общий timeout, timeout чтения статуса и максимальное число опросов. Терминальный результат передаётся `OperationCompletionHandler` ровно один раз; timeout/ошибка чтения переводят операцию в `RECOVERY`. GET status остаётся read-only и не запускает этот handler.
+
 Потеря интернета на уже настроенном устройстве не переводит его в `SETUP_STARTING`. Ошибки scan/NetworkManager не должны оставлять сервис в бесконечном `CONNECTING`. Результат операции не содержит пароль.
 
 На перезагрузке временное состояние операции сбрасывается. Сервис не должен стартовать AP из-за одного факта отсутствия интернета. После некорректного прерывания допускается восстановление в normal mode при работающем профиле; вход в setup mode — только по определённому provisioning состоянию/явному действию.
@@ -132,7 +134,7 @@ Token: 32 bytes OS CSPRNG, память процесса, TTL до 10 минут
 
 GET состояния операции остаётся read-only. Отдельный `OperationCompletionHandler` обрабатывает терминальный результат: `CONNECTING` → `CONNECTED` только при успешном состоянии и IPv4; ошибка или отсутствие IPv4 переводит в `RECOVERY`. Повторный вызов для уже обработанного operation ID идемпотентен и не вызывает rollback.
 
-Пока live radio gate выключен, endpoint подключения не должен доходить до mutation helper: возвращать понятный `423 radio_mutations_disabled`. Unit/mock integration могут включать test-only mock gate, но не реальную активацию профиля.
+Пока live radio gate выключен, endpoint подключения не должен доходить до mutation helper: возвращать понятный `423 radio_mutations_disabled`. Unit/mock integration могут включать `allowMockConnectForTests` только с `MockNetworkManagerAdapter`; это разрешение не включает radio gate и не может быть использовано с иным адаптером.
 
 SSID и пароль ограничить размером/валидным UTF-8 по возможностям Wi-Fi/NetworkManager. Пароль принимать только в POST body. Ограничить число попыток, body size и параллельные connect операции. Ошибки наружу нормализовать (например, `wrong_password`, `network_not_found`, `network_manager_unavailable`), не возвращать вывод D-Bus/NetworkManager.
 
@@ -176,6 +178,7 @@ SSID и пароль ограничить размером/валидным UTF-
 - Unit: валидация SSID/password, token TTL/одноразовость, state transitions, error normalization, отсутствие секрета в сериализованных ответах и логах.
 - Helper protocol: принимаются только allowlisted операции и поля, отвергаются oversized/invalid frames, unknown operation и arbitrary command payload.
 - Mock integration: scan success/failure, NM unavailable, wrong password, network disappears, activation without IPv4, successful activation, helper restart и rollback.
+- Operation lifecycle: POST connect → CONNECTING → CONNECTED/RECOVERY через отдельный ограниченный tracker, timeout и повторное уведомление без повторного перехода.
 - HTTP: listener gated by setup mode, body-only credentials, no-store, CORS off, Host/Origin validation, session expiry, rate limit.
 - UI: viewport/mobile states для scan, connecting, failure, success/connection lost; никакой runtime зависимости от интернета.
 - Service files: system user, socket permissions, restart policy и hardening можно статически проверить; установка на рабочий Pi — отдельный deploy activity.

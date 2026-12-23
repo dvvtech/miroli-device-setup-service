@@ -21,6 +21,7 @@ export class MockNetworkManagerAdapter extends NetworkManagerAdapter {
   #scenario;
   #operations = new Map();
   #rollbackCount = 0;
+  #operationStatusReadCount = 0;
 
   constructor({ scenario = "success" } = {}) {
     super();
@@ -39,6 +40,10 @@ export class MockNetworkManagerAdapter extends NetworkManagerAdapter {
 
   get rollbackCount() {
     return this.#rollbackCount;
+  }
+
+  get operationStatusReadCount() {
+    return this.#operationStatusReadCount;
   }
 
   async getStatus() {
@@ -85,32 +90,45 @@ export class MockNetworkManagerAdapter extends NetworkManagerAdapter {
     }
 
     const id = randomUUID();
+    this.#operations.set(id, { id, ssid, state: "connecting", scenario: this.#scenario });
+    return { operationId: id, state: "connecting" };
+  }
+
+  async completeOperation(operationId) {
+    const operation = this.#operations.get(operationId);
+    if (!operation) throw new MockNetworkError("operation_not_found");
+    if (operation.state !== "connecting") return this.#publicOperation(operation);
+
     const resultByScenario = {
       success: { state: "connected", ipv4Address: "192.0.2.25" },
       "scan-error": { state: "failed", error: "network_manager_unavailable" },
       "network-manager-unavailable": { state: "failed", error: "network_manager_unavailable" },
       "wrong-password": { state: "failed", error: "wrong_password" },
       "network-unavailable": { state: "failed", error: "network_not_found" },
-      "ipv4-missing": { state: "failed", error: "ipv4_not_obtained" },
+      "ipv4-missing": { state: "connected" },
       "connect-error-rollback": { state: "failed", error: "connection_failed" },
     };
-
-    this.#operations.set(id, { id, ssid, ...resultByScenario[this.#scenario] });
-    return { operationId: id, state: "connecting" };
+    Object.assign(operation, resultByScenario[operation.scenario]);
+    return this.#publicOperation(operation);
   }
 
   async getOperationStatus(operationId) {
+    this.#operationStatusReadCount += 1;
     const operation = this.#operations.get(operationId);
     if (!operation) {
       throw new MockNetworkError("operation_not_found");
     }
-    const { id, state, ipv4Address, error } = operation;
-    return { id, state, ...(ipv4Address ? { ipv4Address } : {}), ...(error ? { error } : {}) };
+    return this.#publicOperation(operation);
   }
 
   async rollback(operationId) {
     this.#rollbackCount += 1;
     return { operationId, restored: true };
+  }
+
+  #publicOperation(operation) {
+    const { id, state, ipv4Address, error } = operation;
+    return { id, state, ...(ipv4Address ? { ipv4Address } : {}), ...(error ? { error } : {}) };
   }
 }
 

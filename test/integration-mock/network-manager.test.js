@@ -19,24 +19,34 @@ test("mock adapter reproduces scan and availability errors", async () => {
   assert.deepEqual(await new MockNetworkManagerAdapter({ scenario: "network-unavailable" }).scanWifi(), []);
 });
 
-test("mock adapter models wrong password, missing IPv4 and rollback", async () => {
+test("mock adapter models connection errors and rollback", async () => {
   for (const [scenario, expectedError] of [
     ["wrong-password", "wrong_password"],
     ["network-unavailable", "network_not_found"],
-    ["ipv4-missing", "ipv4_not_obtained"],
     ["connect-error-rollback", "connection_failed"],
   ]) {
     const adapter = new MockNetworkManagerAdapter({ scenario });
     const { operationId } = await adapter.beginConnect({ ssid: "Example-Home", password: "synthetic-test-secret" });
+    await adapter.completeOperation(operationId);
     assert.equal((await adapter.getOperationStatus(operationId)).error, expectedError);
     await adapter.rollback(operationId);
     assert.equal(adapter.rollbackCount, 1);
   }
 });
 
+test("mock adapter can report an activated connection without IPv4", async () => {
+  const adapter = new MockNetworkManagerAdapter({ scenario: "ipv4-missing" });
+  const { operationId } = await adapter.beginConnect({ ssid: "Example-Home", password: "synthetic-test-secret" });
+  await adapter.completeOperation(operationId);
+  const status = await adapter.getOperationStatus(operationId);
+  assert.equal(status.state, "connected");
+  assert.equal(status.ipv4Address, undefined);
+});
+
 test("mock adapter reports a successful connection only with an IPv4 address", async () => {
   const adapter = new MockNetworkManagerAdapter({ scenario: "success" });
   const { operationId } = await adapter.beginConnect({ ssid: "Example-Home", password: "synthetic-test-secret" });
+  await adapter.completeOperation(operationId);
   const status = await adapter.getOperationStatus(operationId);
   assert.equal(status.state, "connected");
   assert.match(status.ipv4Address, /^192\.0\.2\./u);

@@ -7,6 +7,7 @@ const SAFE_COMPLETION_ERRORS = new Set([
   "ipv4_not_obtained",
   "connection_failed",
   "operation_not_found",
+  "operation_timeout",
 ]);
 
 export class OperationCompletionHandler {
@@ -24,13 +25,19 @@ export class OperationCompletionHandler {
   }
 
   async process(operationId) {
-    if (typeof operationId !== "string" || !/^[a-zA-Z0-9-]{1,64}$/u.test(operationId)) {
-      throw new TypeError("operationId is invalid");
-    }
+    return this.#processUsing(operationId, () => this.#adapter.getOperationStatus(operationId));
+  }
+
+  async processStatus(operationId, status) {
+    return this.#processUsing(operationId, async () => status);
+  }
+
+  async #processUsing(operationId, readStatus) {
+    validateOperationId(operationId);
     if (this.#processed.has(operationId)) return { ...this.#processed.get(operationId), alreadyProcessed: true };
     if (this.#inFlight.has(operationId)) return this.#inFlight.get(operationId);
 
-    const pending = this.#processOnce(operationId);
+    const pending = this.#processOnce(operationId, readStatus);
     this.#inFlight.set(operationId, pending);
     try {
       return await pending;
@@ -39,10 +46,19 @@ export class OperationCompletionHandler {
     }
   }
 
-  async #processOnce(operationId) {
+  fail(operationId, error = "connection_failed") {
+    if (typeof operationId !== "string" || !/^[a-zA-Z0-9-]{1,64}$/u.test(operationId)) {
+      throw new TypeError("operationId is invalid");
+    }
+    if (this.#processed.has(operationId)) return { ...this.#processed.get(operationId), alreadyProcessed: true };
+    const safeError = SAFE_COMPLETION_ERRORS.has(error) ? error : "connection_failed";
+    return this.#complete(operationId, { state: "failed", error: safeError });
+  }
+
+  async #processOnce(operationId, readStatus) {
     let operation;
     try {
-      operation = await this.#adapter.getOperationStatus(operationId);
+      operation = await readStatus();
     } catch (error) {
       const code = SAFE_COMPLETION_ERRORS.has(error?.code) ? error.code : "connection_failed";
       return this.#complete(operationId, { state: "failed", error: code });
@@ -75,5 +91,11 @@ export class OperationCompletionHandler {
       this.#processed.delete(this.#processed.keys().next().value);
     }
     return result;
+  }
+}
+
+function validateOperationId(operationId) {
+  if (typeof operationId !== "string" || !/^[a-zA-Z0-9-]{1,64}$/u.test(operationId)) {
+    throw new TypeError("operationId is invalid");
   }
 }

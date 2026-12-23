@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { MockNetworkManagerAdapter } from "../../src/network/mock-network-manager-adapter.js";
 import { OperationCompletionHandler } from "../../src/setup/operation-completion-handler.js";
+import { OperationTracker } from "../../src/setup/operation-tracker.js";
 import { SetupStateMachine } from "../../src/setup/state-machine.js";
 
 class CountingMockAdapter extends MockNetworkManagerAdapter {
@@ -16,6 +17,7 @@ class CountingMockAdapter extends MockNetworkManagerAdapter {
 async function beginScenario(scenario) {
   const adapter = new CountingMockAdapter({ scenario });
   const { operationId } = await adapter.beginConnect({ ssid: "Example-Home", password: "synthetic-test-secret" });
+  await adapter.completeOperation(operationId);
   const stateMachine = new SetupStateMachine({ initialState: "CONNECTING" });
   const handler = new OperationCompletionHandler({ adapter, stateMachine });
   return { adapter, operationId, stateMachine, handler };
@@ -78,5 +80,26 @@ test("non-terminal status is not processed or transitioned", async () => {
   const result = await handler.process("pending-1");
   assert.equal(result.processed, false);
   assert.equal(stateMachine.state, "CONNECTING");
+  assert.equal(adapter.rollbackCount, 0);
+});
+
+test("a hung status read is bounded and moves the operation to RECOVERY", async () => {
+  const adapter = new MockNetworkManagerAdapter();
+  const { operationId } = await adapter.beginConnect({ ssid: "Example-Home", password: "synthetic-test-secret" });
+  adapter.getOperationStatus = () => new Promise(() => {});
+  const stateMachine = new SetupStateMachine({ initialState: "CONNECTING" });
+  const completionHandler = new OperationCompletionHandler({ adapter, stateMachine });
+  const tracker = new OperationTracker({
+    adapter,
+    completionHandler,
+    pollIntervalMs: 1,
+    timeoutMs: 100,
+    statusCallTimeoutMs: 10,
+    maxPolls: 20,
+  });
+
+  const result = await tracker.start(operationId);
+  assert.equal(result.error, "operation_timeout");
+  assert.equal(stateMachine.state, "RECOVERY");
   assert.equal(adapter.rollbackCount, 0);
 });

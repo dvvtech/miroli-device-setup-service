@@ -4,6 +4,7 @@ import { HelperProtocolError } from "../../helper/protocol/helper-protocol.js";
 import { MockNetworkError, MockNetworkManagerAdapter } from "../network/mock-network-manager-adapter.js";
 import { SetupStateTransitionError } from "../setup/state-machine.js";
 import { OperationCompletionHandler } from "../setup/operation-completion-handler.js";
+import { OperationTracker } from "../setup/operation-tracker.js";
 import { validateWifiCredentials } from "../setup/wifi-credentials.js";
 import { ListenerBindingPolicy } from "./listener-binding.js";
 import { RequestRateLimiter } from "./request-rate-limiter.js";
@@ -23,6 +24,7 @@ const SAFE_ERRORS = new Set([
   "connection_failed",
   "operation_not_found",
   "operation_in_progress",
+  "operation_timeout",
   "radio_mutations_disabled",
   "setup_mode_disabled",
   "session_required",
@@ -38,6 +40,7 @@ export function createSetupServer({
   listenerGate = false,
   setupMode = false,
   radioGate = false,
+  allowMockConnectForTests = false,
   allowMockRollbackForTests = false,
   host = "192.168.4.1",
   port = 80,
@@ -46,18 +49,20 @@ export function createSetupServer({
   now = () => Date.now(),
   logger = null,
   rateLimiter = new RequestRateLimiter({ now }),
+  operationTrackerOptions = {},
 } = {}) {
   if (!adapter || !sessions || !stateMachine) {
     throw new TypeError("adapter, sessions and stateMachine are required");
   }
-  if (allowMockRollbackForTests && !(adapter instanceof MockNetworkManagerAdapter)) {
-    throw new SetupServerConfigurationError("Mock rollback permission requires MockNetworkManagerAdapter");
+  if ((allowMockConnectForTests || allowMockRollbackForTests) && !(adapter instanceof MockNetworkManagerAdapter)) {
+    throw new SetupServerConfigurationError("Mock mutation permissions require MockNetworkManagerAdapter");
   }
 
   let gate = listenerGate;
   let setupEnabled = setupMode;
   const bindingPolicy = new ListenerBindingPolicy({ apAddress: host, loopbackTestHost });
   const completionHandler = new OperationCompletionHandler({ adapter, stateMachine });
+  const operationTracker = new OperationTracker({ ...operationTrackerOptions, adapter, completionHandler, now });
   const server = createServer((request, response) => {
     void handleRequest(request, response).catch(() => {
       request.resume();
@@ -161,7 +166,7 @@ export function createSetupServer({
         sendJson(response, 429, { error: "rate_limited" });
         return;
       }
-      if (!radioGate) {
+      if (!radioGate && !allowMockConnectForTests) {
         request.resume();
         sendJson(response, 423, { error: "radio_mutations_disabled" });
         return;
@@ -178,6 +183,7 @@ export function createSetupServer({
         stateMachine.transition("CONNECT_REQUESTED");
         const operation = await adapter.beginConnect(credentials);
         stateMachine.transition("CONNECTING");
+        void operationTracker.start(operation.operationId).catch(() => {});
         sendJson(response, 202, { operationId: operation.operationId, state: "connecting" });
       } catch (error) {
         transitionIfAllowed(stateMachine, "RECOVERY");
@@ -194,7 +200,8 @@ export function createSetupServer({
         return sendJson(response, 429, { error: "rate_limited" });
       }
       try {
-        const operation = await adapter.getOperationStatus(operationMatch[1]);
+        const operation = operationTracker.getCompletedResult(operationMatch[1])
+          ?? await adapter.getOperationStatus(operationMatch[1]);
         sendJson(response, 200, safeOperation(operation));
       } catch (error) {
         sendSafeError(response, 404, normalizeError(error));
@@ -244,6 +251,9 @@ export function createSetupServer({
     },
     processOperationCompletion(operationId) {
       return completionHandler.process(operationId);
+    },
+    waitForOperationTracking(operationId) {
+      return operationTracker.waitFor(operationId);
     },
     setSetupMode(value) {
       setupEnabled = Boolean(value);
@@ -378,7 +388,7 @@ function safeNetwork(network) {
 
 function safeOperation(operation) {
   return {
-    operationId: operation.id,
+    operationId: operation.id ?? operation.operationId,
     state: operation.state,
     ...(operation.ipv4Address ? { ipv4Address: operation.ipv4Address } : {}),
     ...(operation.error ? { error: SAFE_ERRORS.has(operation.error) ? operation.error : "operation_failed" } : {}),
