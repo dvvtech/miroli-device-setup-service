@@ -23,6 +23,7 @@ const SAFE_ERROR_CODES = new Set([
   "operation_not_found",
   "operation_in_progress",
   "radio_mutations_disabled",
+  "helper_unavailable",
   "unknown_operation",
 ]);
 
@@ -124,6 +125,65 @@ export function serializeHelperMessage(message) {
     throw new HelperProtocolError("frame_too_large", "Helper frame exceeds the configured limit");
   }
   return frame;
+}
+
+// Stage 2.2.1 wire format. Legacy helpers above remain available to the existing
+// in-process mock tests; socket traffic uses requestId exclusively.
+export function parseHelperRequest(payload) {
+  const buffer = Buffer.isBuffer(payload) ? payload : Buffer.from(String(payload), "utf8");
+  if (buffer.length === 0) throw new HelperProtocolError("invalid_request", "Helper request is empty");
+  if (buffer.length > MAX_HELPER_FRAME_BYTES) throw new HelperProtocolError("frame_too_large", "Helper frame exceeds the configured limit");
+  let text;
+  try { text = new TextDecoder("utf-8", { fatal: true }).decode(buffer); }
+  catch { throw new HelperProtocolError("invalid_request", "Helper request is not valid UTF-8"); }
+  let raw;
+  try { raw = JSON.parse(text); } catch { throw new HelperProtocolError("invalid_json", "Helper frame is not valid JSON"); }
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)
+      || Object.keys(raw).sort().join(",") !== "operation,payload,requestId,version") {
+    throw new HelperProtocolError("invalid_request", "Helper request has an invalid structure");
+  }
+  const parsed = parseHelperFrame(Buffer.from(JSON.stringify({ version: raw.version, id: raw.requestId, operation: raw.operation, payload: raw.payload }), "utf8"));
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu.test(parsed.id)) {
+    throw new HelperProtocolError("invalid_request", "Helper request id must be a UUID");
+  }
+  return { version: parsed.version, requestId: parsed.id, operation: parsed.operation, payload: parsed.payload };
+}
+
+export function encodeHelperRequest({ requestId, operation, payload = {} }) {
+  const json = Buffer.from(JSON.stringify({ version: HELPER_PROTOCOL_VERSION, requestId, operation, payload }), "utf8");
+  parseHelperRequest(json);
+  return json;
+}
+
+export function encodeHelperResponse({ requestId, result, error }) {
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu.test(requestId ?? "")) {
+    throw new HelperProtocolError("invalid_response", "Helper response id is invalid");
+  }
+  if (!error) assertResponseHasNoSecretFields(result);
+  const response = error
+    ? { version: HELPER_PROTOCOL_VERSION, requestId, ok: false, error: { code: SAFE_ERROR_CODES.has(error) ? error : "operation_failed" } }
+    : { version: HELPER_PROTOCOL_VERSION, requestId, ok: true, result: result ?? null };
+  return Buffer.from(JSON.stringify(response), "utf8");
+}
+
+export function parseHelperResponse(payload, expectedRequestId) {
+  let response;
+  try { response = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(payload)); }
+  catch { throw new HelperProtocolError("invalid_response", "Helper response is malformed"); }
+  if (!response || typeof response !== "object" || Array.isArray(response)
+      || response.version !== HELPER_PROTOCOL_VERSION || response.requestId !== expectedRequestId
+      || typeof response.ok !== "boolean") throw new HelperProtocolError("invalid_response", "Helper response structure is invalid");
+  const expected = response.ok ? ["ok", "requestId", "result", "version"] : ["error", "ok", "requestId", "version"];
+  if (Object.keys(response).sort().join(",") !== expected.sort().join(",")) throw new HelperProtocolError("invalid_response", "Helper response contains unsupported fields");
+  if (response.ok) {
+    assertResponseHasNoSecretFields(response.result);
+    return response.result;
+  }
+  if (!response.error || typeof response.error !== "object" || Array.isArray(response.error)
+      || Object.keys(response.error).join(",") !== "code" || !SAFE_ERROR_CODES.has(response.error.code)) {
+    throw new HelperProtocolError("invalid_response", "Helper error response is invalid");
+  }
+  throw new HelperProtocolError(response.error.code, "Helper operation failed");
 }
 
 export function serializeHelperResponse({ id, result, error }) {

@@ -10,6 +10,7 @@
   "scripts": {
     "start": "node src/server/main.js",
     "dev:mock": "node src/server/mock-main.js",
-    "test": "node --test"
+    "test": "node --test",
+    "test:integration-helper": "node --test test/integration-helper"
   }
 }

@@ -211,3 +211,13 @@ SSID и пароль ограничить размером/валидным UTF-
 ## 15. Вне объёма Stage 2
 
 Серийный генератор/печать QR-наклейки, облачный backend, учётная запись, SignalR, удалённое управление, назначение GPIO без схемы, изменение Netplan, изменение MagicMirror и тест реального переключения Wi-Fi на Raspberry Pi.
+
+## Stage 2.2.1: Helper protocol и Unix socket transport
+
+Реализован транспорт между независимыми непривилегированными Node.js процессами. Wire framing: 4-byte unsigned big-endian payload length и один UTF-8 JSON объект, размер 1–16 KiB. Запрос содержит ровно `version`, UUID `requestId`, allowlisted `operation` и object `payload`; ответ содержит `version`, тот же `requestId`, boolean `ok` и ровно `result` либо `error: { code }`. Неизвестные поля и версии отклоняются. Helper хранит до 2048 последних request IDs и отклоняет повторные IDs.
+
+Helper ограничивает одновременно подключённых клиентов и очередь запросов, закрывает malformed/idle соединения и поддерживает graceful shutdown. `UnixSocketNetworkManagerAdapter` доступен при `MIROLI_NETWORK_ADAPTER=unix-socket`; mock остаётся режимом по умолчанию. Запросы не повторяются после отправки. Отказ transport нормализуется в `helper_unavailable`.
+
+Все изменяющие операции ограничены mock adapter; rollback дополнительно требует отдельного тестового разрешения. Встроенный Node.js API не предоставляет peer UID credentials для Unix sockets, поэтому базовый verifier явно помечен как неподдерживаемый и допускает замену внедряемой реализацией. Реальный UID verifier и NetworkManager D-Bus adapter остаются production prerequisites.
+
+Текущая автоматическая проверка `npm test` работает на Windows; Unix socket integration suite предназначен для Linux/WSL и пропускается на Windows. Эта стадия не требует установки или подключения к Raspberry Pi.

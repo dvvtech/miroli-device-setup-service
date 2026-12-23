@@ -6,7 +6,7 @@
 
 Исследовательские Stage 1 и 1.1 завершены. Stage 2.1: создан архитектурный каркас с mock-компонентами и тестами по [ТЗ Stage 2](STAGE2_SPEC.md). У каждого серийного зеркала будет собственный заводской Wi-Fi QR и уникальный пароль setup AP; облако их не получает. Для тестового Pi допускаются временные параметры. Текущий AP и домашнее Wi-Fi подключение не менялись.
 
-Stage 2 можно реализовывать и тестировать на mock NetworkManager и read-only операциях. Не активировать AP на `wlan0` и не переключать действующее Wi-Fi автоматически. Реальную радиопроверку выполнять отдельным согласуемым этапом.
+Stage 2.2.1 добавляет локальный Unix socket transport и отдельный mock helper процесс. Реальные сетевые операции по-прежнему запрещены; helper не запускается от root и не подключён к NetworkManager.
 
 ## Stage 2.1: локальная разработка
 
@@ -30,16 +30,37 @@ Mock UI открывается по `http://127.0.0.1:4173`. Он слушает
 - Rollback вынесен в отдельный POST с закрытым по умолчанию radio gate. Mock-test gate принимает только `MockNetworkManagerAdapter`; с другим адаптером конфигурация сервера отклоняется.
 - Интерфейс `NetworkManagerAdapter`, mock-адаптер, типизированная state machine и Wi-Fi credential validation.
 - Allowlist/валидация helper-протокола с лимитом 16 KiB, нормализованными ошибками и mock helper.
+- Stage 2.2.1: length-prefixed Unix socket transport, helper/client, адаптер NetworkManager и отдельный mock helper процесс. Выбор задаёт `MIROLI_NETWORK_ADAPTER=mock|unix-socket`; по умолчанию `mock`. Для socket режима задайте `MIROLI_HELPER_SOCKET`.
 - Мобильная offline-страница: сети, refresh, пароль, состояния подключения и понятные ошибки.
 - In-memory rate limiting для bootstrap/session/scan/connect/operation запросов.
 - Unit и mock integration тесты на gate, токены, переходы, валидацию, протокол, mock-сценарии и утечки секретов.
 
 ### Пока не реализовано
 
-- Реальный NetworkManager/D-Bus adapter, Unix socket transport и привилегированный helper-процесс.
+- Реальный NetworkManager/D-Bus adapter и production peer UID verifier. Node.js `net` не предоставляет SO_PEERCRED; текущий сервер явно сообщает verifier как неподдерживаемый и предоставляет внедряемый verifier интерфейс.
 - Создание/активация реальных профилей, AP, DHCP на Raspberry Pi и переключение домашнего Wi-Fi.
 - Установка системного пользователя, готовые systemd unit-файлы, live deployment, production QR/наклейка.
 - Реальная проверка AP-интерфейса/адреса listener и тестирование лимитов под нагрузкой.
+
+## Stage 2.2.1: Helper protocol и Unix socket
+
+Web/API и helper запускаются отдельными процессами и общаются по Unix Domain Socket. Запросы и ответы используют JSON в UTF-8, предварённый 4-байтовой unsigned big-endian длиной payload. Payload от 1 до 16 KiB содержит ровно один JSON объект. Поддерживаются последовательные frames; malformed UTF-8/JSON, неизвестная версия, операция, поля и oversized frames отклоняются. Каждый запрос имеет UUID `requestId`; повтор ID отклоняется в пределах окна последних 2048 запросов helper.
+
+Операции: `get-status`, `scan-wifi`, `ensure-setup-profile`, `begin-connect`, `operation-status`, `rollback`. Изменяющие операции работают только с mock adapter; `rollback` также требует отдельного `MIROLI_ALLOW_MOCK_ROLLBACK=1`. Автоматического fallback на mock нет. Socket client ограничивает подключения/ожидание и превращает отказ helper в `helper_unavailable`; отправленная операция автоматически не повторяется.
+
+Запуск mock helper локально (Linux):
+
+```sh
+MIROLI_HELPER_SOCKET=/tmp/miroli-helper.sock node helper/service/helper-entry.js
+```
+
+Запуск transport integration tests на Linux:
+
+```sh
+node --test test/integration-helper
+```
+
+Unit tests запускаются через `npm test` и работают на Windows. Unix socket integration tests пропускаются на Windows, поскольку Windows named pipes не являются Unix sockets. На Linux выполняются независимые helper/client процессы. UID peer credential проверка пока не поддерживается встроенным Node.js API и явно отключена; для production Linux helper понадобится системный verifier.
 
 ## Результаты Stage 1
 
