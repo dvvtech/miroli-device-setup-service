@@ -124,11 +124,13 @@ Listener существует только на AP во время setup mode. �
 | `GET /api/v1/wifi/networks` | Возвращает актуальный список доступных сетей |
 | `POST /api/v1/wifi/connect` | Принимает `{ssid,password}` в JSON body; возвращает `202` и operation ID, пароль никогда не возвращает |
 | `GET /api/v1/operations/{id}` | Возвращает состояние/нормализованную ошибку операции |
-| `POST /api/v1/operations/{id}/rollback` | Отдельная изменяющая операция, разрешается только при radio gate либо явном mock-test разрешении |
+| `POST /api/v1/operations/{id}/rollback` | Отдельная изменяющая операция, разрешается только при radio gate либо явном mock-test разрешении с `MockNetworkManagerAdapter` |
 
 Token: 32 bytes OS CSPRNG, память процесса, TTL до 10 минут, одноразовый обмен; не в URL, QR, localStorage или логах. Session cookie короткоживущая, `HttpOnly`, `SameSite=Strict`, без доступа JS к cookie; `Secure` нельзя выставить при выбранном HTTP. Проверять Host/Origin, отклонять cross-origin запросы, не включать CORS.
 
 Хранится только один активный bootstrap token. Повторный GET выдаёт новый token и инвалидирует предыдущий. Потеря ответа GET восстанавливается новым GET; потеря ответа `POST /session` требует нового bootstrap, поскольку прежний token уже потреблён. Повторная отправка потреблённого token получает 401. GET состояния операции не вызывает rollback; rollback доступен отдельным POST за radio gate.
+
+GET состояния операции остаётся read-only. Отдельный `OperationCompletionHandler` обрабатывает терминальный результат: `CONNECTING` → `CONNECTED` только при успешном состоянии и IPv4; ошибка или отсутствие IPv4 переводит в `RECOVERY`. Повторный вызов для уже обработанного operation ID идемпотентен и не вызывает rollback.
 
 Пока live radio gate выключен, endpoint подключения не должен доходить до mutation helper: возвращать понятный `423 radio_mutations_disabled`. Unit/mock integration могут включать test-only mock gate, но не реальную активацию профиля.
 

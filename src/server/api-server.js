@@ -1,9 +1,9 @@
 import { createServer } from "node:http";
 import { readFile } from "node:fs/promises";
-import { fileURLToPath } from "node:url";
 import { HelperProtocolError } from "../../helper/protocol/helper-protocol.js";
-import { MockNetworkError } from "../network/mock-network-manager-adapter.js";
+import { MockNetworkError, MockNetworkManagerAdapter } from "../network/mock-network-manager-adapter.js";
 import { SetupStateTransitionError } from "../setup/state-machine.js";
+import { OperationCompletionHandler } from "../setup/operation-completion-handler.js";
 import { validateWifiCredentials } from "../setup/wifi-credentials.js";
 import { ListenerBindingPolicy } from "./listener-binding.js";
 import { RequestRateLimiter } from "./request-rate-limiter.js";
@@ -50,10 +50,14 @@ export function createSetupServer({
   if (!adapter || !sessions || !stateMachine) {
     throw new TypeError("adapter, sessions and stateMachine are required");
   }
+  if (allowMockRollbackForTests && !(adapter instanceof MockNetworkManagerAdapter)) {
+    throw new SetupServerConfigurationError("Mock rollback permission requires MockNetworkManagerAdapter");
+  }
 
   let gate = listenerGate;
   let setupEnabled = setupMode;
   const bindingPolicy = new ListenerBindingPolicy({ apAddress: host, loopbackTestHost });
+  const completionHandler = new OperationCompletionHandler({ adapter, stateMachine });
   const server = createServer((request, response) => {
     void handleRequest(request, response).catch(() => {
       request.resume();
@@ -238,6 +242,9 @@ export function createSetupServer({
     get listening() {
       return server.listening;
     },
+    processOperationCompletion(operationId) {
+      return completionHandler.process(operationId);
+    },
     setSetupMode(value) {
       setupEnabled = Boolean(value);
       if (!setupEnabled && server.listening) return this.stopListener();
@@ -277,6 +284,14 @@ export class ListenerGateError extends Error {
     super("HTTP listener requires an explicit listener gate and active setup mode");
     this.name = "ListenerGateError";
     this.code = "listener_gate_closed";
+  }
+}
+
+export class SetupServerConfigurationError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = "SetupServerConfigurationError";
+    this.code = "invalid_server_configuration";
   }
 }
 

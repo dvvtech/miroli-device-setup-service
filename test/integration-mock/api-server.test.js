@@ -2,14 +2,17 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createSetupServer } from "../../src/server/api-server.js";
 import { MockNetworkManagerAdapter } from "../../src/network/mock-network-manager-adapter.js";
+import { NetworkManagerAdapter } from "../../src/network/network-manager-adapter.js";
 import { SetupSessionManager } from "../../src/setup/session-manager.js";
 import { SetupStateMachine } from "../../src/setup/state-machine.js";
+import { SetupServerConfigurationError } from "../../src/server/api-server.js";
 
-async function createRunningServer({ listenerGate = true, setupMode = true, radioGate = false, allowMockRollbackForTests = false, adapter = new MockNetworkManagerAdapter(), logger = null } = {}) {
+async function createRunningServer({ listenerGate = true, setupMode = true, initialState, radioGate = false, allowMockRollbackForTests = false, adapter = new MockNetworkManagerAdapter(), logger = null } = {}) {
+  const stateMachine = new SetupStateMachine({ initialState: initialState ?? (setupMode ? "SETUP_READY" : "NORMAL") });
   const instance = createSetupServer({
     adapter,
     sessions: new SetupSessionManager(),
-    stateMachine: new SetupStateMachine({ initialState: setupMode ? "SETUP_READY" : "NORMAL" }),
+    stateMachine,
     listenerGate,
     setupMode,
     radioGate,
@@ -21,7 +24,7 @@ async function createRunningServer({ listenerGate = true, setupMode = true, radi
     logger,
   });
   const address = await instance.startListener({ bindPort: 0 });
-  return { instance, baseUrl: `http://127.0.0.1:${address.port}` };
+  return { instance, stateMachine, baseUrl: `http://127.0.0.1:${address.port}` };
 }
 
 async function authenticate(baseUrl) {
@@ -44,6 +47,19 @@ test("listener stays closed without explicit gate and setup mode", async () => {
   });
   await assert.rejects(instance.startListener(), { code: "listener_gate_closed" });
   assert.equal(instance.listening, false);
+});
+
+test("mock rollback permission rejects non-mock adapters", () => {
+  assert.throws(() => createSetupServer({
+    adapter: new NetworkManagerAdapter(),
+    sessions: new SetupSessionManager(),
+    stateMachine: new SetupStateMachine(),
+    allowMockRollbackForTests: true,
+  }), (error) => {
+    assert.ok(error instanceof SetupServerConfigurationError);
+    assert.equal(error.code, "invalid_server_configuration");
+    return true;
+  });
 });
 
 test("API bootstraps a one-use session and returns no-store local data", async (t) => {
@@ -156,16 +172,19 @@ test("listener stops when setup mode is disabled", async (t) => {
 test("GET operation status never triggers rollback, even for a failed operation", async (t) => {
   const adapter = new MockNetworkManagerAdapter({ scenario: "wrong-password" });
   const { operationId } = await adapter.beginConnect({ ssid: "Example-Home", password: "synthetic-test-secret" });
-  const { instance, baseUrl } = await createRunningServer({ adapter });
+  const { instance, stateMachine, baseUrl } = await createRunningServer({ adapter, initialState: "CONNECTING" });
   t.after(() => instance.stopListener());
   const { cookie } = await authenticate(baseUrl);
 
-  const response = await fetch(`${baseUrl}/api/v1/operations/${operationId}`, { headers: { cookie } });
-  assert.equal(response.status, 200);
-  const operation = await response.json();
-  assert.equal(operation.state, "failed");
-  assert.equal(operation.error, "wrong_password");
+  for (let poll = 0; poll < 2; poll += 1) {
+    const response = await fetch(`${baseUrl}/api/v1/operations/${operationId}`, { headers: { cookie } });
+    assert.equal(response.status, 200);
+    const operation = await response.json();
+    assert.equal(operation.state, "failed");
+    assert.equal(operation.error, "wrong_password");
+  }
   assert.equal(adapter.rollbackCount, 0);
+  assert.equal(stateMachine.state, "CONNECTING");
 });
 
 test("rollback is a separate POST behind a closed live gate and explicit mock-test gate", async (t) => {

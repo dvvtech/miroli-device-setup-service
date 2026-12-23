@@ -23,7 +23,8 @@ Mock UI открывается по `http://127.0.0.1:4173`. Он слушает
 
 - Скелет HTTP API с явными setup/listener gates, bootstrap token и короткой сессией в HttpOnly cookie.
 - Только один активный bootstrap token: повторный GET выдаёт новый и инвалидирует прежний. Каждый token действует до 10 минут и обменивается ровно один раз; повторный POST после принятого обмена возвращает 401. Если ответ GET/POST потерян, клиент запрашивает новый bootstrap и начинает сессию заново. Token не включается в URL или localStorage.
-- GET статуса операции только читает её; rollback вынесен в отдельный POST с закрытым по умолчанию radio gate и явным mock-test разрешением.
+- GET статуса операции только читает её. Отдельный `OperationCompletionHandler` переводит `CONNECTING` в `CONNECTED` только с IPv4 или в `RECOVERY` при ошибке; повторная обработка терминального результата идемпотентна и rollback не вызывает.
+- Rollback вынесен в отдельный POST с закрытым по умолчанию radio gate. Mock-test gate принимает только `MockNetworkManagerAdapter`; с другим адаптером конфигурация сервера отклоняется.
 - Интерфейс `NetworkManagerAdapter`, mock-адаптер, типизированная state machine и Wi-Fi credential validation.
 - Allowlist/валидация helper-протокола с лимитом 16 KiB, нормализованными ошибками и mock helper.
 - Мобильная offline-страница: сети, refresh, пароль, состояния подключения и понятные ошибки.
