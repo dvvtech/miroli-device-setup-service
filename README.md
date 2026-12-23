@@ -44,9 +44,9 @@ Mock UI открывается по `http://127.0.0.1:4173`. Он слушает
 
 ## Stage 2.2.1: Helper protocol и Unix socket
 
-Web/API и helper запускаются отдельными процессами и общаются по Unix Domain Socket. Запросы и ответы используют JSON в UTF-8, предварённый 4-байтовой unsigned big-endian длиной payload. Payload от 1 до 16 KiB содержит ровно один JSON объект. Поддерживаются последовательные frames; malformed UTF-8/JSON, неизвестная версия, операция, поля и oversized frames отклоняются. Каждый запрос имеет UUID `requestId`; повтор ID отклоняется в пределах окна последних 2048 запросов helper.
+Web/API и helper запускаются отдельными процессами и общаются по Unix Domain Socket. Запросы и ответы используют JSON в UTF-8, предварённый 4-байтовой unsigned big-endian длиной payload. Payload от 1 до 16 KiB содержит ровно один JSON объект. Поддерживаются последовательные frames; malformed UTF-8/JSON, неизвестная версия, операция, поля и oversized frames отклоняются. Каждый запрос имеет UUID `requestId`; helper запоминает последние 2048 ID. Повтор ID среди них отклоняется, в том числе при одновременной обработке. При переполнении удаляется самый старый ID; после его eviction повтор может быть принят. Записи хранятся в памяти и сбрасываются при перезапуске helper.
 
-Операции: `get-status`, `scan-wifi`, `ensure-setup-profile`, `begin-connect`, `operation-status`, `rollback`. Изменяющие операции работают только с mock adapter; `rollback` также требует отдельного `MIROLI_ALLOW_MOCK_ROLLBACK=1`. Автоматического fallback на mock нет. Socket client ограничивает подключения/ожидание и превращает отказ helper в `helper_unavailable`; отправленная операция автоматически не повторяется.
+Операции: `get-status`, `scan-wifi`, `ensure-setup-profile`, `begin-connect`, `operation-status`, `rollback`. Изменяющие операции работают только с mock adapter; `rollback` также требует отдельного `MIROLI_ALLOW_MOCK_ROLLBACK=1`. Автоматического fallback на mock нет. Socket client ограничивает подключения/ожидание и превращает отказ helper в `helper_unavailable`. До установления соединения можно повторить только попытку подключения; после connect запрос не отправляется повторно, даже если ответ потерян. Поэтому `begin-connect`/`rollback` не запускаются повторно автоматическим retry клиента. После аварийного SIGKILL helper оставшийся socket удаляется при следующем запуске только если это socket текущего UID и probe подтверждает, что слушателя нет.
 
 Запуск mock helper локально (Linux):
 
@@ -60,7 +60,7 @@ MIROLI_HELPER_SOCKET=/tmp/miroli-helper.sock node helper/service/helper-entry.js
 node --test test/integration-helper
 ```
 
-Unit tests запускаются через `npm test` и работают на Windows. Unix socket integration tests пропускаются на Windows, поскольку Windows named pipes не являются Unix sockets. На Linux выполняются независимые helper/client процессы. UID peer credential проверка пока не поддерживается встроенным Node.js API и явно отключена; для production Linux helper понадобится системный verifier.
+Linux workflow находится в `.github/workflows/linux-integration.yml`: он запускает unit и process-level integration tests на Ubuntu/Node 22. Изолированный C прототип `experiments/linux-so-peer-cred/peercred-server.c` подтверждает получение PID/UID/GID через Linux `SO_PEERCRED`, разрешение совпавшего UID и отклонение реального клиента `nobody` с другим UID. Прототип не входит в основной runtime и не является production peer verifier.
 
 ## Результаты Stage 1
 

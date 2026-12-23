@@ -1,5 +1,5 @@
 import net from "node:net";
-import { chmod } from "node:fs/promises";
+import { chmod, lstat, unlink } from "node:fs/promises";
 import { encodeFrame } from "../protocol/frame-encoder.js";
 import { FrameDecoder } from "../protocol/frame-decoder.js";
 
@@ -12,6 +12,7 @@ export class UnixSocketServer {
   #server;
   #sockets = new Set();
   #closed = false;
+  #socketIdentity;
 
   constructor({ path, service, maxConnections = 16, maxQueuedRequests = 8, readTimeoutMs = 5000,
     peerCredentialVerifier = new UnsupportedPeerCredentialVerifier() } = {}) {
@@ -29,13 +30,54 @@ export class UnixSocketServer {
 
   async listen() {
     if (this.#server) throw new Error("server already started");
+    try { await this.#bind(); }
+    catch (error) {
+      if (process.platform !== "linux" || error.code !== "EADDRINUSE" || !await this.#removeStaleSocket()) throw error;
+      this.#server = undefined;
+      await this.#bind();
+    }
+    if (process.platform !== "win32") {
+      try {
+        await chmod(this.path, 0o600);
+        const info = await lstat(this.path);
+        this.#socketIdentity = { dev: info.dev, ino: info.ino };
+      } catch (error) {
+        await new Promise((resolve) => this.#server.close(resolve));
+        throw error;
+      }
+    }
+    return this;
+  }
+
+  async #bind() {
     this.#server = net.createServer((socket) => this.#accept(socket));
     await new Promise((resolve, reject) => {
-      this.#server.once("error", reject);
-      this.#server.listen(this.path, () => { this.#server.removeListener("error", reject); resolve(); });
+      const onError = (error) => { this.#server.removeListener("listening", onListening); reject(error); };
+      const onListening = () => { this.#server.removeListener("error", onError); resolve(); };
+      this.#server.once("error", onError);
+      this.#server.once("listening", onListening);
+      this.#server.listen(this.path);
     });
-    if (process.platform !== "win32") await chmod(this.path, 0o600);
-    return this;
+  }
+
+  async #removeStaleSocket() {
+    let before;
+    try { before = await lstat(this.path); } catch { return false; }
+    if (!before.isSocket() || before.uid !== process.getuid?.()) return false;
+    const active = await new Promise((resolve) => {
+      const probe = net.createConnection(this.path);
+      probe.once("connect", () => { probe.destroy(); resolve(true); });
+      probe.once("error", (error) => resolve(error.code !== "ECONNREFUSED" && error.code !== "ENOENT"));
+    });
+    if (active) return false;
+    try {
+      const after = await lstat(this.path);
+      if (after.isSocket() && after.uid === before.uid && after.dev === before.dev && after.ino === before.ino) {
+        await unlink(this.path);
+        return true;
+      }
+    } catch { return false; }
+    return false;
   }
 
   #accept(socket) {
@@ -73,7 +115,19 @@ export class UnixSocketServer {
   async close() {
     this.#closed = true;
     for (const socket of this.#sockets) socket.end();
-    if (!this.#server?.listening) return;
-    await new Promise((resolve) => this.#server.close(resolve));
+    if (this.#server?.listening) {
+      await new Promise((resolve) => {
+        const forceClose = setTimeout(() => { for (const socket of this.#sockets) socket.destroy(); }, 500);
+        forceClose.unref?.();
+        this.#server.close(() => { clearTimeout(forceClose); resolve(); });
+      });
+    }
+    if (this.#socketIdentity) {
+      try {
+        const info = await lstat(this.path);
+        if (info.isSocket() && info.dev === this.#socketIdentity.dev && info.ino === this.#socketIdentity.ino) await unlink(this.path);
+      } catch (error) { if (error.code !== "ENOENT") throw error; }
+      this.#socketIdentity = undefined;
+    }
   }
 }

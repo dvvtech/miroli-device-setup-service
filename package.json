@@ -11,6 +11,7 @@
     "start": "node src/server/main.js",
     "dev:mock": "node src/server/mock-main.js",
     "test": "node --test",
-    "test:integration-helper": "node --test test/integration-helper"
+    "test:unit": "node --test test/unit/*.test.js",
+    "test:integration-helper": "node --test test/integration-helper/*.test.js"
   }
 }

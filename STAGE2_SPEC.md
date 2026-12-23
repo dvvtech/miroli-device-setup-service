@@ -220,4 +220,6 @@ Helper ограничивает одновременно подключённы�
 
 Все изменяющие операции ограничены mock adapter; rollback дополнительно требует отдельного тестового разрешения. Встроенный Node.js API не предоставляет peer UID credentials для Unix sockets, поэтому базовый verifier явно помечен как неподдерживаемый и допускает замену внедряемой реализацией. Реальный UID verifier и NetworkManager D-Bus adapter остаются production prerequisites.
 
-Текущая автоматическая проверка `npm test` работает на Windows; Unix socket integration suite предназначен для Linux/WSL и пропускается на Windows. Эта стадия не требует установки или подключения к Raspberry Pi.
+`npm run test:integration-helper` запускается в Ubuntu GitHub Actions и не пропускает Linux process tests. Windows пропускает Unix socket process tests. Дополнительно `experiments/linux-so-peer-cred/peercred-server.c` демонстрирует Linux `SO_PEERCRED` без native addon: получает PID/UID/GID, принимает ожидаемый UID и отклоняет отдельный `nobody` client. В основном Node helper verifier пока не подключён.
+
+Request ID deduplication ограничена FIFO окном последних 2048 ID в памяти процесса. Повтор внутри окна отклоняется; параллельный duplicate регистрируется синхронно до первого await, поэтому side effect запускается один раз. При overflow вытесняется самый старый ID, и его последующий повтор может исполниться; после helper restart весь cache сбрасывается. Клиент автоматически повторяет только connect attempt до установления соединения, но никогда не повторяет уже отправленный запрос.

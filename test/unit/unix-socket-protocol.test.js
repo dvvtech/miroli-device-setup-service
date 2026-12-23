@@ -49,3 +49,34 @@ test("helper rejects a repeated requestId according to its bounded deduplication
   assert.equal(duplicate.ok, false);
   assert.equal(duplicate.error.code, "invalid_request");
 });
+
+test("parallel duplicates execute a side effect once; the bounded cache evicts oldest IDs", async () => {
+  const adapter = new MockNetworkManagerAdapter();
+  let connectCalls = 0;
+  const beginConnect = adapter.beginConnect.bind(adapter);
+  adapter.beginConnect = async (...args) => { connectCalls += 1; return beginConnect(...args); };
+  const service = new HelperService({ adapter });
+  const requestId = randomUUID();
+  const request = encodeHelperRequest({ requestId, operation: "begin-connect", payload: { ssid: "Example-Home", password: "synthetic-test-secret" } });
+  const parallel = await Promise.all([service.handle(request), service.handle(request)]);
+  assert.equal(parallel.map((item) => JSON.parse(item.toString("utf8")).ok).filter(Boolean).length, 1);
+  assert.equal(connectCalls, 1);
+
+  const firstId = randomUUID();
+  await service.handle(encodeHelperRequest({ requestId: firstId, operation: "get-status" }));
+  for (let index = 0; index < 2048; index += 1) {
+    await service.handle(encodeHelperRequest({ requestId: randomUUID(), operation: "get-status" }));
+  }
+  const evicted = JSON.parse((await service.handle(encodeHelperRequest({ requestId: firstId, operation: "get-status" }))).toString("utf8"));
+  assert.equal(evicted.ok, true);
+});
+
+test("requestId cache is process-local and resets with helper restart", async () => {
+  const requestId = randomUUID();
+  const request = encodeHelperRequest({ requestId, operation: "get-status" });
+  const firstProcess = new HelperService({ adapter: new MockNetworkManagerAdapter() });
+  await firstProcess.handle(request);
+  const restartedProcess = new HelperService({ adapter: new MockNetworkManagerAdapter() });
+  const response = JSON.parse((await restartedProcess.handle(request)).toString("utf8"));
+  assert.equal(response.ok, true);
+});
