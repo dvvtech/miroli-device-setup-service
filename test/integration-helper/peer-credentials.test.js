@@ -29,15 +29,23 @@ async function waitForSocket(socketPath) {
   throw new Error("peer credential socket did not appear");
 }
 
+function waitForChildExit(child) {
+  if (child.exitCode !== null || child.signalCode !== null) {
+    return Promise.resolve(child.exitCode ?? (child.signalCode ? 128 : null));
+  }
+  return new Promise((resolve, reject) => {
+    child.once("error", reject);
+    child.once("exit", (code, signal) => resolve(code ?? (signal ? 128 : null)));
+  });
+}
+
 async function runCase(binary, directory, expectedUid) {
   const socketPath = path.join(directory, `peer-${expectedUid}.sock`);
   const server = spawn(binary, [socketPath, String(expectedUid)], { stdio: "ignore" });
+  const serverExit = waitForChildExit(server);
   await waitForSocket(socketPath);
   const response = await connectAndRead(socketPath);
-  const exitCode = await new Promise((resolve, reject) => {
-    server.once("error", reject);
-    server.once("exit", resolve);
-  });
+  const exitCode = await serverExit;
   return { response, exitCode, socketPath };
 }
 
@@ -78,12 +86,10 @@ test("Linux SO_PEERCRED returns PID/UID/GID and rejects a different UID", { skip
   assert.equal(spawnSync("sudo", ["-n", "true"]).status, 0, "Ubuntu CI must permit an unprivileged nobody client");
   const socketPath = path.join(directory, "peer-different-uid.sock");
   const server = spawn(binary, [socketPath, String(uid)], { stdio: "ignore" });
+  const serverExit = waitForChildExit(server);
   await waitForSocket(socketPath);
   const rejectedResponse = await runAsNobody(socketPath);
-  const rejectedExit = await new Promise((resolve, reject) => {
-    server.once("error", reject);
-    server.once("exit", resolve);
-  });
+  const rejectedExit = await serverExit;
   assert.equal(rejectedExit, 3);
   assert.match(rejectedResponse, new RegExp(`^rejected pid=\\d+ uid=${nobodyUid} gid=\\d+$`, "u"));
   await assert.rejects(stat(socketPath), { code: "ENOENT" });
