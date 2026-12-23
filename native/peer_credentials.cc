@@ -60,19 +60,37 @@ static bool Contains(const Id* ids, size_t count, Id value) {
 static void ClosePoll(uv_handle_t* handle) {
   PeerServer* server = static_cast<PeerServer*>(handle->data);
   if (server->fd >= 0) close(server->fd);
-  napi_delete_reference(server->env, server->callback);
   delete server;
+}
+
+static void ReportPendingException(napi_env env) {
+  bool pending = false;
+  if (napi_is_exception_pending(env, &pending) != napi_ok || !pending) return;
+  napi_value exception;
+  if (napi_get_and_clear_last_exception(env, &exception) == napi_ok) {
+    napi_fatal_exception(env, exception);
+  }
+}
+
+static napi_value ThrowIfNoPendingException(napi_env env, const char* message) {
+  bool pending = false;
+  if (napi_is_exception_pending(env, &pending) == napi_ok && pending) return nullptr;
+  napi_throw_error(env, nullptr, message);
+  return nullptr;
 }
 
 static void OnPoll(uv_poll_t* poll, int status, int events) {
   PeerServer* server = static_cast<PeerServer*>(poll->data);
   if (status < 0 || (events & UV_READABLE) == 0 || server->closing) return;
 
+  napi_handle_scope scope;
+  if (napi_open_handle_scope(server->env, &scope) != napi_ok) return;
+
   for (;;) {
     int peer = accept4(server->fd, nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK);
     if (peer < 0) {
       if (errno == EINTR) continue;
-      return;
+      break;
     }
 
     struct ucred credentials = {};
@@ -91,26 +109,31 @@ static void OnPoll(uv_poll_t* poll, int status, int events) {
     }
 
     napi_value callback, global, object, value;
-    if (napi_get_reference_value(server->env, server->callback, &callback) != napi_ok
-        || napi_get_global(server->env, &global) != napi_ok
-        || napi_create_object(server->env, &object) != napi_ok) {
-      close(peer);
-      continue;
+    napi_status napi_result = napi_get_reference_value(server->env, server->callback, &callback);
+    if (napi_result == napi_ok) napi_result = napi_get_global(server->env, &global);
+    if (napi_result == napi_ok) napi_result = napi_create_object(server->env, &object);
+    if (napi_result == napi_ok) napi_result = napi_create_int32(server->env, peer, &value);
+    if (napi_result == napi_ok) napi_result = napi_set_named_property(server->env, object, "fd", value);
+    if (napi_result == napi_ok) napi_result = napi_create_int32(server->env, credentials.pid, &value);
+    if (napi_result == napi_ok) napi_result = napi_set_named_property(server->env, object, "pid", value);
+    if (napi_result == napi_ok) napi_result = napi_create_uint32(server->env, credentials.uid, &value);
+    if (napi_result == napi_ok) napi_result = napi_set_named_property(server->env, object, "uid", value);
+    if (napi_result == napi_ok) napi_result = napi_create_uint32(server->env, credentials.gid, &value);
+    if (napi_result == napi_ok) napi_result = napi_set_named_property(server->env, object, "gid", value);
+    if (napi_result == napi_ok) napi_result = napi_get_boolean(server->env, true, &value);
+    if (napi_result == napi_ok) napi_result = napi_set_named_property(server->env, object, "supported", value);
+    if (napi_result == napi_ok) napi_result = napi_set_named_property(server->env, object, "accepted", value);
+    if (napi_result == napi_ok) {
+      napi_result = napi_call_function(server->env, global, callback, 1, &object, nullptr);
     }
-    napi_create_int32(server->env, peer, &value);
-    napi_set_named_property(server->env, object, "fd", value);
-    napi_create_int32(server->env, credentials.pid, &value);
-    napi_set_named_property(server->env, object, "pid", value);
-    napi_create_uint32(server->env, credentials.uid, &value);
-    napi_set_named_property(server->env, object, "uid", value);
-    napi_create_uint32(server->env, credentials.gid, &value);
-    napi_set_named_property(server->env, object, "gid", value);
-    napi_get_boolean(server->env, true, &value);
-    napi_set_named_property(server->env, object, "supported", value);
-    napi_get_boolean(server->env, true, &value);
-    napi_set_named_property(server->env, object, "accepted", value);
-    napi_call_function(server->env, global, callback, 1, &object, nullptr);
+    if (napi_result != napi_ok) {
+      close(peer);
+      ReportPendingException(server->env);
+      break;
+    }
   }
+
+  napi_close_handle_scope(server->env, scope);
 }
 
 static void CloseServer(napi_env env, void* data, void*) {
@@ -118,8 +141,11 @@ static void CloseServer(napi_env env, void* data, void*) {
   if (server->closing) return;
   server->closing = true;
   uv_poll_stop(&server->poll);
+  if (server->callback) {
+    napi_delete_reference(env, server->callback);
+    server->callback = nullptr;
+  }
   uv_close(reinterpret_cast<uv_handle_t*>(&server->poll), ClosePoll);
-  (void)env;
 }
 
 static napi_value CloseMethod(napi_env env, napi_callback_info info) {
@@ -190,30 +216,42 @@ static napi_value Start(napi_env env, napi_callback_info info) {
   PeerServer* server = new PeerServer{env, {}, fd, nullptr, false, {}, uid_count, {}, gid_count};
   memcpy(server->allowed_uids, allowed_uids, uid_count * sizeof(uid_t));
   memcpy(server->allowed_gids, allowed_gids, gid_count * sizeof(gid_t));
-  napi_create_reference(env, args[3], 1, &server->callback);
+  napi_status napi_result = napi_create_reference(env, args[3], 1, &server->callback);
+  if (napi_result != napi_ok) {
+    close(fd);
+    unlink(path);
+    delete server;
+    return ThrowIfNoPendingException(env, "could not retain peer callback");
+  }
   uv_loop_t* loop = nullptr;
-  napi_get_uv_event_loop(env, &loop);
-  if (!loop || uv_poll_init(loop, &server->poll, fd) != 0) {
+  napi_result = napi_get_uv_event_loop(env, &loop);
+  if (napi_result != napi_ok || !loop || uv_poll_init(loop, &server->poll, fd) != 0) {
     close(fd);
     unlink(path);
     napi_delete_reference(env, server->callback);
     delete server;
-    napi_throw_error(env, nullptr, "could not register Unix listener with the Node event loop");
-    return nullptr;
+    return ThrowIfNoPendingException(env, "could not register Unix listener with the Node event loop");
   }
   server->poll.data = server;
   if (uv_poll_start(&server->poll, UV_READABLE, OnPoll) != 0) {
     server->closing = true;
+    if (server->callback) {
+      napi_delete_reference(env, server->callback);
+      server->callback = nullptr;
+    }
     uv_close(reinterpret_cast<uv_handle_t*>(&server->poll), ClosePoll);
     unlink(path);
-    napi_throw_error(env, nullptr, "could not monitor Unix listener");
-    return nullptr;
+    return ThrowIfNoPendingException(env, "could not monitor Unix listener");
   }
 
   napi_value result, close_fn;
-  napi_create_object(env, &result);
-  napi_create_function(env, "close", NAPI_AUTO_LENGTH, CloseMethod, server, &close_fn);
-  napi_set_named_property(env, result, "close", close_fn);
+  napi_result = napi_create_object(env, &result);
+  if (napi_result == napi_ok) napi_result = napi_create_function(env, "close", NAPI_AUTO_LENGTH, CloseMethod, server, &close_fn);
+  if (napi_result == napi_ok) napi_result = napi_set_named_property(env, result, "close", close_fn);
+  if (napi_result != napi_ok) {
+    CloseServer(env, server, nullptr);
+    return ThrowIfNoPendingException(env, "could not create native peer server handle");
+  }
   return result;
 }
 

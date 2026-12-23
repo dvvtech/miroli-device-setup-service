@@ -6,6 +6,7 @@ import { chmod, lstat, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/pr
 import os from "node:os";
 import path from "node:path";
 import { UnixSocketServer, UnsupportedPeerCredentialVerifier } from "../../helper/service/unix-socket-server.js";
+import { encodeFrame } from "../../helper/protocol/frame-encoder.js";
 
 const onLinux = process.platform === "linux";
 const require = createRequire(import.meta.url);
@@ -81,7 +82,7 @@ test("frame is not processed until an explicitly supported peer credential tuple
       verify: () => new Promise((resolve) => { releaseVerification = resolve; }),
     },
   }).listen();
-  const client = net.createConnection(server.path, () => client.write("frame"));
+  const client = net.createConnection(server.path, () => client.write(encodeFrame(Buffer.from("{}"))));
   await new Promise((resolve) => setTimeout(resolve, 25));
   assert.equal(handled, 0);
   releaseVerification({ supported: true, accepted: true, uid: process.getuid(), gid: process.getgid(), pid: process.pid });

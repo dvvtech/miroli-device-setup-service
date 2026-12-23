@@ -88,13 +88,18 @@ test("main Node Unix server rejects a client with a different real UID", { skip:
   const nobodyUid = Number(spawnSync("id", ["-u", "nobody"], { encoding: "utf8" }).stdout.trim());
   assert.ok(Number.isInteger(nobodyUid));
   assert.notEqual(nobodyUid, process.getuid());
+  const primaryGroup = spawnSync("getent", ["group", String(process.getgid())], { encoding: "utf8" });
+  assert.equal(primaryGroup.status, 0, primaryGroup.stderr);
+  const primaryGroupName = primaryGroup.stdout.split(":", 1)[0];
   const script = "const n=require('node:net');const s=n.createConnection(process.argv[1]);s.on('error',()=>process.exit(0));s.on('close',()=>process.exit(0));s.on('data',()=>process.exit(2));";
-  const child = spawn("sudo", ["-n", "-u", "nobody", "-g", String(process.getgid()), process.execPath, "-e", script, socketPath], { stdio: "ignore" });
+  const child = spawn("sudo", ["-n", "-u", "nobody", "-g", primaryGroupName, process.execPath, "-e", script, socketPath], { stdio: ["ignore", "ignore", "pipe"] });
+  let stderr = "";
+  child.stderr.setEncoding("utf8").on("data", (value) => { stderr += value; });
   const exitCode = await new Promise((resolve, reject) => {
     child.once("error", reject);
     child.once("exit", resolve);
   });
-  assert.equal(exitCode, 0);
+  assert.equal(exitCode, 0, stderr);
 });
 
 test("helper returns normalized mock errors and never enables rollback by default", { skip: !onLinux }, async (t) => {

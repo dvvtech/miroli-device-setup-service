@@ -60,11 +60,13 @@ export class UnixSocketServer {
           let socket;
           try {
             socket = new net.Socket({ fd: peer.fd, readable: true, writable: true });
+            this.#accept(socket, peer);
           } catch {
-            try { closeSync(peer.fd); } catch { /* net.Socket may already own the descriptor. */ }
-            return;
+            if (socket) socket.destroy();
+            else {
+              try { closeSync(peer.fd); } catch { /* The descriptor may already be closed. */ }
+            }
           }
-          this.#accept(socket, peer);
         });
       } else {
         throw new Error("custom peer verifier must be provided explicitly for tests");
