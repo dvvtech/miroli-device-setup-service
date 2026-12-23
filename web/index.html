@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="light">
+    <title>Настройка Miroli</title>
+    <link rel="stylesheet" href="/styles.css">
+    <script type="module" src="/app.js"></script>
+  </head>
+  <body>
+    <main class="page">
+      <header class="brand">
+        <p class="eyebrow">МИРОЛИ · НАСТРОЙКА УСТРОЙСТВА</p>
+        <h1>Подключение к Wi-Fi</h1>
+        <p class="intro">Выберите домашнюю сеть и введите её пароль. Данные останутся на зеркале.</p>
+      </header>
+
+      <section class="card" aria-labelledby="network-heading">
+        <div class="section-heading">
+          <div>
+            <h2 id="network-heading">Сети рядом</h2>
+            <p id="status" class="muted" aria-live="polite">Подключаемся к зеркалу…</p>
+          </div>
+          <button id="refresh" class="icon-button" type="button" aria-label="Обновить список сетей" title="Обновить">↻</button>
+        </div>
+
+        <label class="field-label" for="network">Домашняя Wi-Fi сеть</label>
+        <select id="network" autocomplete="off" disabled>
+          <option value="">Загрузка сетей…</option>
+        </select>
+
+        <label class="field-label" for="password">Пароль сети</label>
+        <div class="password-row">
+          <input id="password" type="password" autocomplete="current-password" minlength="8" maxlength="64" placeholder="Введите пароль" disabled>
+          <button id="toggle-password" class="text-button" type="button" aria-pressed="false" disabled>Показать</button>
+        </div>
+
+        <button id="connect" class="primary-button" type="button" disabled>Подключить зеркало</button>
+        <p id="message" class="message" role="status" aria-live="polite"></p>
+        <p class="handoff">После отправки зеркало переключит Wi-Fi, и эта страница может отключиться. Если точка настройки исчезнет и не появится снова в течение 30 секунд, подключите телефон к домашней сети.</p>
+      </section>
+
+      <footer>Локальная настройка · Интернет не требуется</footer>
+    </main>
+  </body>
+</html>

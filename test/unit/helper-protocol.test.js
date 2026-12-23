@@ -1,0 +1,40 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import {
+  allowedHelperOperations,
+  MAX_HELPER_FRAME_BYTES,
+  parseHelperFrame,
+  serializeHelperMessage,
+  serializeHelperResponse,
+} from "../../helper/protocol/helper-protocol.js";
+
+test("helper protocol serializes and parses allowlisted requests", () => {
+  const frame = serializeHelperMessage({ version: 1, id: "scan-1", operation: "scan-wifi" });
+  assert.deepEqual(parseHelperFrame(frame), { version: 1, id: "scan-1", operation: "scan-wifi", payload: {} });
+  assert.ok(allowedHelperOperations().includes("begin-connect"));
+});
+
+test("helper protocol rejects unknown operations and unsupported fields", () => {
+  assert.throws(() => parseHelperFrame(JSON.stringify({ version: 1, id: "x", operation: "run-shell" })), { code: "unknown_operation" });
+  assert.throws(() => parseHelperFrame(JSON.stringify({ version: 1, id: "x", operation: "scan-wifi", payload: { command: "id" } })), { code: "invalid_request" });
+  assert.throws(() => parseHelperFrame(JSON.stringify({ version: 1, id: "x", operation: "scan-wifi", password: "synthetic-test-secret" })), { code: "invalid_request" });
+  assert.throws(() => serializeHelperMessage({ version: 1, id: "x", operation: "scan-wifi", token: "synthetic-test-token" }), { code: "invalid_request" });
+});
+
+test("helper protocol limits UTF-8 frame size", () => {
+  assert.throws(() => parseHelperFrame(Buffer.alloc(MAX_HELPER_FRAME_BYTES + 1, 0x61)), { code: "frame_too_large" });
+});
+
+test("helper protocol validates credential requests without exposing them in responses", () => {
+  const password = "synthetic-test-secret";
+  const request = parseHelperFrame(serializeHelperMessage({
+    version: 1,
+    id: "connect-1",
+    operation: "begin-connect",
+    payload: { ssid: "Example-Home", password },
+  }));
+  assert.equal(request.payload.password, password);
+  assert.throws(() => serializeHelperResponse({ id: "connect-1", result: { password } }), { code: "secret_in_response" });
+  const safe = serializeHelperResponse({ id: "connect-1", result: { operationId: "op-1", state: "connecting" } });
+  assert.equal(safe.toString("utf8").includes(password), false);
+});

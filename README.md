@@ -4,9 +4,36 @@
 
 ## Статус
 
-Завершены исследовательские Stage 1 и 1.1, подготовлено окончательное [ТЗ Stage 2](STAGE2_SPEC.md). У каждого серийного зеркала будет собственный заводской Wi-Fi QR и уникальный пароль setup AP; облако их не получает. Для тестового Pi допускаются временные параметры. Текущий AP и домашнее Wi-Fi подключение не менялись.
+Исследовательские Stage 1 и 1.1 завершены. Stage 2.1: создан архитектурный каркас с mock-компонентами и тестами по [ТЗ Stage 2](STAGE2_SPEC.md). У каждого серийного зеркала будет собственный заводской Wi-Fi QR и уникальный пароль setup AP; облако их не получает. Для тестового Pi допускаются временные параметры. Текущий AP и домашнее Wi-Fi подключение не менялись.
 
 Stage 2 можно реализовывать и тестировать на mock NetworkManager и read-only операциях. Не активировать AP на `wlan0` и не переключать действующее Wi-Fi автоматически. Реальную радиопроверку выполнять отдельным согласуемым этапом.
+
+## Stage 2.1: локальная разработка
+
+Требуется Node.js 22.x. В проекте нет runtime npm-зависимостей; используются встроенные Node.js HTTP, crypto и `node:test`.
+
+```powershell
+npm test
+npm run dev:mock
+```
+
+Mock UI открывается по `http://127.0.0.1:4173`. Он слушает только loopback, показывает искусственные сети и всегда отвечает `radio_mutations_disabled` на попытку подключения. Сценарий mock-адаптера можно выбрать через `MIROLI_MOCK_SCENARIO` (`success`, `scan-error`, `network-manager-unavailable`, `wrong-password`, `network-unavailable`, `ipv4-missing`, `connect-error-rollback`). `npm start` не открывает сетевой listener.
+
+### Реализовано
+
+- Скелет HTTP API с явными setup/listener gates, bootstrap token и короткой сессией в HttpOnly cookie.
+- Интерфейс `NetworkManagerAdapter`, mock-адаптер, типизированная state machine и Wi-Fi credential validation.
+- Allowlist/валидация helper-протокола с лимитом 16 KiB, нормализованными ошибками и mock helper.
+- Мобильная offline-страница: сети, refresh, пароль, состояния подключения и понятные ошибки.
+- In-memory rate limiting для bootstrap/session/scan/connect/operation запросов.
+- Unit и mock integration тесты на gate, токены, переходы, валидацию, протокол, mock-сценарии и утечки секретов.
+
+### Пока не реализовано
+
+- Реальный NetworkManager/D-Bus adapter, Unix socket transport и привилегированный helper-процесс.
+- Создание/активация реальных профилей, AP, DHCP на Raspberry Pi и переключение домашнего Wi-Fi.
+- Установка системного пользователя, готовые systemd unit-файлы, live deployment, production QR/наклейка.
+- Реальная проверка AP-интерфейса/адреса listener и тестирование лимитов под нагрузкой.
 
 ## Результаты Stage 1
 
