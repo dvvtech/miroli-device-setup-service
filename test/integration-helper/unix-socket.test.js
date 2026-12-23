@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import net from "node:net";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -96,11 +96,15 @@ test("client reports helper_unavailable after helper exits", { skip: !onLinux },
 
 test("helper crash during a request closes the request promptly", { skip: !onLinux }, async (t) => {
   const { child, client, socketPath } = await startHelper(t, "success", { MIROLI_MOCK_DELAY_MS: "700" });
-  const request = client.getStatus();
+  const requestOutcome = client.getStatus().then(
+    (value) => ({ value }),
+    (error) => ({ error }),
+  );
   await delay(40);
   child.kill("SIGKILL");
   await waitForExit(child);
-  await assert.rejects(request, { code: "helper_unavailable" });
+  const outcome = await requestOutcome;
+  assert.equal(outcome.error?.code, "helper_unavailable");
   await stat(socketPath); // A SIGKILL leaves a stale filesystem socket for safe startup recovery.
   const restarted = spawnHelper(socketPath);
   t.after(() => stopChild(restarted));
