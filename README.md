@@ -6,11 +6,11 @@
 
 Исследовательские Stage 1 и 1.1 завершены. Stage 2.1: создан архитектурный каркас с mock-компонентами и тестами по [ТЗ Stage 2](STAGE2_SPEC.md). У каждого серийного зеркала будет собственный заводской Wi-Fi QR и уникальный пароль setup AP; облако их не получает. Для тестового Pi допускаются временные параметры. Текущий AP и домашнее Wi-Fi подключение не менялись.
 
-Stage 2.2.1 добавляет локальный Unix socket transport и отдельный mock helper процесс. Реальные сетевые операции по-прежнему запрещены; helper не запускается от root и не подключён к NetworkManager.
+Stage 2.2.2 добавляет Linux `SO_PEERCRED` в основной Unix socket server через небольшой N-API binding. Реальные сетевые операции по-прежнему запрещены; helper не запускается от root и не подключён к NetworkManager.
 
 ## Stage 2.1: локальная разработка
 
-Требуется Node.js 22.x. В проекте нет runtime npm-зависимостей; используются встроенные Node.js HTTP, crypto и `node:test`.
+Требуется Node.js 22.x. HTTP, crypto и тесты используют встроенные модули; `node-gyp` нужен только для сборки Linux peer-credentials binding.
 
 ```powershell
 npm test
@@ -37,10 +37,16 @@ Mock UI открывается по `http://127.0.0.1:4173`. Он слушает
 
 ### Пока не реализовано
 
-- Реальный NetworkManager/D-Bus adapter и production peer UID verifier. Node.js `net` не предоставляет SO_PEERCRED; текущий сервер явно сообщает verifier как неподдерживаемый и предоставляет внедряемый verifier интерфейс.
+- Реальный NetworkManager/D-Bus adapter и production systemd units/socket activation.
 - Создание/активация реальных профилей, AP, DHCP на Raspberry Pi и переключение домашнего Wi-Fi.
 - Установка системного пользователя, готовые systemd unit-файлы, live deployment, production QR/наклейка.
 - Реальная проверка AP-интерфейса/адреса listener и тестирование лимитов под нагрузкой.
+
+## Stage 2.2.2: Unix socket security
+
+Node.js не предоставляет API `SO_PEERCRED` для принятого `net.Socket`. Linux server использует исходный N-API binding в `native/peer_credentials.cc`: он выполняет `accept4()` и `getsockopt(SO_PEERCRED)`, проверяет PID/UID/GID по обязательным спискам и только затем передаёт fd в JS через документированный `net.Socket({ fd })`. Ошибка, неполные credentials и несовпадение UID/GID закрывают соединение до чтения protocol frame. Addon собирается из исходника для текущей Linux architecture; на ARM64 используется тот же Node.js 22/N-API и системный C++ toolchain.
+
+На Linux `npm ci` собирает binding через `node-gyp`; нужны Node.js 22, Python и C++ build tools. `MIROLI_HELPER_ALLOWED_UIDS` и `MIROLI_HELPER_ALLOWED_GIDS` — обязательные comma-separated numeric allowlists. Родитель socket каталога должен принадлежать root либо текущему пользователю, группе текущего процесса, иметь ровно `0750` и не быть symlink. Socket получает `0660`. Код отказывает при regular file/symlink и удаляет stale path только если это socket текущего UID в проверенном каталоге. Production systemd socket activation пока не реализована.
 
 ## Stage 2.2.1: Helper protocol и Unix socket
 
@@ -48,10 +54,15 @@ Web/API и helper запускаются отдельными процессам
 
 Операции: `get-status`, `scan-wifi`, `ensure-setup-profile`, `begin-connect`, `operation-status`, `rollback`. Изменяющие операции работают только с mock adapter; `rollback` также требует отдельного `MIROLI_ALLOW_MOCK_ROLLBACK=1`. Автоматического fallback на mock нет. Socket client ограничивает подключения/ожидание и превращает отказ helper в `helper_unavailable`. До установления соединения можно повторить только попытку подключения; после connect запрос не отправляется повторно, даже если ответ потерян. Поэтому `begin-connect`/`rollback` не запускаются повторно автоматическим retry клиента. После аварийного SIGKILL helper оставшийся socket удаляется при следующем запуске только если это socket текущего UID и probe подтверждает, что слушателя нет.
 
-Запуск mock helper локально (Linux):
+Запуск mock helper локально (Linux; права каталога `0750`, socket `0660`):
 
 ```sh
-MIROLI_HELPER_SOCKET=/tmp/miroli-helper.sock node helper/service/helper-entry.js
+directory=$(mktemp -d)
+chmod 0750 "$directory"
+MIROLI_HELPER_SOCKET="$directory/helper.sock" \
+MIROLI_HELPER_ALLOWED_UIDS="$(id -u)" \
+MIROLI_HELPER_ALLOWED_GIDS="$(id -g)" \
+node helper/service/helper-entry.js
 ```
 
 Запуск transport integration tests на Linux:
@@ -60,7 +71,7 @@ MIROLI_HELPER_SOCKET=/tmp/miroli-helper.sock node helper/service/helper-entry.js
 node --test test/integration-helper
 ```
 
-Linux workflow находится в `.github/workflows/linux-integration.yml`: он запускает unit и process-level integration tests на Ubuntu/Node 22. Изолированный C прототип `experiments/linux-so-peer-cred/peercred-server.c` подтверждает получение PID/UID/GID через Linux `SO_PEERCRED`, разрешение совпавшего UID и отклонение реального клиента `nobody` с другим UID. Прототип не входит в основной runtime и не является production peer verifier.
+Linux workflow находится в `.github/workflows/linux-integration.yml`: он запускает unit и process-level integration tests на Ubuntu/Node 22, включая проверку основного Node server и отдельный C эксперимент. C прототип остаётся исследовательским; основной runtime использует addon, подключённый непосредственно к Node server. Он ещё не проверен на Raspberry Pi и не включает systemd socket activation.
 
 ## Результаты Stage 1
 

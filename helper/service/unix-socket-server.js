@@ -1,55 +1,131 @@
 import net from "node:net";
-import { chmod, lstat, unlink } from "node:fs/promises";
+import path from "node:path";
+import { closeSync } from "node:fs";
+import { chmod, lstat, realpath, unlink } from "node:fs/promises";
+import { createRequire } from "node:module";
 import { encodeFrame } from "../protocol/frame-encoder.js";
 import { FrameDecoder } from "../protocol/frame-decoder.js";
 
+const require = createRequire(import.meta.url);
+
 export class UnsupportedPeerCredentialVerifier {
   constructor() { this.supported = false; }
-  async verify() { return { supported: false, accepted: true }; }
+  async verify() { throw new Error("SO_PEERCRED verification is unavailable"); }
 }
 
 export class UnixSocketServer {
   #server;
+  #nativeServer;
   #sockets = new Set();
   #closed = false;
   #socketIdentity;
+  #customVerifier;
 
-  constructor({ path, service, maxConnections = 16, maxQueuedRequests = 8, readTimeoutMs = 5000,
-    peerCredentialVerifier = new UnsupportedPeerCredentialVerifier() } = {}) {
-    if (!path || !service) throw new TypeError("path and service are required");
+  constructor({ path: socketPath, service, maxConnections = 16, maxQueuedRequests = 8, readTimeoutMs = 5000,
+    allowedUids, allowedGids, peerCredentialVerifier } = {}) {
+      if (!socketPath || !service) throw new TypeError("path and service are required");
     if (!Number.isInteger(maxConnections) || maxConnections < 1 || maxConnections > 128
         || !Number.isInteger(maxQueuedRequests) || maxQueuedRequests < 1 || maxQueuedRequests > 64
         || !Number.isFinite(readTimeoutMs) || readTimeoutMs <= 0) throw new RangeError("Invalid helper server limits");
-    this.path = path;
+    if (!Array.isArray(allowedUids) || allowedUids.length === 0 || !allowedUids.every(isId)
+        || !Array.isArray(allowedGids) || allowedGids.length === 0 || !allowedGids.every(isId)) {
+      throw new TypeError("explicit allowedUids and allowedGids policies are required");
+    }
+    this.path = path.resolve(socketPath);
     this.service = service;
     this.maxConnections = maxConnections;
     this.maxQueuedRequests = maxQueuedRequests;
     this.readTimeoutMs = readTimeoutMs;
-    this.peerCredentialVerifier = peerCredentialVerifier;
+    this.allowedUids = [...new Set(allowedUids)];
+    this.allowedGids = [...new Set(allowedGids)];
+    this.peerCredentialVerifier = peerCredentialVerifier ?? new UnsupportedPeerCredentialVerifier();
+    this.#customVerifier = peerCredentialVerifier !== undefined;
   }
 
   async listen() {
-    if (this.#server) throw new Error("server already started");
-    try { await this.#bind(); }
-    catch (error) {
-      if (process.platform !== "linux" || error.code !== "EADDRINUSE" || !await this.#removeStaleSocket()) throw error;
-      this.#server = undefined;
-      await this.#bind();
-    }
-    if (process.platform !== "win32") {
-      try {
-        await chmod(this.path, 0o600);
-        const info = await lstat(this.path);
-        this.#socketIdentity = { dev: info.dev, ino: info.ino };
-      } catch (error) {
-        await new Promise((resolve) => this.#server.close(resolve));
-        throw error;
+    if (this.#server || this.#nativeServer) throw new Error("server already started");
+    if (process.platform !== "linux") throw new Error("Secure Unix socket server requires Linux SO_PEERCRED support");
+    await this.#validateParentDirectory();
+    await this.#removeStaleSocket();
+
+    if (this.#customVerifier) {
+      await this.#bindNodeServer();
+    } else {
+      if (!this.peerCredentialVerifier.supported && !(this.peerCredentialVerifier instanceof UnsupportedPeerCredentialVerifier)) {
+        throw new Error("peer credential verifier must declare supported=true");
       }
+      if (this.peerCredentialVerifier instanceof UnsupportedPeerCredentialVerifier) {
+        const native = loadNativePeerCredentials();
+        this.#nativeServer = native.start(this.path, this.allowedUids, this.allowedGids, (peer) => {
+          let socket;
+          try {
+            socket = new net.Socket({ fd: peer.fd, readable: true, writable: true });
+          } catch {
+            try { closeSync(peer.fd); } catch { /* net.Socket may already own the descriptor. */ }
+            return;
+          }
+          this.#accept(socket, peer);
+        });
+      } else {
+        throw new Error("custom peer verifier must be provided explicitly for tests");
+      }
+    }
+
+    try {
+      const created = await lstat(this.path);
+      if (!created.isSocket() || created.uid !== process.getuid?.() || created.gid !== process.getgid?.()) {
+        throw new Error("created socket has unexpected type, owner, or group");
+      }
+      this.#socketIdentity = { dev: created.dev, ino: created.ino, uid: created.uid };
+      await chmod(this.path, 0o660);
+      const info = await lstat(this.path);
+      if (!info.isSocket() || info.uid !== process.getuid?.() || info.gid !== process.getgid?.()) {
+        throw new Error("created socket has unexpected type, owner, or group");
+      }
+      if ((info.mode & 0o777) !== 0o660) throw new Error("created socket permissions are not 0660");
+      this.#socketIdentity = { dev: info.dev, ino: info.ino, uid: info.uid };
+    } catch (error) {
+      await this.#closeListener();
+      await this.#unlinkOwnSocket();
+      throw error;
     }
     return this;
   }
 
-  async #bind() {
+  async #validateParentDirectory() {
+    const parent = path.dirname(this.path);
+    if (!path.isAbsolute(this.path) || path.basename(this.path) === "." || path.basename(this.path) === "..") {
+      throw new Error("socket path must be an absolute file path");
+    }
+    const info = await lstat(parent);
+    if (!info.isDirectory() || info.isSymbolicLink()) throw new Error("socket parent must be a real directory");
+    if (info.uid !== 0 && info.uid !== process.getuid?.()) throw new Error("socket parent has an unexpected owner");
+    if ((info.mode & 0o777) !== 0o750) throw new Error("socket parent permissions must be 0750");
+    if (info.gid !== process.getgid?.()) throw new Error("socket parent has an unexpected group");
+    const resolved = await realpath(parent);
+    if (resolved !== parent) throw new Error("socket parent path must not contain a symlink");
+  }
+
+  async #removeStaleSocket() {
+    let before;
+    try { before = await lstat(this.path); } catch (error) { if (error.code === "ENOENT") return; throw error; }
+    if (!before.isSocket() || before.uid !== process.getuid?.()) {
+      throw new Error("refusing to replace a non-socket or foreign-owned path");
+    }
+    const active = await new Promise((resolve) => {
+      const probe = net.createConnection(this.path);
+      probe.once("connect", () => { probe.destroy(); resolve(true); });
+      probe.once("error", (error) => resolve(error.code !== "ECONNREFUSED" && error.code !== "ENOENT"));
+    });
+    if (active) throw new Error("socket path is already in use");
+    const after = await lstat(this.path);
+    if (!after.isSocket() || after.uid !== before.uid || after.dev !== before.dev || after.ino !== before.ino) {
+      throw new Error("socket path changed during stale socket check");
+    }
+    await unlink(this.path);
+  }
+
+  async #bindNodeServer() {
     this.#server = net.createServer((socket) => this.#accept(socket));
     await new Promise((resolve, reject) => {
       const onError = (error) => { this.#server.removeListener("listening", onListening); reject(error); };
@@ -60,39 +136,31 @@ export class UnixSocketServer {
     });
   }
 
-  async #removeStaleSocket() {
-    let before;
-    try { before = await lstat(this.path); } catch { return false; }
-    if (!before.isSocket() || before.uid !== process.getuid?.()) return false;
-    const active = await new Promise((resolve) => {
-      const probe = net.createConnection(this.path);
-      probe.once("connect", () => { probe.destroy(); resolve(true); });
-      probe.once("error", (error) => resolve(error.code !== "ECONNREFUSED" && error.code !== "ENOENT"));
-    });
-    if (active) return false;
-    try {
-      const after = await lstat(this.path);
-      if (after.isSocket() && after.uid === before.uid && after.dev === before.dev && after.ino === before.ino) {
-        await unlink(this.path);
-        return true;
-      }
-    } catch { return false; }
-    return false;
-  }
-
-  #accept(socket) {
+  #accept(socket, nativeCredentials = null) {
     if (this.#closed || this.#sockets.size >= this.maxConnections) { socket.destroy(); return; }
     this.#sockets.add(socket);
     const decoder = new FrameDecoder({ maxFramesPerPush: this.maxQueuedRequests });
     let queue = Promise.resolve();
     let queued = 0;
+    let verified = nativeCredentials !== null;
+    let verificationPromise;
     const timer = setTimeout(() => socket.destroy(), this.readTimeoutMs);
     timer.unref?.();
     socket.once("close", () => { clearTimeout(timer); this.#sockets.delete(socket); });
     socket.on("data", async (chunk) => {
       try {
-        const allowed = await this.peerCredentialVerifier.verify(socket);
-        if (allowed?.accepted === false) { socket.destroy(); return; }
+        if (!verified) {
+          verificationPromise ??= this.peerCredentialVerifier.verify(socket);
+          const credentials = await verificationPromise;
+          if (!credentials || credentials.supported !== true || credentials.accepted !== true
+              || !Number.isInteger(credentials.uid) || !Number.isInteger(credentials.gid)
+              || !Number.isInteger(credentials.pid) || credentials.pid <= 0
+              || !this.allowedUids.includes(credentials.uid) || !this.allowedGids.includes(credentials.gid)) {
+            socket.destroy();
+            return;
+          }
+          verified = true;
+        }
         const frames = decoder.push(chunk);
         if (queued + frames.length > this.maxQueuedRequests) { socket.destroy(); return; }
         queued += frames.length;
@@ -112,22 +180,44 @@ export class UnixSocketServer {
     socket.on("error", () => {});
   }
 
+  async #closeListener() {
+    this.#nativeServer?.close();
+    this.#nativeServer = undefined;
+    if (this.#server?.listening) {
+      await new Promise((resolve) => this.#server.close(resolve));
+    }
+    this.#server = undefined;
+  }
+
+  async #unlinkOwnSocket() {
+    if (!this.#socketIdentity) return;
+    try {
+      const info = await lstat(this.path);
+      if (info.isSocket() && info.uid === this.#socketIdentity.uid
+          && info.dev === this.#socketIdentity.dev && info.ino === this.#socketIdentity.ino) await unlink(this.path);
+    } catch (error) { if (error.code !== "ENOENT") throw error; }
+    this.#socketIdentity = undefined;
+  }
+
   async close() {
     this.#closed = true;
     for (const socket of this.#sockets) socket.end();
-    if (this.#server?.listening) {
-      await new Promise((resolve) => {
-        const forceClose = setTimeout(() => { for (const socket of this.#sockets) socket.destroy(); }, 500);
-        forceClose.unref?.();
-        this.#server.close(() => { clearTimeout(forceClose); resolve(); });
-      });
-    }
-    if (this.#socketIdentity) {
-      try {
-        const info = await lstat(this.path);
-        if (info.isSocket() && info.dev === this.#socketIdentity.dev && info.ino === this.#socketIdentity.ino) await unlink(this.path);
-      } catch (error) { if (error.code !== "ENOENT") throw error; }
-      this.#socketIdentity = undefined;
-    }
+    const forceClose = setTimeout(() => { for (const socket of this.#sockets) socket.destroy(); }, 500);
+    forceClose.unref?.();
+    await this.#closeListener();
+    clearTimeout(forceClose);
+    await this.#unlinkOwnSocket();
+  }
+}
+
+function isId(value) {
+  return Number.isInteger(value) && value >= 0 && value <= 0xffffffff;
+}
+
+function loadNativePeerCredentials() {
+  if (process.platform !== "linux") throw new Error("SO_PEERCRED is supported only on Linux");
+  try { return require("../../build/Release/peer_credentials.node"); }
+  catch (error) {
+    throw new Error("SO_PEERCRED addon is unavailable; run npm run build:native on Linux with Node.js 22 build tools", { cause: error });
   }
 }

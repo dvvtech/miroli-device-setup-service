@@ -1,8 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import net from "node:net";
-import { mkdtemp, rm, stat } from "node:fs/promises";
+import { chmod, mkdtemp, rm, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -17,7 +17,14 @@ const helperEntry = new URL("../../helper/service/helper-entry.js", import.meta.
 
 function spawnHelper(socketPath, scenario = "success", extraEnv = {}) {
   return spawn(process.execPath, [helperEntry], {
-    env: { ...process.env, MIROLI_HELPER_SOCKET: socketPath, MIROLI_MOCK_SCENARIO: scenario, ...extraEnv },
+    env: {
+      ...process.env,
+      MIROLI_HELPER_SOCKET: socketPath,
+      MIROLI_MOCK_SCENARIO: scenario,
+      MIROLI_HELPER_ALLOWED_UIDS: String(process.getuid()),
+      MIROLI_HELPER_ALLOWED_GIDS: String(process.getgid()),
+      ...extraEnv,
+    },
     stdio: "ignore",
   });
 }
@@ -49,6 +56,7 @@ async function waitReady(child, client) {
 
 async function startHelper(t, scenario = "success", extraEnv = {}) {
   const directory = await mkdtemp(path.join(os.tmpdir(), "miroli-helper-"));
+  await chmod(directory, 0o750);
   const socketPath = path.join(directory, "helper.sock");
   const child = spawnHelper(socketPath, scenario, extraEnv);
   t.after(async () => {
@@ -62,6 +70,10 @@ async function startHelper(t, scenario = "success", extraEnv = {}) {
 
 test("independent helper and client processes exchange sequential and parallel requests", { skip: !onLinux }, async (t) => {
   const { client, socketPath } = await startHelper(t);
+  assert.equal((await stat(path.dirname(socketPath))).mode & 0o777, 0o750);
+  const socketInfo = await stat(socketPath);
+  assert.equal(socketInfo.mode & 0o777, 0o660);
+  assert.equal(socketInfo.gid, process.getgid());
   const adapter = new UnixSocketNetworkManagerAdapter(client);
   assert.equal((await adapter.getStatus()).available, true);
   assert.equal((await adapter.scanWifi()).length, 3);
@@ -69,6 +81,20 @@ test("independent helper and client processes exchange sequential and parallel r
   const clients = Array.from({ length: 5 }, () => new HelperClient(new UnixSocketClient({ path: socketPath })));
   const results = await Promise.all(clients.map((item) => item.getStatus()));
   assert.equal(results.every((item) => item.available), true);
+});
+
+test("main Node Unix server rejects a client with a different real UID", { skip: !onLinux }, async (t) => {
+  const { socketPath } = await startHelper(t);
+  const nobodyUid = Number(spawnSync("id", ["-u", "nobody"], { encoding: "utf8" }).stdout.trim());
+  assert.ok(Number.isInteger(nobodyUid));
+  assert.notEqual(nobodyUid, process.getuid());
+  const script = "const n=require('node:net');const s=n.createConnection(process.argv[1]);s.on('error',()=>process.exit(0));s.on('close',()=>process.exit(0));s.on('data',()=>process.exit(2));";
+  const child = spawn("sudo", ["-n", "-u", "nobody", "-g", String(process.getgid()), process.execPath, "-e", script, socketPath], { stdio: "ignore" });
+  const exitCode = await new Promise((resolve, reject) => {
+    child.once("error", reject);
+    child.once("exit", resolve);
+  });
+  assert.equal(exitCode, 0);
 });
 
 test("helper returns normalized mock errors and never enables rollback by default", { skip: !onLinux }, async (t) => {

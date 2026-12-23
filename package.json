@@ -8,10 +8,15 @@
     "node": ">=22 <23"
   },
   "scripts": {
+    "install": "node scripts/build-native.js",
     "start": "node src/server/main.js",
     "dev:mock": "node src/server/mock-main.js",
     "test": "node --test",
     "test:unit": "node --test test/unit/*.test.js",
-    "test:integration-helper": "node --test test/integration-helper/*.test.js"
+    "test:integration-helper": "node --test test/integration-helper/*.test.js",
+    "build:native": "node scripts/build-native.js --force"
+  },
+  "devDependencies": {
+    "node-gyp": "^11.2.0"
   }
 }

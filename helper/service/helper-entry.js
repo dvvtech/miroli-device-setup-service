@@ -6,11 +6,13 @@ const socketPath = process.env.MIROLI_HELPER_SOCKET;
 const scenario = process.env.MIROLI_MOCK_SCENARIO ?? "success";
 if (!socketPath) throw new Error("MIROLI_HELPER_SOCKET is required");
 if (!MOCK_SCENARIOS.includes(scenario)) throw new Error("Unsupported mock scenario");
+const allowedUids = parseIdPolicy(process.env.MIROLI_HELPER_ALLOWED_UIDS, "MIROLI_HELPER_ALLOWED_UIDS");
+const allowedGids = parseIdPolicy(process.env.MIROLI_HELPER_ALLOWED_GIDS, "MIROLI_HELPER_ALLOWED_GIDS");
 const service = new HelperService({
   adapter: createMockAdapter(scenario, Number(process.env.MIROLI_MOCK_DELAY_MS ?? 0)),
   allowMockRollbackForTests: process.env.MIROLI_ALLOW_MOCK_ROLLBACK === "1",
 });
-const server = await new UnixSocketServer({ path: socketPath, service }).listen();
+const server = await new UnixSocketServer({ path: socketPath, service, allowedUids, allowedGids }).listen();
 const shutdown = async () => { await server.close(); process.exit(0); };
 process.once("SIGINT", shutdown);
 process.once("SIGTERM", shutdown);
@@ -25,4 +27,13 @@ function createMockAdapter(selectedScenario, delayMs) {
     };
   }
   return adapter;
+}
+
+function parseIdPolicy(value, name) {
+  if (typeof value !== "string" || value.length === 0) throw new Error(`${name} is required`);
+  const ids = value.split(",").map((part) => Number(part));
+  if (ids.length > 64 || ids.some((id) => !Number.isInteger(id) || id < 0 || id > 0xffffffff)) {
+    throw new Error(`${name} must be a comma-separated list of numeric IDs`);
+  }
+  return [...new Set(ids)];
 }
