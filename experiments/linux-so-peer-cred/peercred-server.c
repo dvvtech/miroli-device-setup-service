@@ -39,7 +39,13 @@ int main(int argc, char **argv) {
     int length = snprintf(response, sizeof(response), "%s pid=%ld uid=%lu gid=%lu\n",
                           accepted ? "accepted" : "rejected", (long)credentials.pid,
                           (unsigned long)credentials.uid, (unsigned long)credentials.gid);
-    (void)write(peer, response, (size_t)length);
+    ssize_t written = write(peer, response, (size_t)length);
+    if (written != length) {
+        close(peer);
+        close(listener);
+        unlink(path);
+        return 7;
+    }
     close(peer);
     close(listener);
     unlink(path);
