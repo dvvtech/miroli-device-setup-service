@@ -154,9 +154,18 @@ function assertResponseHasNoSecretFields(value, depth = 0) {
   }
   if (!value || typeof value !== "object") return;
   for (const [key, nested] of Object.entries(value)) {
-    if (/(?:password|passphrase|psk|token|cookie|secret)/iu.test(key)) {
+    if (isSecretFieldName(key)) {
       throw new HelperProtocolError("secret_in_response", "Helper response contains a forbidden field");
     }
     assertResponseHasNoSecretFields(nested, depth + 1);
   }
+}
+
+function isSecretFieldName(key) {
+  if (typeof key !== "string") return false;
+  const separated = key
+    .replace(/([A-Z]+)([A-Z][a-z])/gu, "$1_$2")
+    .replace(/([a-z0-9])([A-Z])/gu, "$1_$2")
+    .toLowerCase();
+  return /(?:^|[^a-z0-9])(?:password|passphrase|psk|token|cookie|secret)(?:$|[^a-z0-9])/u.test(separated);
 }

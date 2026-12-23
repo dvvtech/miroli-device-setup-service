@@ -13,6 +13,7 @@ export class RequestRateLimiter {
       scan: { count: 12, windowMs: 60_000 },
       connect: { count: 3, windowMs: 60_000 },
       operation: { count: 30, windowMs: 60_000 },
+      rollback: { count: 3, windowMs: 60_000 },
     },
   } = {}) {
     this.#now = now;

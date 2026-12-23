@@ -38,3 +38,21 @@ test("helper protocol validates credential requests without exposing them in res
   const safe = serializeHelperResponse({ id: "connect-1", result: { operationId: "op-1", state: "connecting" } });
   assert.equal(safe.toString("utf8").includes(password), false);
 });
+
+test("helper response rejects every secret field at top level and nested in objects or arrays", () => {
+  for (const field of ["password", "passphrase", "psk", "token", "cookie", "secret"]) {
+    assert.throws(() => serializeHelperResponse({ id: "field-1", result: { [field]: "synthetic-only" } }), { code: "secret_in_response" }, `top-level ${field}`);
+    assert.throws(() => serializeHelperResponse({ id: "field-2", result: { nested: { [field]: "synthetic-only" } } }), { code: "secret_in_response" }, `nested ${field}`);
+    assert.throws(() => serializeHelperResponse({ id: "field-3", result: { items: [{ [field]: "synthetic-only" }] } }), { code: "secret_in_response" }, `array ${field}`);
+  }
+});
+
+test("helper response allows ordinary operationId and non-secret fields", () => {
+  const frame = serializeHelperResponse({
+    id: "op-1",
+    result: { operationId: "operation-123", state: "connecting", attemptCount: 1 },
+  });
+  assert.equal(JSON.parse(frame.toString("utf8")).result.operationId, "operation-123");
+  assert.throws(() => serializeHelperResponse({ id: "op-2", result: { sessionToken: "synthetic-only" } }), { code: "secret_in_response" });
+  assert.throws(() => serializeHelperResponse({ id: "op-3", result: { pskValue: "synthetic-only" } }), { code: "secret_in_response" });
+});

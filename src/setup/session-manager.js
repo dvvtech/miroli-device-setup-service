@@ -3,7 +3,7 @@ import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 const digest = (value) => createHash("sha256").update(value, "utf8").digest();
 
 export class SetupSessionManager {
-  #bootstraps = new Map();
+  #bootstrap = null;
   #sessions = new Map();
   #now;
   #bootstrapTtlMs;
@@ -18,7 +18,10 @@ export class SetupSessionManager {
   createBootstrapToken() {
     this.#prune();
     const token = randomBytes(32).toString("base64url");
-    this.#bootstraps.set(digest(token).toString("hex"), this.#now() + this.#bootstrapTtlMs);
+    this.#bootstrap = {
+      hash: digest(token).toString("hex"),
+      expiresAt: this.#now() + this.#bootstrapTtlMs,
+    };
     return token;
   }
 
@@ -28,16 +31,12 @@ export class SetupSessionManager {
     }
     this.#prune();
     const tokenHash = digest(token);
-    const key = tokenHash.toString("hex");
-    const expiresAt = this.#bootstraps.get(key);
-    const expectedHash = expiresAt === undefined ? digest("invalid-bootstrap-token") : Buffer.from(key, "hex");
+    const active = this.#bootstrap;
+    const expectedHash = active ? Buffer.from(active.hash, "hex") : digest("invalid-bootstrap-token");
     const matches = timingSafeEqual(tokenHash, expectedHash);
-    if (!matches || expiresAt <= this.#now()) {
-      this.#bootstraps.delete(key);
-      return null;
-    }
+    if (!active || !matches || active.expiresAt <= this.#now()) return null;
 
-    this.#bootstraps.delete(key);
+    this.#bootstrap = null;
     const sessionId = randomBytes(32).toString("base64url");
     this.#sessions.set(digest(sessionId).toString("hex"), this.#now() + this.#sessionTtlMs);
     return { sessionId, expiresAt: this.#now() + this.#sessionTtlMs };
@@ -64,9 +63,7 @@ export class SetupSessionManager {
 
   #prune() {
     const now = this.#now();
-    for (const [key, expiresAt] of this.#bootstraps) {
-      if (expiresAt <= now) this.#bootstraps.delete(key);
-    }
+    if (this.#bootstrap?.expiresAt <= now) this.#bootstrap = null;
     for (const [key, expiresAt] of this.#sessions) {
       if (expiresAt <= now) this.#sessions.delete(key);
     }

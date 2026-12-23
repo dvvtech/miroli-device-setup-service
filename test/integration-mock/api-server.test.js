@@ -5,7 +5,7 @@ import { MockNetworkManagerAdapter } from "../../src/network/mock-network-manage
 import { SetupSessionManager } from "../../src/setup/session-manager.js";
 import { SetupStateMachine } from "../../src/setup/state-machine.js";
 
-async function createRunningServer({ listenerGate = true, setupMode = true, radioGate = false, adapter = new MockNetworkManagerAdapter(), logger = null } = {}) {
+async function createRunningServer({ listenerGate = true, setupMode = true, radioGate = false, allowMockRollbackForTests = false, adapter = new MockNetworkManagerAdapter(), logger = null } = {}) {
   const instance = createSetupServer({
     adapter,
     sessions: new SetupSessionManager(),
@@ -13,6 +13,7 @@ async function createRunningServer({ listenerGate = true, setupMode = true, radi
     listenerGate,
     setupMode,
     radioGate,
+    allowMockRollbackForTests,
     host: "192.168.4.1",
     loopbackTestHost: "127.0.0.1",
     allowedHosts: ["127.0.0.1", "localhost"],
@@ -73,6 +74,43 @@ test("API bootstraps a one-use session and returns no-store local data", async (
   assert.equal(replay.status, 401);
 });
 
+test("repeated bootstrap GET rotates the token; retry after a lost session response requires a new token", async (t) => {
+  const { instance, baseUrl } = await createRunningServer();
+  t.after(() => instance.stopListener());
+
+  const first = await (await fetch(`${baseUrl}/api/v1/bootstrap`)).json();
+  const second = await (await fetch(`${baseUrl}/api/v1/bootstrap`)).json();
+  assert.notEqual(first.token, second.token);
+  const stalePost = await fetch(`${baseUrl}/api/v1/session`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ token: first.token }),
+  });
+  assert.equal(stalePost.status, 401);
+
+  const firstSessionPost = await fetch(`${baseUrl}/api/v1/session`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ token: second.token }),
+  });
+  assert.equal(firstSessionPost.status, 201);
+  // Simulate that the client lost the POST response and its session cookie.
+  const repeatedPost = await fetch(`${baseUrl}/api/v1/session`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ token: second.token }),
+  });
+  assert.equal(repeatedPost.status, 401);
+
+  const retryToken = await (await fetch(`${baseUrl}/api/v1/bootstrap`)).json();
+  const retrySession = await fetch(`${baseUrl}/api/v1/session`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ token: retryToken.token }),
+  });
+  assert.equal(retrySession.status, 201);
+});
+
 test("API reads mock networks and rejects cross-origin requests", async (t) => {
   const { instance, baseUrl } = await createRunningServer();
   t.after(() => instance.stopListener());
@@ -113,4 +151,45 @@ test("listener stops when setup mode is disabled", async (t) => {
   t.after(() => instance.stopListener());
   instance.setSetupMode(false);
   await assert.rejects(fetch(`${baseUrl}/`));
+});
+
+test("GET operation status never triggers rollback, even for a failed operation", async (t) => {
+  const adapter = new MockNetworkManagerAdapter({ scenario: "wrong-password" });
+  const { operationId } = await adapter.beginConnect({ ssid: "Example-Home", password: "synthetic-test-secret" });
+  const { instance, baseUrl } = await createRunningServer({ adapter });
+  t.after(() => instance.stopListener());
+  const { cookie } = await authenticate(baseUrl);
+
+  const response = await fetch(`${baseUrl}/api/v1/operations/${operationId}`, { headers: { cookie } });
+  assert.equal(response.status, 200);
+  const operation = await response.json();
+  assert.equal(operation.state, "failed");
+  assert.equal(operation.error, "wrong_password");
+  assert.equal(adapter.rollbackCount, 0);
+});
+
+test("rollback is a separate POST behind a closed live gate and explicit mock-test gate", async (t) => {
+  const adapter = new MockNetworkManagerAdapter({ scenario: "connect-error-rollback" });
+  const { operationId } = await adapter.beginConnect({ ssid: "Example-Home", password: "synthetic-test-secret" });
+  const closed = await createRunningServer({ adapter });
+  t.after(() => closed.instance.stopListener());
+  const { cookie } = await authenticate(closed.baseUrl);
+
+  const denied = await fetch(`${closed.baseUrl}/api/v1/operations/${operationId}/rollback`, {
+    method: "POST",
+    headers: { cookie },
+  });
+  assert.equal(denied.status, 423);
+  assert.equal(adapter.rollbackCount, 0);
+
+  await closed.instance.stopListener();
+  const mockEnabled = await createRunningServer({ adapter, allowMockRollbackForTests: true });
+  t.after(() => mockEnabled.instance.stopListener());
+  const mockSession = await authenticate(mockEnabled.baseUrl);
+  const allowed = await fetch(`${mockEnabled.baseUrl}/api/v1/operations/${operationId}/rollback`, {
+    method: "POST",
+    headers: { cookie: mockSession.cookie },
+  });
+  assert.equal(allowed.status, 202);
+  assert.equal(adapter.rollbackCount, 1);
 });

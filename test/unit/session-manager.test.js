@@ -12,6 +12,25 @@ test("bootstrap token is random and can be exchanged only once", () => {
   assert.equal(sessions.exchangeBootstrapToken(token), null);
 });
 
+test("a repeated bootstrap request rotates the active token", () => {
+  const sessions = new SetupSessionManager();
+  const firstToken = sessions.createBootstrapToken();
+  const secondToken = sessions.createBootstrapToken();
+  assert.notEqual(firstToken, secondToken);
+  assert.equal(sessions.exchangeBootstrapToken(firstToken), null);
+  assert.ok(sessions.exchangeBootstrapToken(secondToken));
+});
+
+test("a token whose response was lost can be replaced by a new bootstrap request", () => {
+  const sessions = new SetupSessionManager();
+  const lostResponseToken = sessions.createBootstrapToken();
+  // The client did not retain the first response and asks for a fresh bootstrap.
+  const retryToken = sessions.createBootstrapToken();
+  assert.notEqual(lostResponseToken, retryToken);
+  assert.equal(sessions.exchangeBootstrapToken(lostResponseToken), null);
+  assert.ok(sessions.exchangeBootstrapToken(retryToken));
+});
+
 test("bootstrap token expires", () => {
   let now = 1_000;
   const sessions = new SetupSessionManager({ now: () => now, bootstrapTtlMs: 500 });

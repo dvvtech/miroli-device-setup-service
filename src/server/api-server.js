@@ -38,6 +38,7 @@ export function createSetupServer({
   listenerGate = false,
   setupMode = false,
   radioGate = false,
+  allowMockRollbackForTests = false,
   host = "192.168.4.1",
   port = 80,
   loopbackTestHost = null,
@@ -53,7 +54,6 @@ export function createSetupServer({
   let gate = listenerGate;
   let setupEnabled = setupMode;
   const bindingPolicy = new ListenerBindingPolicy({ apAddress: host, loopbackTestHost });
-  const rolledBack = new Set();
   const server = createServer((request, response) => {
     void handleRequest(request, response).catch(() => {
       request.resume();
@@ -191,18 +191,28 @@ export function createSetupServer({
       }
       try {
         const operation = await adapter.getOperationStatus(operationMatch[1]);
-        if (operation.state === "connected") {
-          transitionIfAllowed(stateMachine, "CONNECTED");
-        } else if (operation.state === "failed") {
-          transitionIfAllowed(stateMachine, "RECOVERY");
-          if (!rolledBack.has(operation.id)) {
-            rolledBack.add(operation.id);
-            await adapter.rollback(operation.id);
-          }
-        }
         sendJson(response, 200, safeOperation(operation));
       } catch (error) {
         sendSafeError(response, 404, normalizeError(error));
+      }
+      return;
+    }
+
+    const rollbackMatch = url.pathname.match(/^\/api\/v1\/operations\/([a-zA-Z0-9-]{1,64})\/rollback$/u);
+    if (rollbackMatch && request.method === "POST") {
+      if (!rateLimiter.allow("rollback", request.socket.remoteAddress)) {
+        return sendJson(response, 429, { error: "rate_limited" });
+      }
+      if (!radioGate && !allowMockRollbackForTests) {
+        request.resume();
+        sendJson(response, 423, { error: "radio_mutations_disabled" });
+        return;
+      }
+      try {
+        const result = await adapter.rollback(rollbackMatch[1]);
+        sendJson(response, 202, { operationId: rollbackMatch[1], rollback: result.restored ? "complete" : "requested" });
+      } catch (error) {
+        sendSafeError(response, 503, normalizeError(error));
       }
       return;
     }
