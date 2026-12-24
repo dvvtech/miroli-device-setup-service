@@ -267,12 +267,47 @@ export class TryConnector {
           // deadline, delete the late-created permanent profile before
           // reporting the timeout (its path is recorded on the error).
           onTimeout: async (latePromise, timeoutError) => {
-            let late;
-            try {
-              late = await latePromise;
-            } catch {
-              throw timeoutError; // creation ultimately failed: nothing to clean up
+            // Bound the wait for the late result by a finite grace window so a
+            // never-settling D-Bus call cannot hang run() past the deadline.
+            let timer = null;
+            const settled = latePromise.then(
+              (late) => ({ late }),
+              (error) => ({ error }),
+            );
+            const outcome = await Promise.race([
+              settled,
+              new Promise((resolve) => {
+                timer = setTimeout(() => resolve("grace-expired"), this.#timeoutMs);
+              }),
+            ]);
+            clearTimeout(timer);
+            if (outcome === "grace-expired") {
+              // Outcome unknown: the profile may or may not have been created.
+              // Report exactly that — never claim it was deleted. If the call
+              // ever settles successfully afterwards, best-effort delete it in
+              // the background and log the result.
+              settled.then(async ({ late }) => {
+                if (!late) return;
+                try {
+                  await this.#deleteCandidate(ctx, late.path, timeoutError);
+                } catch (error) {
+                  this.#logger?.warn?.("tryConnect: background cleanup of late permanent profile failed",
+                    { path: late.path, code: error?.code });
+                }
+              });
+              throw new TryConnectError("permanent_creation_outcome_unknown", "create-permanent",
+                "Permanent profile creation did not settle within the grace window after the deadline; "
+                  + "its outcome is unknown and a permanent profile may still exist in NetworkManager",
+                {
+                  tempPath,
+                  permanentPath: null,
+                  permanentMayRemain: true,
+                  permanentOutcomeUnknown: true,
+                  cause: timeoutError,
+                });
             }
+            if (outcome.error) throw timeoutError; // creation ultimately failed: nothing to clean up
+            const late = outcome.late;
             ctx.permanentPath = late.path;
             timeoutError.permanentPath = late.path;
             await this.#deleteCandidate(ctx, late.path, timeoutError);

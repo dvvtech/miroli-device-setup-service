@@ -21,10 +21,11 @@ function settingsFor({ id, uuid, ssid = "HomeNet", type = "802-11-wireless" }) {
 }
 
 class FakeNmClient {
-  constructor({ tempBehavior = "ok", permanentBehavior = "ok", throwOnPermanentCreate = false, holdActivation = false, failPermanentDelete = false, hangOn = null, latePermanentCreateMs = 0 } = {}) {
+  constructor({ tempBehavior = "ok", permanentBehavior = "ok", throwOnPermanentCreate = false, holdActivation = false, failPermanentDelete = false, hangOn = null, latePermanentCreateMs = 0, hangPermanentCreate = false } = {}) {
     this.failPermanentDelete = failPermanentDelete;
     this.hangOn = hangOn;
     this.latePermanentCreateMs = latePermanentCreateMs;
+    this.hangPermanentCreate = hangPermanentCreate;
     this.calls = [];
     this.profiles = new Map([
       ["/Settings/90", settingsFor({ id: `miroli-setup-${OLD_UUID}`, uuid: OLD_UUID, ssid: "OldNet" })],
@@ -60,6 +61,7 @@ class FakeNmClient {
   async addConnection2(settings, flags) {
     const isPermanent = settings.connection.id.startsWith("miroli-permanent-");
     if (isPermanent && this.throwOnPermanentCreate) throw new Error("create-permanent-boom");
+    if (isPermanent && this.hangPermanentCreate) await new Promise(() => {});
     if (isPermanent && this.latePermanentCreateMs > 0) {
       await new Promise((resolve) => setTimeout(resolve, this.latePermanentCreateMs));
     }
@@ -247,9 +249,9 @@ test("ordinary candidate cleanup still runs after the overall deadline expires",
 });
 
 test("late AddConnection2(TO_DISK) success after deadline is deleted by compensation", async () => {
-  // Permanent creation takes 150ms but the whole attempt deadline is 60ms:
+  // Permanent creation takes 90ms: past the 60ms deadline, within the grace window:
   // the profile appears in NM only after the timeout error has been decided.
-  const client = new FakeNmClient({ latePermanentCreateMs: 150 });
+  const client = new FakeNmClient({ latePermanentCreateMs: 90 });
   await assert.rejects(
     makeConnector(client).run({ ssid: "HomeNet", password: "secret-home-pw" }),
     (e) => {
@@ -268,7 +270,7 @@ test("late AddConnection2(TO_DISK) success after deadline is deleted by compensa
 });
 
 test("undeletable late permanent: permanent_candidate_cleanup_failed with permanentMayRemain", async () => {
-  const client = new FakeNmClient({ latePermanentCreateMs: 150, failPermanentDelete: true });
+  const client = new FakeNmClient({ latePermanentCreateMs: 90, failPermanentDelete: true });
   await assert.rejects(
     makeConnector(client).run({ ssid: "HomeNet", password: "secret-home-pw" }),
     (e) => {
@@ -283,6 +285,25 @@ test("undeletable late permanent: permanent_candidate_cleanup_failed with perman
   const remainingIds = [...client.profiles.values()].map((s) => s.connection.id);
   assert.ok(remainingIds.some((id) => id.startsWith("miroli-permanent-")), "candidate indeed remains");
   assert.ok(remainingIds.includes("miroli-setup-attempt-uuid-1"), "temp still kept");
+});
+
+test("never-settling AddConnection2(TO_DISK): bounded grace, outcome explicitly unknown", async () => {
+  const client = new FakeNmClient({ hangPermanentCreate: true });
+  const started = Date.now();
+  await assert.rejects(
+    makeConnector(client).run({ ssid: "HomeNet", password: "secret-home-pw" }),
+    (e) => {
+      assert.equal(e.code, "permanent_creation_outcome_unknown");
+      assert.equal(e.permanentOutcomeUnknown, true);
+      assert.equal(e.permanentMayRemain, true);
+      assert.equal(e.permanentPath, null);
+      assert.equal(e.cause?.code, "attempt_timeout");
+      return true;
+    },
+  );
+  assert.ok(Date.now() - started < 2000, "run() must not hang on the late result");
+  const remainingIds = [...client.profiles.values()].map((s) => s.connection.id);
+  assert.ok(remainingIds.includes("miroli-setup-attempt-uuid-1"), "temp kept");
 });
 
 test("isOwnTempProfile triple check incl. lookalike and SSID mismatch", () => {
