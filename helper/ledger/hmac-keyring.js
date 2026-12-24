@@ -3,6 +3,7 @@ import { randomBytes } from "node:crypto";
 import path from "node:path";
 import { hmacSha256 } from "./canonicalize-operation.js";
 import { identityUnavailable, ledgerUnavailable } from "./ledger-errors.js";
+import { assertProtectedFile } from "./protected-file.js";
 
 export const KEYRING_FILENAME = "hmac-keyring.json";
 const KEY_BYTES = 32;
@@ -49,6 +50,7 @@ export function keyringPath(stateDir) {
 export function loadKeyring(stateDir) {
   const file = keyringPath(stateDir);
   if (!existsSync(file)) throw identityUnavailable("HMAC keyring is missing", { reason: "keyring_missing" });
+  assertProtectedFile(file, 0o600, "HMAC keyring file");
   let parsed;
   try {
     parsed = JSON.parse(readFileSync(file, "utf8"));

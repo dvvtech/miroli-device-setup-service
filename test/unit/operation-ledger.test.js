@@ -199,6 +199,140 @@ test("tombstone capacity blocks new unique operations but not known repeats", as
   assert.equal(repeat.operationId, knownId);
 });
 
+class StubAdapter {
+  constructor({ beginError = null, matchesExpected = true, plannedId = "profile-1" } = {}) {
+    this.beginError = beginError;
+    this.matchesExpected = matchesExpected;
+    this.plannedId = plannedId;
+    this.beginCalls = 0;
+    this.rollbackCalls = 0;
+    this.planCalls = 0;
+  }
+  async planResourceChanges() {
+    this.planCalls += 1;
+    return [{
+      resourceId: this.plannedId, resourceType: "profile", existedBefore: false,
+      createdForOperation: true, changedByOperation: true, proofMethod: "created-by-operation",
+      before: null, after: { autoconnect: true }, canRestore: true,
+    }];
+  }
+  async beginConnect() {
+    this.beginCalls += 1;
+    if (this.beginError) throw this.beginError;
+    return { operationId: "native-1", state: "connecting" };
+  }
+  async getOperationStatus() { return { state: "failed", error: "wrong_password" }; }
+  async inspectResourceState(entry) {
+    return { resourceId: entry.resourceId, exists: true, active: false, inUse: false, matchesExpected: this.matchesExpected };
+  }
+  async rollback() { this.rollbackCalls += 1; return { restored: true }; }
+}
+
+test("ambiguous adapter error becomes unknown, never failed, and holds the slot", async (t) => {
+  const adapter = new StubAdapter({ beginError: Object.assign(new Error("reply lost"), { code: "network_manager_unavailable" }) });
+  const { ledger } = await makeLedger(t, { adapter });
+  const operationId = randomUUID();
+  const result = await ledger.beginConnect({ operationId, ssid: "Example-Home", password: SECRET });
+  assert.equal(result.state, "unknown");
+  assert.equal(result.error, "operation_outcome_unknown");
+  const entries = ledger.repository.listResourceChanges(ledger.deviceEpoch, operationId);
+  assert.ok(entries.every((e) => e.changeState === "applying"));
+  await assert.rejects(
+    ledger.beginConnect({ operationId: randomUUID(), ssid: "Example-Home", password: SECRET }),
+    { code: "operation_in_progress" },
+  );
+});
+
+test("adapter error explicitly confirmed as failure becomes failed", async (t) => {
+  const adapter = new StubAdapter({
+    beginError: Object.assign(new Error("no such network"), { code: "network_not_found", confirmedFailure: true }),
+  });
+  const { ledger } = await makeLedger(t, { adapter });
+  const operationId = randomUUID();
+  const result = await ledger.beginConnect({ operationId, ssid: "Example-Home", password: SECRET });
+  assert.equal(result.state, "failed");
+  assert.equal(result.error, "network_not_found");
+  const entries = ledger.repository.listResourceChanges(ledger.deviceEpoch, operationId);
+  assert.ok(entries.every((e) => e.changeState === "failed_confirmed"));
+});
+
+test("rollback is refused without side effects when current state does not match expected", async (t) => {
+  const adapter = new StubAdapter({ matchesExpected: false });
+  const { ledger } = await makeLedger(t, { adapter });
+  const operationId = randomUUID();
+  await ledger.beginConnect({ operationId, ssid: "Example-Home", password: SECRET });
+  await ledger.refreshOperation(operationId);
+  const result = await ledger.rollback(operationId);
+  assert.equal(result.state, "failed");
+  assert.equal(result.rollback.state, "unknown");
+  assert.equal(adapter.rollbackCalls, 0);
+});
+
+test("rollback proceeds only with proven ownership and matching current state", async (t) => {
+  const adapter = new StubAdapter({ matchesExpected: true });
+  const { ledger } = await makeLedger(t, { adapter });
+  const operationId = randomUUID();
+  await ledger.beginConnect({ operationId, ssid: "Example-Home", password: SECRET });
+  await ledger.refreshOperation(operationId);
+  const result = await ledger.rollback(operationId);
+  assert.equal(result.rollback.state, "completed");
+  assert.equal(adapter.rollbackCalls, 1);
+  // Slot released after completed rollback: a fresh operation is admitted.
+  const fresh = await ledger.beginConnect({ operationId: randomUUID(), ssid: "Example-Home", password: SECRET });
+  assert.equal(fresh.state, "in_progress");
+});
+
+test("resumed starting operation reuses the stored plan, not a changed new plan", async (t) => {
+  const adapter = new StubAdapter({ plannedId: "profile-original" });
+  let shouldCrash = true;
+  const hooks = { afterIntent: async () => { if (shouldCrash) { shouldCrash = false; throw crashError(); } } };
+  const { ledger } = await makeLedger(t, { adapter, hooks });
+  const operationId = randomUUID();
+  await assert.rejects(
+    ledger.beginConnect({ operationId, ssid: "Example-Home", password: SECRET }),
+    { code: "__simulated_crash__" },
+  );
+  adapter.plannedId = "profile-changed-after-restart";
+  const resumed = await ledger.beginConnect({ operationId, ssid: "Example-Home", password: SECRET });
+  assert.equal(resumed.state, "in_progress");
+  assert.equal(adapter.planCalls, 1);
+  const ids = ledger.repository.listResourceChanges(ledger.deviceEpoch, operationId).map((e) => e.resourceId);
+  assert.ok(ids.includes("profile-original"));
+  assert.equal(ids.includes("profile-changed-after-restart"), false);
+});
+
+test("keyring manifest listing different key versions than the keyring fails closed", async () => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "miroli-ledger-"));
+  try {
+    const stateDir = path.join(directory, "state");
+    const ledger = openOperationLedger({ stateDir, adapter: new MockNetworkManagerAdapter(), initialProvisioning: true });
+    ledger.close();
+    const manifestPath = path.join(stateDir, "keyring-manifest.json");
+    const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
+    manifest.keyVersions = [1, 2];
+    const { writeFile } = await import("node:fs/promises");
+    await writeFile(manifestPath, JSON.stringify(manifest));
+    assert.throws(
+      () => openOperationLedger({ stateDir, adapter: new MockNetworkManagerAdapter() }),
+      { code: "identity_unavailable" },
+    );
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("keyring file with group/other permissions is rejected or tightened on POSIX", { skip: process.platform === "win32" }, async (t) => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "miroli-ledger-"));
+  const stateDir = path.join(directory, "state");
+  const ledger = openOperationLedger({ stateDir, adapter: new MockNetworkManagerAdapter(), initialProvisioning: true });
+  ledger.close();
+  const { chmod, stat } = await import("node:fs/promises");
+  await chmod(path.join(stateDir, "hmac-keyring.json"), 0o644);
+  const reopened = openOperationLedger({ stateDir, adapter: new MockNetworkManagerAdapter() });
+  t.after(async () => { try { reopened.close(); } catch { /* ignore */ } await rm(directory, { recursive: true, force: true }); });
+  assert.equal((await stat(path.join(stateDir, "hmac-keyring.json"))).mode & 0o777, 0o600);
+});
+
 test("canonical fingerprint excludes requestId and field order", () => {
   const epoch = randomUUID();
   const op = randomUUID();

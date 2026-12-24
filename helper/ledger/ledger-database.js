@@ -3,10 +3,13 @@ import path from "node:path";
 import Database from "better-sqlite3";
 import { LEDGER_MIGRATIONS, LEDGER_SCHEMA_VERSION } from "./ledger-schema.js";
 import { ledgerUnavailable } from "./ledger-errors.js";
+import { assertProtectedFile } from "./protected-file.js";
 
 export const LEDGER_DB_FILENAME = "operation-ledger.sqlite";
 
 export function openLedgerDatabase(stateDir) {
+  // Files created by SQLite itself (db/WAL/journal) must not inherit a wide umask.
+  try { process.umask(0o077); } catch { /* best effort */ }
   try {
     mkdirSync(stateDir, { recursive: true, mode: 0o700 });
     try { chmodSync(stateDir, 0o700); } catch { /* best effort on non-POSIX */ }
@@ -17,8 +20,10 @@ export function openLedgerDatabase(stateDir) {
   const existed = existsSync(dbPath);
   let db;
   try {
+    if (existed) assertProtectedFile(dbPath, 0o600, "Operation ledger database file");
     const fd = openSync(dbPath, "a", 0o600);
     closeSync(fd);
+    assertProtectedFile(dbPath, 0o600, "Operation ledger database file");
     db = new Database(dbPath);
     db.pragma("journal_mode = WAL");
     db.pragma("synchronous = FULL");

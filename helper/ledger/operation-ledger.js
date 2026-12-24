@@ -6,6 +6,7 @@ import { createInitialKeyring, loadKeyring, writeJsonAtomic } from "./hmac-keyri
 import { LedgerRepository } from "./ledger-repository.js";
 import { openLedgerDatabase } from "./ledger-database.js";
 import { identityUnavailable, ledgerUnavailable, LedgerError } from "./ledger-errors.js";
+import { assertProtectedFile } from "./protected-file.js";
 
 export const RESET_JOURNAL_FILENAME = "reset-journal.json";
 export const IDENTITY_MANIFEST_FILENAME = "identity-manifest.json";
@@ -123,16 +124,24 @@ export class OperationLedger {
       return this.#public(this.#requireRow(operationId));
     }
 
-    const planned = await this.#plannedEntries({ operationId, ...credentials });
-    const all = [gateEntry(operationId), ...planned];
-    // Transaction A per entry: durable intent, separate from applying.
-    for (const entry of all) {
+    // The resource plan is fixed exactly once: the first lifecycle run stores
+    // every intent entry in one transaction A. A resumed run (state starting)
+    // reuses the stored entries and never calls planResourceChanges again, so
+    // a changed adapter plan after restart cannot silently alter the operation.
+    let planned;
+    if (entries.length > 0) {
+      planned = entries.filter((e) => e.resourceType !== GATE_RESOURCE_TYPE);
+    } else {
+      planned = await this.#plannedEntries({ operationId, ...credentials });
+      const all = [gateEntry(operationId), ...planned];
       this.repository.transaction(() => {
-        this.repository.insertResourceChange({ deviceEpoch, operationId, kind: "connect", ...entry });
+        for (const entry of all) {
+          this.repository.insertResourceChange({ deviceEpoch, operationId, kind: "connect", ...entry });
+        }
       });
-      await this.hooks.afterIntent?.(entry);
+      for (const entry of all) await this.hooks.afterIntent?.(entry);
+      entries = this.repository.listResourceChanges(deviceEpoch, operationId).filter((e) => e.kind === "connect");
     }
-    entries = this.repository.listResourceChanges(deviceEpoch, operationId).filter((e) => e.kind === "connect");
     const undecided = entries.filter((e) => e.changeState === "intent");
     // Transaction B per entry: separate durable applying commit.
     for (const entry of undecided) {
@@ -147,13 +156,24 @@ export class OperationLedger {
       native = await this.adapter.beginConnect({ ssid: credentials.ssid, password: credentials.password });
     } catch (error) {
       if (error?.code === "__simulated_crash__") throw error;
-      const code = SAFE_RESULT_CODES.has(error?.code) ? error.code : "connection_failed";
-      this.repository.transaction(() => {
-        for (const entry of entries) {
-          this.repository.setResourceChangeState(deviceEpoch, operationId, "connect", entry.resourceId, "failed_confirmed", code);
-        }
-        this.#finishOperationTxn(operationId, "failed", code, planned.length > 0);
-      });
+      if (error?.confirmedFailure === true) {
+        // Adapter explicitly confirmed a terminal failure with no ambiguous
+        // side effect: this is the only adapter-error path allowed to fail.
+        const code = SAFE_RESULT_CODES.has(error?.code) ? error.code : "connection_failed";
+        this.repository.transaction(() => {
+          for (const entry of entries) {
+            this.repository.setResourceChangeState(deviceEpoch, operationId, "connect", entry.resourceId, "failed_confirmed", code);
+          }
+          this.#finishOperationTxn(operationId, "failed", code, planned.length > 0);
+        });
+      } else {
+        // An exception may mean the action happened and only the reply was
+        // lost: outcome is unproven, so the operation becomes unknown, the
+        // entries stay `applying`, the slot stays held, and no retry is made.
+        this.repository.transaction(() => {
+          this.repository.updateOperation(deviceEpoch, operationId, { state: "unknown" }, this.now());
+        });
+      }
       return this.#public(this.#requireRow(operationId));
     }
     await this.hooks.afterAdapterCall?.(native);
@@ -261,7 +281,15 @@ export class OperationLedger {
     }
     if (!row.rollbackRequired) return this.#public(row);
 
-    const safe = planned.every((e) => e.changeState === "applied_confirmed" && e.canRestore);
+    const rollbackEntries = this.repository.listResourceChanges(this.deviceEpoch, normalized).filter((e) => e.kind === "rollback");
+    if (rollbackEntries.some((e) => e.changeState === "applying" || e.changeState === "applied_confirmed")) {
+      this.repository.transaction(() => {
+        this.repository.updateOperation(this.deviceEpoch, normalized, { rollbackState: "unknown" }, this.now());
+      });
+      return this.#public(this.#requireRow(normalized));
+    }
+
+    const safe = await this.#rollbackIsSafe(planned);
     if (!safe) {
       this.repository.transaction(() => {
         this.repository.updateOperation(this.deviceEpoch, normalized, { rollbackState: "unknown", resultCode: row.resultCode }, this.now());
@@ -272,8 +300,8 @@ export class OperationLedger {
     this.repository.transaction(() => {
       this.repository.updateOperation(this.deviceEpoch, normalized, { rollbackState: "requested" }, this.now());
     });
-    for (const entry of planned) {
-      this.repository.transaction(() => {
+    this.repository.transaction(() => {
+      for (const entry of planned) {
         this.repository.insertResourceChange({
           deviceEpoch: this.deviceEpoch, operationId: normalized, kind: "rollback",
           resourceId: entry.resourceId, resourceType: entry.resourceType,
@@ -281,9 +309,9 @@ export class OperationLedger {
           changedByOperation: entry.changedByOperation, proofMethod: entry.proofMethod,
           before: entry.after, after: entry.before, canRestore: entry.canRestore,
         });
-      });
-      await this.hooks.afterIntent?.({ ...entry, kind: "rollback" });
-    }
+      }
+    });
+    for (const entry of planned) await this.hooks.afterIntent?.({ ...entry, kind: "rollback" });
     for (const entry of planned) {
       this.repository.transaction(() => {
         this.repository.setResourceChangeState(this.deviceEpoch, normalized, "rollback", entry.resourceId, "applying");
@@ -295,12 +323,20 @@ export class OperationLedger {
       await this.adapter.rollback(row.nativeOperationId ?? normalized);
     } catch (error) {
       if (error?.code === "__simulated_crash__") throw error;
-      this.repository.transaction(() => {
-        for (const entry of planned) {
-          this.repository.setResourceChangeState(this.deviceEpoch, normalized, "rollback", entry.resourceId, "failed_confirmed", "connection_failed");
-        }
-        this.repository.updateOperation(this.deviceEpoch, normalized, { rollbackState: "failed" }, this.now());
-      });
+      if (error?.confirmedFailure === true) {
+        this.repository.transaction(() => {
+          for (const entry of planned) {
+            this.repository.setResourceChangeState(this.deviceEpoch, normalized, "rollback", entry.resourceId, "failed_confirmed", "connection_failed");
+          }
+          this.repository.updateOperation(this.deviceEpoch, normalized, { rollbackState: "failed" }, this.now());
+        });
+      } else {
+        // Unconfirmed rollback outcome: entries stay applying, rollback is
+        // unknown, slot stays held; no blind retry.
+        this.repository.transaction(() => {
+          this.repository.updateOperation(this.deviceEpoch, normalized, { rollbackState: "unknown" }, this.now());
+        });
+      }
       return this.#public(this.#requireRow(normalized));
     }
     await this.hooks.afterAdapterCall?.();
@@ -312,6 +348,28 @@ export class OperationLedger {
       this.repository.releaseConnectSlot(this.deviceEpoch, normalized);
     });
     return this.#public(this.#requireRow(normalized));
+  }
+
+  // Rollback safety (contract §4.2): every planned entry must be proven owned
+  // by this operation and the adapter must freshly confirm the resource still
+  // matches the expected post-operation state (optimistic concurrency), is
+  // not active/in use, and has the recorded identity. Any doubt -> not safe.
+  async #rollbackIsSafe(planned) {
+    if (typeof this.adapter?.inspectResourceState !== "function") return false;
+    for (const entry of planned) {
+      if (entry.changeState !== "applied_confirmed" || !entry.canRestore) return false;
+      if (!entry.proofMethod || (!entry.createdForOperation && !entry.changedByOperation)) return false;
+      let current;
+      try {
+        current = await this.adapter.inspectResourceState({ ...entry });
+      } catch {
+        return false;
+      }
+      if (!current || current.resourceId !== entry.resourceId) return false;
+      if (current.exists !== true || current.matchesExpected !== true) return false;
+      if (current.active === true || current.inUse === true) return false;
+    }
+    return true;
   }
 
   // ---- retention / recovery ----------------------------------------------
@@ -436,6 +494,9 @@ export function openOperationLedger({ stateDir, adapter = null, initialProvision
     if (markers.length !== 3) {
       throw identityUnavailable("Device identity artifacts are incomplete or damaged", { reason: "identity_artifacts_incomplete" });
     }
+    assertProtectedFile(journalPath, 0o600, "Reset journal file");
+    assertProtectedFile(identityPath, 0o600, "Identity manifest file");
+    assertProtectedFile(manifestPath, 0o600, "Keyring manifest file");
     const journal = readJson(journalPath, "reset journal");
     const identity = readJson(identityPath, "identity manifest");
     const manifest = readJson(manifestPath, "keyring manifest");
@@ -446,7 +507,11 @@ export function openOperationLedger({ stateDir, adapter = null, initialProvision
       throw identityUnavailable("Device epoch disagreement across identity artifacts");
     }
     keyring = loadKeyring(stateDir);
-    if (manifest.currentKeyVersion !== keyring.currentVersion) {
+    const manifestVersions = Array.isArray(manifest.keyVersions) ? [...manifest.keyVersions].sort((a, b) => a - b) : null;
+    if (manifest.currentKeyVersion !== keyring.currentVersion
+        || !manifestVersions
+        || manifestVersions.length !== keyring.versions().length
+        || manifestVersions.some((v, i) => v !== keyring.versions()[i])) {
       throw identityUnavailable("Keyring manifest disagrees with keyring");
     }
   }
