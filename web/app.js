@@ -10,6 +10,10 @@ const openAppLink = document.querySelector("#open-app");
 let sessionReady = false;
 let busy = false;
 let connectWatchActive = false;
+// Local watcher generation: bumped per watchConnectionOutcome() run so a
+// probe resolving after its watcher was superseded can never apply a stale
+// outcome (or redirect) from a previous attempt.
+let connectWatchGeneration = 0;
 // Terminal latch for the ambiguous outcome: once set, the watcher is done
 // for good and no further connect POST may be started from this page.
 let connectOutcomeUnknown = false;
@@ -111,15 +115,24 @@ function displayError(error) {
 //     redirect, only a manual "Открыть Miroli" link.
 // Budgets mirror the production helper defaults (helper-entry passes no
 // overrides): TryConnector overall attempt 30s, then AP recovery
-// 3 x 10s waits + 2 x 1s pauses = 32s; plus a small margin. A reachable
-// status at/after the deadline means the device is still in setup.
+// 3 x 10s waits + 2 x 1s pauses = 32s. The Web outcome watch in
+// src/server/api-server.js (OUTCOME_WATCH_MS) runs for 75s from acceptance
+// (attempt + recovery + margin) and only then stops applying helper
+// outcomes on its own timer. The frontend deadline must stay strictly past
+// that Web deadline — otherwise the UI can latch "ambiguous" while the Web
+// process is about to apply the terminal outcome (the old 72s vs 75s race).
+// The extra margin is exactly one poll interval plus one request timeout:
+// after the Web deadline a probe is still issued, and a probe that started
+// just before the deadline is allowed to complete (or abort) and be
+// processed before any ambiguous outcome is finalized. A reachable status
+// at/after the deadline means the device is still in setup.
 const MAIN_APP_URL = "https://app.miroli.tech/";
 const CONNECT_ATTEMPT_TIMEOUT_MS = 30_000;
 const CONNECT_RECOVERY_BUDGET_MS = 32_000;
-const CONNECT_WATCH_MARGIN_MS = 10_000;
-const CONNECT_WATCH_DEADLINE_MS = CONNECT_ATTEMPT_TIMEOUT_MS + CONNECT_RECOVERY_BUDGET_MS + CONNECT_WATCH_MARGIN_MS;
+const WEB_OUTCOME_WATCH_MS = 75_000;
 const CONNECT_STATUS_POLL_MS = 2_000;
 const CONNECT_STATUS_REQUEST_TIMEOUT_MS = 5_000;
+const CONNECT_WATCH_DEADLINE_MS = WEB_OUTCOME_WATCH_MS + CONNECT_STATUS_POLL_MS + CONNECT_STATUS_REQUEST_TIMEOUT_MS;
 // One failed probe can be a transient hiccup; only a sustained outage
 // proves the radio actually left the Setup AP.
 const CONNECT_OUTAGE_PROBES = 2;
@@ -168,6 +181,7 @@ function finishConnectionRecoveryFailed() {
 async function watchConnectionOutcome() {
   if (connectWatchActive || connectOutcomeUnknown) return;
   connectWatchActive = true;
+  const watchGeneration = ++connectWatchGeneration;
   const deadline = Date.now() + CONNECT_WATCH_DEADLINE_MS;
   let consecutiveFailures = 0;
   let sawOutage = false;
@@ -176,6 +190,7 @@ async function watchConnectionOutcome() {
       const remaining = deadline - Date.now();
       await sleep(remaining > 0 ? Math.min(CONNECT_STATUS_POLL_MS, remaining) : 0);
       const payload = await probeStatus();
+      if (watchGeneration !== connectWatchGeneration) return;
       const now = Date.now();
       if (payload?.state === "CONNECTED") {
         // Confirmed success reported by the existing API: hand off.

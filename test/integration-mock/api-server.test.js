@@ -319,6 +319,46 @@ test("confirmed failure returns to SETUP_READY (never CONNECTED) and retry can s
   assert.equal((await getStatus()).state, "CONNECTED");
 });
 
+test("mock recovery_failed scenario: Web state stays RECOVERY and retry is 409 connect_busy", async (t) => {
+  const adapter = new MockNetworkManagerAdapter({ scenario: "recovery-failed", connectDelayMs: 20 });
+  const { instance, baseUrl } = await createRunningServer({ adapter, allowMockConnectForTests: true });
+  t.after(() => instance.stopListener());
+  const { cookie } = await authenticate(baseUrl);
+  const getStatus = async () => (await fetch(`${baseUrl}/api/v1/status`, { headers: { cookie } })).json();
+
+  const first = await postConnect(baseUrl, cookie, { ssid: "Example-Home", password: "synthetic-test-secret", security: "WPA2-PSK" });
+  assert.equal(first.status, 202);
+  await assert.rejects(adapter.waitForCurrentAttempt(), { code: "connection_failed" });
+  const terminal = await getStatus();
+  assert.equal(terminal.state, "RECOVERY", "never SETUP_READY/CONNECTED after recovery_failed");
+  assert.equal(terminal.connectOutcome, "recovery_failed");
+
+  const retry = await postConnect(baseUrl, cookie, { ssid: "Example-Home", password: "synthetic-test-secret", security: "WPA2-PSK" });
+  assert.equal(retry.status, 409, "retry blocked after recovery_failed");
+  assert.deepEqual(await retry.json(), { error: "connect_busy" });
+  assert.equal((await adapter.getStatus()).connectGeneration, 1, "blocked retry consumed no generation");
+  assert.equal((await getStatus()).connectOutcome, "recovery_failed");
+});
+
+test("mock temp-delete-failed scenario: Web never reports CONNECTED and retry is 409", async (t) => {
+  const adapter = new MockNetworkManagerAdapter({ scenario: "temp-delete-failed", connectDelayMs: 20 });
+  const { instance, baseUrl } = await createRunningServer({ adapter, allowMockConnectForTests: true });
+  t.after(() => instance.stopListener());
+  const { cookie } = await authenticate(baseUrl);
+  const getStatus = async () => (await fetch(`${baseUrl}/api/v1/status`, { headers: { cookie } })).json();
+
+  const first = await postConnect(baseUrl, cookie, { ssid: "Example-Home", password: "synthetic-test-secret", security: "WPA2-PSK" });
+  assert.equal(first.status, 202);
+  const result = await adapter.waitForCurrentAttempt();
+  assert.equal(result.tempDeleted, false);
+  const terminal = await getStatus();
+  assert.equal(terminal.state, "RECOVERY");
+  assert.equal(terminal.connectOutcome, "recovery_failed", "connected without tempDeleted is not success");
+
+  const retry = await postConnect(baseUrl, cookie, { ssid: "Example-Home", password: "synthetic-test-secret", security: "WPA2-PSK" });
+  assert.equal(retry.status, 409);
+});
+
 test("late outcome of a previous attempt cannot move the state of a newer attempt", async (t) => {
   // Controllable adapter speaking the existing get-status outcome contract:
   // generation increments per attempt, outcome cleared at reservation.

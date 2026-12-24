@@ -424,9 +424,14 @@ async function startOpenConnect(app) {
   assert.equal(app.count("POST", "/api/v1/wifi/connect"), 1);
 }
 
-// Budgets as wired in app.js: attempt 30s + AP recovery 32s + margin 10s.
-const WATCH_DEADLINE_MS = 72_000;
+// Budgets as wired in app.js (F7): the frontend deadline (82s) stays past
+// the Web outcome watch (75s in src/server/api-server.js) by one poll
+// interval (2s) plus one status-request timeout (5s), so a terminal
+// outcome applied by the Web process near its own deadline is still read
+// by the browser instead of being pre-empted by an ambiguous latch.
 const POLL_MS = 2_000;
+const WEB_OUTCOME_WATCH_MS = 75_000;
+const WATCH_DEADLINE_MS = WEB_OUTCOME_WATCH_MS + POLL_MS + 5_000;
 
 test("app.js: HTTP 202 does not redirect immediately and locks the UI during connection", async () => {
   const app = await loadAppForConnect();
@@ -509,7 +514,7 @@ test("app.js: a single status timeout neither redirects nor ends the watch", asy
   assert.equal(app.byId("connect").disabled, false);
 });
 
-test("app.js: sustained unavailability past the 72s deadline is ambiguous — no auto redirect, manual link only", async () => {
+test("app.js: sustained unavailability past the 82s deadline is ambiguous — no auto redirect, manual link only", async () => {
   const app = await loadAppForConnect({ statusReachable: () => false });
   await startOpenConnect(app);
   assert.deepEqual(app.redirects, []);
@@ -548,6 +553,48 @@ test("app.js: sustained unavailability past the 72s deadline is ambiguous — no
   // Navigation happens only now, on the user's click, to the exact URL.
   link.listeners.click({ preventDefault() {} });
   assert.deepEqual(app.redirects, [MAIN_APP_URL]);
+});
+
+test("app.js F7: terminal failed outcome arriving after the old 72s frontend deadline (within the Web 75s watch) is applied, not latched ambiguous", async () => {
+  // AP is unreachable while the attempt + recovery run, then the Setup AP
+  // comes back at 74s with the Web-confirmed terminal failure. The old
+  // frontend deadline (72s) would already have latched ambiguous; the
+  // reconciled deadline (82s) must read this outcome instead.
+  const app = await loadAppForConnect({
+    statusReachable: (now) => now >= 74_000,
+    statusState: () => "SETUP_READY",
+    statusOutcome: () => "failed",
+  });
+  await startOpenConnect(app);
+
+  await app.clock.advance(73_000);
+  assert.equal(app.byId("message").textContent, "Подключаемся к сети…", "still watching past the old 72s deadline");
+  assert.notEqual(app.byId("message").dataset.kind, "ambiguous", "not latched ambiguous at 72s");
+  assert.equal(app.byId("open-app").hidden, true);
+
+  await app.clock.advance(2_000);
+  assert.deepEqual(app.redirects, []);
+  assert.equal(app.byId("message").dataset.kind, "error");
+  assert.match(app.byId("message").textContent, /Не удалось подключиться/u);
+  assert.equal(app.byId("connect").disabled, false, "UI unlocked by the confirmed failure, retry allowed");
+  assert.equal(app.byId("open-app").hidden, true, "no ambiguous manual-link state");
+  assert.equal(app.count("POST", "/api/v1/wifi/connect"), 1);
+});
+
+test("app.js F7: recovery_failed arriving after the old 72s deadline stays fail-closed, not ambiguous", async () => {
+  const app = await loadAppForConnect({
+    statusReachable: (now) => now >= 74_000,
+    statusState: () => "RECOVERY",
+    statusOutcome: (now) => (now >= 74_000 ? "recovery_failed" : undefined),
+  });
+  await startOpenConnect(app);
+
+  await app.clock.advance(74_000);
+  assert.deepEqual(app.redirects, []);
+  assert.equal(app.byId("message").dataset.kind, "ambiguous");
+  assert.match(app.byId("message").textContent, /Настройка завершена не полностью/u);
+  assert.equal(app.byId("open-app").hidden, false);
+  assert.equal(app.byId("connect").disabled, true, "retry stays locked after recovery_failed");
 });
 
 test("app.js: confirmed CONNECTED state from the existing status API navigates to the main app", async () => {
@@ -616,7 +663,7 @@ test("app.js F1-A/E: connectOutcome failed with confirmed SETUP_READY ends the w
   assert.deepEqual(app.redirects, []);
 
   // Helper/Web report the ordinary terminal failure on the very first
-  // probe — no preceding outage, no waiting for the 72s deadline.
+  // probe — no preceding outage, no waiting for the watch deadline.
   app.state.statusState = () => "SETUP_READY";
   app.state.statusOutcome = () => "failed";
   await app.clock.advance(POLL_MS);

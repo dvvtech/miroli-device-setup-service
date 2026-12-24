@@ -9,6 +9,15 @@ export const MOCK_SCENARIOS = Object.freeze([
   "network-unavailable",
   "ipv4-missing",
   "connect-error-rollback",
+  // Mirrors the production TryConnector result { outcome: "connected",
+  // tempDeleted: false }: the permanent connection is up but the temp
+  // profile was not verifiably deleted, so the adapter must report the
+  // fail-closed "recovery_failed" outcome and latch the retry block.
+  "temp-delete-failed",
+  // Mirrors a failed attempt whose AP recovery is NOT confirmed: the
+  // adapter reports "recovery_failed" (never a retryable "failed") and
+  // latches the retry block.
+  "recovery-failed",
 ]);
 
 const SAMPLE_NETWORKS = Object.freeze([
@@ -26,16 +35,24 @@ export class MockNetworkManagerAdapter extends NetworkManagerAdapter {
   // Same in-memory outcome contract as the D-Bus adapter (see there).
   #connectGeneration = 0;
   #lastConnectOutcome = null;
+  // Latched on any "recovery_failed" outcome, exactly as in production:
+  // further tryConnect calls fail with "connect_busy" for the lifetime of
+  // this adapter instance and never consume a generation.
+  #retryBlocked = false;
+  #apActive = false;
+  #wifiState = "managed";
+  #tempDeleted;
   #connectDelayMs;
   #tryConnectCount = 0;
 
-  constructor({ scenario = "success", connectDelayMs = 0 } = {}) {
+  constructor({ scenario = "success", connectDelayMs = 0, tempDeleted = true } = {}) {
     super();
     if (!MOCK_SCENARIOS.includes(scenario)) {
       throw new TypeError("Unknown mock scenario");
     }
     this.#scenario = scenario;
     this.#connectDelayMs = connectDelayMs;
+    this.#tempDeleted = tempDeleted === true;
   }
 
   get tryConnectCount() {
@@ -57,7 +74,7 @@ export class MockNetworkManagerAdapter extends NetworkManagerAdapter {
     if (this.#scenario === "network-manager-unavailable") {
       throw new MockNetworkError("network_manager_unavailable");
     }
-    if (this.#currentAttempt) {
+    if (this.#currentAttempt || this.#retryBlocked) {
       const error = new Error("A connection attempt is already in progress");
       error.code = "connect_busy";
       throw error;
@@ -67,31 +84,62 @@ export class MockNetworkManagerAdapter extends NetworkManagerAdapter {
     this.#lastConnectOutcome = null;
     const scenario = this.#scenario;
     const delayMs = this.#connectDelayMs;
+    const tempDeleted = this.#tempDeleted;
     const attempt = (async () => {
       if (delayMs > 0) await new Promise((resolve) => setTimeout(resolve, delayMs));
+      if (scenario === "temp-delete-failed") {
+        return { outcome: "connected", tempDeleted: false, ipv4Address: "192.0.2.25" };
+      }
       const failureByScenario = {
         "scan-error": "network_manager_unavailable",
         "wrong-password": "wrong_password",
         "network-unavailable": "network_not_found",
         "connect-error-rollback": "connection_failed",
+        // The attempt fails and AP recovery is not confirmed (see the
+        // rejection handler below): terminal outcome "recovery_failed".
+        "recovery-failed": "connection_failed",
       };
       if (failureByScenario[scenario]) throw new MockNetworkError(failureByScenario[scenario]);
       if (scenario === "ipv4-missing") throw new MockNetworkError("ipv4_not_obtained");
-      return { outcome: "connected", ipv4Address: "192.0.2.25" };
+      return { outcome: "connected", tempDeleted, ipv4Address: "192.0.2.25" };
     })();
     this.#currentAttempt = attempt;
     const clear = () => { if (this.#currentAttempt === attempt) this.#currentAttempt = null; };
     // Outcome is recorded before the busy slot is released, mirroring the
-    // D-Bus adapter: a get-status after settlement always sees it.
+    // D-Bus adapter: a get-status after settlement always sees it. The
+    // recording rules are the production ones: "connected" only on
+    // outcome "connected" with tempDeleted === true; a connected result
+    // without confirmed temp deletion is the fail-closed
+    // "recovery_failed"; an ordinary failure in this mock always ends
+    // with confirmed AP recovery, so it stays a retryable "failed" —
+    // except the "recovery-failed" scenario, whose recovery is
+    // unconfirmed by construction.
+    const recordOutcome = (outcome) => {
+      if (this.#connectGeneration !== generation) return;
+      this.#lastConnectOutcome = outcome;
+      if (outcome === "recovery_failed") this.#retryBlocked = true;
+      if (outcome === "failed") {
+        this.#apActive = true;
+        this.#wifiState = "ap";
+      }
+      if (outcome === "connected") {
+        this.#apActive = false;
+        this.#wifiState = "managed";
+      }
+    };
     attempt.then(
       (result) => {
-        if (this.#connectGeneration === generation) {
-          this.#lastConnectOutcome = result?.outcome === "connected" ? "connected" : "failed";
+        if (result?.outcome === "connected" && result.tempDeleted === true) {
+          recordOutcome("connected");
+        } else if (result?.outcome === "connected") {
+          recordOutcome("recovery_failed");
+        } else {
+          recordOutcome("failed");
         }
         clear();
       },
       () => {
-        if (this.#connectGeneration === generation) this.#lastConnectOutcome = "failed";
+        recordOutcome(scenario === "recovery-failed" ? "recovery_failed" : "failed");
         clear();
       },
     );
@@ -118,13 +166,19 @@ export class MockNetworkManagerAdapter extends NetworkManagerAdapter {
     if (this.#scenario === "network-manager-unavailable") {
       throw new MockNetworkError("network_manager_unavailable");
     }
+    // Same significant field set as the production D-Bus adapter's
+    // getStatus() (helper/network/network-manager-dbus-adapter.js).
     return {
       available: true,
-      wifiState: "managed",
+      wifiState: this.#wifiState,
+      interface: "wlan0",
       activeConnection: "mock-home-profile",
       ipv4Address: "192.0.2.10",
+      deviceState: 100,
+      connecting: this.#currentAttempt !== null,
       connectGeneration: this.#connectGeneration,
       connectOutcome: this.#lastConnectOutcome,
+      apActive: this.#apActive,
     };
   }
 
@@ -170,13 +224,20 @@ export class MockNetworkManagerAdapter extends NetworkManagerAdapter {
     if (operation.state !== "connecting") return this.#publicOperation(operation);
 
     const resultByScenario = {
-      success: { state: "connected", ipv4Address: "192.0.2.25" },
+      // Legacy operation contract mirrors the production rule: a
+      // connected operation requires confirmed temp deletion — without
+      // it the operation must not report "connected".
+      success: this.#tempDeleted
+        ? { state: "connected", ipv4Address: "192.0.2.25" }
+        : { state: "failed", error: "connection_failed" },
       "scan-error": { state: "failed", error: "network_manager_unavailable" },
       "network-manager-unavailable": { state: "failed", error: "network_manager_unavailable" },
       "wrong-password": { state: "failed", error: "wrong_password" },
       "network-unavailable": { state: "failed", error: "network_not_found" },
       "ipv4-missing": { state: "connected" },
       "connect-error-rollback": { state: "failed", error: "connection_failed" },
+      "temp-delete-failed": { state: "failed", error: "connection_failed" },
+      "recovery-failed": { state: "failed", error: "connection_failed" },
     };
     Object.assign(operation, resultByScenario[operation.scenario]);
     return this.#publicOperation(operation);
