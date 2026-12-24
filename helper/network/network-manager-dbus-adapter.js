@@ -3,7 +3,7 @@ import {
 } from "./nm-dbus-client.js";
 import { TryConnector } from "./try-connect.js";
 import {
-  readApUuidAnchor, restoreSetupAp, reconcileStartup,
+  readApUuidAnchor, restoreSetupAp,
 } from "./setup-ap.js";
 
 const WIFI_DEVICE_TYPE = 2;
@@ -124,36 +124,6 @@ export class NetworkManagerDbusAdapter {
   /** Internal/testing hook: promise of the running AP recovery, or null. */
   waitForCurrentRecovery() {
     return this.#currentRecovery;
-  }
-
-  /** Startup/post-restart reconciliation (§2.4) using current NM facts only. */
-  async reconcileOnStartup({ setupTriggered = false } = {}) {
-    let expectedApUuid = null;
-    try {
-      expectedApUuid = await this.#expectedApUuid();
-    } catch (error) {
-      this.#logger?.warn?.("Setup AP anchor unavailable during reconciliation", { code: error?.code });
-    }
-    return reconcileStartup({
-      client: this.#client,
-      expectedApUuid,
-      setupTriggered,
-      wasInSetupSession: this.#inSetupSession,
-      promoteTemp: this.#connector
-        ? (input) => this.#connector.promoteExistingTemp(input) : null,
-      restoreOptions: {
-        interfaceName: this.#interfaceName,
-        ...(this.#setupAp?.restoreOptions ?? {}),
-        logger: this.#logger,
-      },
-      logger: this.#logger,
-    });
-  }
-
-  /** Subscribe to NetworkManager restarts; returns unsubscribe. No-op without client support. */
-  watchForNmRestart(callback) {
-    if (typeof this.#client.watchNmRestarts !== "function") return () => {};
-    return this.#client.watchNmRestarts(callback);
   }
 
   /**

@@ -189,16 +189,47 @@ test("restore retries activation a bounded number of times, then reports failure
   assert.equal(broken.mutations().filter((c) => c.m === "activate").length, 3);
 });
 
-test("restore with missing AP profile: temp already deleted, no activation attempted", async () => {
+test("restore with missing AP profile: temp is kept, no activation attempted", async () => {
   const client = new FakeClient();
   client.profiles.delete("/Settings/50");
   await assert.rejects(restoreSetupAp({
     client, expectedApUuid: AP_UUID,
     temp: { path: "/Settings/90", expectedUuid: OLD_UUID, expectedSsid: "OldNet" },
     ...FAST,
-  }), (e) => e.code === "setup_ap_recovery_failed" && e.stage === "find-ap" && e.tempDeleted === true);
-  assert.ok(!client.profiles.has("/Settings/90"));
+  }), (e) => e.code === "setup_ap_recovery_failed" && e.stage === "find-ap" && e.tempDeleted === false);
+  assert.ok(client.profiles.has("/Settings/90"), "temp kept until AP existence is confirmed");
+  assert.equal(client.mutations().filter((c) => c.m === "delete").length, 0);
   assert.equal(client.mutations().filter((c) => c.m === "activate").length, 0);
+});
+
+test("restore refuses an AP profile whose wireless mode is not ap", async () => {
+  const client = new FakeClient();
+  const ap = client.profiles.get("/Settings/50");
+  client.profiles.set("/Settings/50", {
+    ...ap,
+    "802-11-wireless": { ...ap["802-11-wireless"], mode: "infrastructure" },
+  });
+  assert.equal(await findSetupApProfile(client, AP_UUID), null);
+  await assert.rejects(restoreSetupAp({
+    client, expectedApUuid: AP_UUID,
+    temp: { path: "/Settings/90", expectedUuid: OLD_UUID, expectedSsid: "OldNet" },
+    ...FAST,
+  }), (e) => e.code === "setup_ap_recovery_failed" && e.stage === "find-ap");
+  assert.ok(client.profiles.has("/Settings/90"), "temp kept when AP mode check fails");
+});
+
+test("restore requires a real Wi-Fi device (DeviceType check) before deleting temp", async () => {
+  const client = new FakeClient();
+  client.getDevices = async () => [
+    { path: "/Devices/3", interfaceName: "wlan0", deviceType: 1, state: 100, mode: null },
+  ];
+  await assert.rejects(restoreSetupAp({
+    client, expectedApUuid: AP_UUID,
+    temp: { path: "/Settings/90", expectedUuid: OLD_UUID, expectedSsid: "OldNet" },
+    ...FAST,
+  }), (e) => e.code === "setup_ap_recovery_failed" && e.stage === "find-device");
+  assert.ok(client.profiles.has("/Settings/90"), "temp kept when no Wi-Fi device");
+  assert.equal(client.mutations().filter((c) => c.m === "delete").length, 0);
 });
 
 // --- reconcileStartup --------------------------------------------------------

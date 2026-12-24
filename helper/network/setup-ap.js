@@ -43,7 +43,13 @@ export async function readApUuidAnchor({ anchorPath = DEFAULT_AP_ANCHOR_PATH } =
     const stat = await handle.stat();
     if (!stat.isFile()) throw anchorError("anchor_invalid", "Setup AP UUID anchor is not a regular file");
     if (process.platform !== "win32") {
-      if (stat.uid !== 0) throw anchorError("anchor_permissions", "Setup AP UUID anchor is not owned by root");
+      // Production helper runs as root and the anchor is root-owned. When the
+      // reader itself is unprivileged (dev/CI), the file must be owned by the
+      // reader's own uid instead — never by a third party.
+      const expectedUid = process.getuid?.() === 0 ? 0 : process.getuid?.();
+      if (stat.uid !== expectedUid) {
+        throw anchorError("anchor_permissions", "Setup AP UUID anchor has an unexpected owner");
+      }
       if ((stat.mode & 0o777) !== 0o600) {
         throw anchorError("anchor_permissions", "Setup AP UUID anchor must have mode 0600");
       }
@@ -65,6 +71,7 @@ export function isSetupApProfile(settings, expectedUuid) {
   return Boolean(con)
     && con.id === SETUP_AP_PROFILE_ID
     && con.type === "802-11-wireless"
+    && settings?.["802-11-wireless"]?.mode === "ap"
     && String(con.uuid ?? "").toLowerCase() === String(expectedUuid ?? "").toLowerCase()
     && Boolean(expectedUuid);
 }
@@ -115,9 +122,11 @@ async function waitForApActivated(client, activePath, { expectedConnectionPath, 
 
 /**
  * Restore the Setup AP after a failed connection attempt (stage 4):
- * delete the verified temp profile first, then activate the trusted AP
- * profile by path and confirm Activated + IPv4 — retrying the activation a
- * bounded number of times. Activation alone never counts as restored.
+ * first verify that the trusted AP profile and the Wi-Fi device exist —
+ * the temp profile is deleted only once recovery is known to be possible —
+ * then delete the verified temp profile, activate the AP by path and confirm
+ * Activated + IPv4, retrying the activation a bounded number of times.
+ * Activation alone never counts as restored.
  */
 export async function restoreSetupAp({
   client,
@@ -132,6 +141,23 @@ export async function restoreSetupAp({
   now = () => Date.now(),
   logger = null,
 } = {}) {
+  // Verify recovery prerequisites BEFORE deleting anything: a trusted AP
+  // profile (anchored UUID, wireless, mode=ap) and a real Wi-Fi device.
+  const ap = await findSetupApProfile(client, expectedApUuid);
+  if (!ap) {
+    throw new SetupApError("setup_ap_recovery_failed",
+      "Setup AP recovery aborted: trusted Setup AP profile not found",
+      { stage: "find-ap", tempDeleted: false });
+  }
+
+  const devices = await client.getDevices();
+  const device = devices.find((d) => d.interfaceName === interfaceName && d.deviceType === 2);
+  if (!device) {
+    throw new SetupApError("setup_ap_recovery_failed",
+      "Setup AP recovery aborted: Wi-Fi device not found",
+      { stage: "find-device", tempDeleted: false });
+  }
+
   let tempDeleted = false;
   if (temp?.path) {
     try {
@@ -146,22 +172,6 @@ export async function restoreSetupAp({
         "Setup AP recovery aborted: verified temp profile could not be deleted",
         { stage: "delete-temp", tempDeleted: false, tempPath: temp.path, cause: error });
     }
-  }
-
-  const ap = await findSetupApProfile(client, expectedApUuid);
-  if (!ap) {
-    throw new SetupApError("setup_ap_recovery_failed",
-      "Setup AP recovery aborted: trusted Setup AP profile not found",
-      { stage: "find-ap", tempDeleted });
-  }
-
-  const devices = await client.getDevices();
-  const device = devices.find((d) => d.interfaceName === interfaceName && d.deviceType === 2)
-    ?? devices.find((d) => d.interfaceName === interfaceName);
-  if (!device) {
-    throw new SetupApError("setup_ap_recovery_failed",
-      "Setup AP recovery aborted: Wi-Fi device not found",
-      { stage: "find-device", tempDeleted });
   }
 
   let lastError = null;

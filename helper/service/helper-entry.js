@@ -41,29 +41,10 @@ const service = new HelperService({
   ledger,
   allowMockRollbackForTests: process.env.MIROLI_ALLOW_MOCK_ROLLBACK === "1",
 });
-// Stage 4 (only with the tryConnect flag on; gate 1B still applies to real
-// radio use): reconcile current NM facts before accepting requests, then
-// re-reconcile by ourselves when NetworkManager restarts — no HTTP needed.
-let stopWatchingNm = () => {};
-if (adapterMode === "dbus-next" && tryConnectEnabled) {
-  try {
-    const outcome = await adapter.reconcileOnStartup({
-      setupTriggered: process.env.MIROLI_SETUP_TRIGGERED === "1",
-    });
-    console.warn("startup reconciliation:", JSON.stringify(outcome));
-  } catch (error) {
-    console.warn("startup reconciliation failed:", error?.code ?? "error");
-  }
-  stopWatchingNm = adapter.watchForNmRestart(() => {
-    adapter.reconcileOnStartup({ setupTriggered: process.env.MIROLI_SETUP_TRIGGERED === "1" })
-      .catch((error) => console.warn("post-restart reconciliation failed:", error?.code ?? "error"));
-  });
-}
+// Startup reconciliation and NetworkManager-restart watching are deferred to
+// a separate task; only per-attempt AP recovery (inside the adapter) is wired.
 const server = await new UnixSocketServer({ path: socketPath, service, allowedUids, allowedGids }).listen();
-const shutdown = async () => {
-  try { stopWatchingNm(); } catch { /* already stopped */ }
-  await server.close(); try { ledger.close(); } catch { /* already closed */ } process.exit(0);
-};
+const shutdown = async () => { await server.close(); try { ledger.close(); } catch { /* already closed */ } process.exit(0); };
 process.once("SIGINT", shutdown);
 process.once("SIGTERM", shutdown);
 
