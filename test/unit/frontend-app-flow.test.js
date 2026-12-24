@@ -12,12 +12,16 @@ class StubElement {
     this.type = "";
     this.dataset = {};
     this.options = [];
+    this.children = [];
+    this.className = "";
+    this.innerHTML = "";
+    this.attributes = {};
     this.listeners = {};
   }
   addEventListener(event, handler) { this.listeners[event] = handler; }
-  setAttribute() {}
-  append(child) { this.options.push(child); }
-  replaceChildren(...children) { this.options = [...children]; }
+  setAttribute(name, value) { this.attributes[name] = value; }
+  append(child) { this.options.push(child); this.children.push(child); }
+  replaceChildren(...children) { this.options = [...children]; this.children = [...children]; }
 }
 
 async function flush(rounds = 30) {
@@ -56,7 +60,7 @@ test("app.js initializes a session and loads networks without wedging busy state
     ["GET /api/v1/bootstrap", "POST /api/v1/session", "GET /api/v1/status", "GET /api/v1/wifi/networks"],
   );
   const networkSelect = byId("network");
-  assert.deepEqual(networkSelect.options.map((option) => option.value), ["", "Example-Home"]);
+  assert.deepEqual(networkSelect.children.map((item) => item.value), ["Example-Home"]);
   assert.equal(byId("refresh").disabled, false);
   assert.equal(byId("status").textContent, "Зеркало готово к настройке");
 });
@@ -119,7 +123,7 @@ test("app.js keeps Refresh disabled until status resolves and ignores clicks dur
     ["GET /api/v1/bootstrap", "POST /api/v1/session", "GET /api/v1/status", "GET /api/v1/wifi/networks"],
   );
   assert.equal(byId("refresh").disabled, false);
-  assert.deepEqual(byId("network").options.map((option) => option.value), ["", "Example-Home"]);
+  assert.deepEqual(byId("network").children.map((item) => item.value), ["Example-Home"]);
 });
 
 test("app.js releases busy state when status fails so the user can retry refreshing", async () => {
@@ -162,6 +166,77 @@ test("app.js releases busy state when status fails so the user can retry refresh
   await flush();
 
   assert.equal(calls.filter((call) => call.path === "/api/v1/wifi/networks").length, 1);
-  assert.deepEqual(byId("network").options.map((option) => option.value), ["", "Example-Home"]);
+  assert.deepEqual(byId("network").children.map((item) => item.value), ["Example-Home"]);
   assert.equal(byId("refresh").disabled, false);
+});
+
+function collectText(element) {
+  const parts = [element.textContent ?? ""];
+  for (const child of element.children ?? []) parts.push(collectText(child));
+  return parts.filter(Boolean).join(" ");
+}
+
+test("app.js shows SSID with a lock for secured networks only, without security label or signal", async () => {
+  const source = await readFile(new URL("../../web/app.js", import.meta.url), "utf8");
+  const elements = new Map();
+  const byId = (id) => {
+    if (!elements.has(id)) elements.set(id, new StubElement(id));
+    return elements.get(id);
+  };
+  const document = {
+    querySelector: (selector) => byId(selector.replace(/^#/, "")),
+    createElement: (tag) => new StubElement(tag),
+  };
+  const fetch = async (path) => {
+    const reply = (status, payload) => ({ ok: status >= 200 && status < 300, status, json: async () => payload });
+    if (path === "/api/v1/bootstrap") return reply(200, { token: "test-bootstrap-token" });
+    if (path === "/api/v1/session") return reply(201, { authenticated: true });
+    if (path === "/api/v1/status") return reply(200, { setupMode: true, state: "SETUP_READY" });
+    if (path === "/api/v1/wifi/networks") {
+      return reply(200, {
+        networks: [
+          { ssid: "Secure-Home", signal: 80, security: "WPA2-PSK" },
+          { ssid: "Cafe-Guest", signal: 54, security: "Open" },
+          { ssid: "Future-Net", signal: 67, security: "WPA3-SAE" },
+        ],
+      });
+    }
+    return reply(404, { error: "operation_failed" });
+  };
+
+  vm.runInNewContext(source, { document, fetch, console }, { filename: "app.js" });
+  await flush();
+
+  const items = byId("network").children;
+  assert.deepEqual(items.map((item) => item.value), ["Secure-Home", "Cafe-Guest", "Future-Net"]);
+  assert.deepEqual(items.map((item) => item.dataset.ssid), ["Secure-Home", "Cafe-Guest", "Future-Net"]);
+
+  // SSID is displayed exactly, and neither security labels nor signal percentages leak into visible text.
+  const visibleText = items.map(collectText).join(" ");
+  assert.equal(collectText(items[0]).includes("Secure-Home"), true);
+  assert.equal(collectText(items[1]).includes("Cafe-Guest"), true);
+  assert.equal(visibleText.includes("WPA2-PSK"), false);
+  assert.equal(visibleText.includes("WPA3"), false);
+  assert.equal(visibleText.includes("Open"), false);
+  assert.equal(visibleText.includes("80%"), false);
+  assert.equal(visibleText.includes("54%"), false);
+  assert.equal(visibleText.includes("67%"), false);
+
+  const lockOf = (item) => item.children.find((child) => child.className.split(/\s+/).includes("network-lock-icon"));
+
+  // Secured networks (WPA2-PSK and WPA3-SAE) show the inline SVG lock; the open network does not.
+  assert.equal(items[0].dataset.secured, "true");
+  assert.match(lockOf(items[0])?.innerHTML ?? "", /<svg\b/u);
+  assert.equal(items[2].dataset.secured, "true");
+  assert.match(lockOf(items[2])?.innerHTML ?? "", /<svg\b/u);
+  assert.equal(items[1].dataset.secured, "false");
+  assert.equal(lockOf(items[1]), undefined);
+
+  // Selection still drives the connect flow: pick the secured network, then type a password.
+  items[0].listeners.click();
+  assert.equal(items[0].dataset.selected, "true");
+  assert.equal(items[0].attributes["aria-selected"], "true");
+  byId("password").value = "correct-password";
+  byId("password").listeners.input();
+  assert.equal(byId("connect").disabled, false);
 });

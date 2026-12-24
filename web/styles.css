@@ -42,7 +42,7 @@ h1 { margin: 0; font-size: clamp(1.75rem, 8vw, 2.3rem); line-height: 1.15; lette
 h2 { margin: 0; font-size: 1.15rem; }
 .muted { margin: 5px 0 0; color: var(--muted); font-size: .9rem; }
 .field-label { display: block; margin: 17px 0 8px; font-size: .9rem; font-weight: 650; }
-select, input {
+input {
   width: 100%;
   min-height: 50px;
   padding: 0 13px;
@@ -52,8 +52,20 @@ select, input {
   color: inherit;
   font: inherit;
 }
-select:focus, input:focus, button:focus-visible { outline: 3px solid rgba(40, 103, 199, .25); outline-offset: 2px; }
-select:disabled, input:disabled { color: #8692a0; background: #f6f8fa; }
+input:focus, button:focus-visible { outline: 3px solid rgba(40, 103, 199, .25); outline-offset: 2px; }
+input:disabled { color: #8692a0; background: #f6f8fa; }
+.network-list { display: flex; flex-direction: column; gap: 8px; max-height: min(46vh, 340px); overflow-y: auto; }
+.network-option {
+  display: flex; align-items: center; gap: 10px; width: 100%; min-height: 52px;
+  padding: 10px 13px; border: 1px solid var(--border); border-radius: 12px;
+  background: #fff; color: inherit; font: inherit; text-align: left; cursor: pointer;
+}
+.network-option[data-selected="true"] { border-color: var(--accent); background: #eef4fc; box-shadow: inset 0 0 0 1px var(--accent); }
+.network-option:disabled { color: #8692a0; background: #f6f8fa; cursor: not-allowed; }
+.network-ssid { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.network-lock-icon { flex: 0 0 auto; display: inline-flex; color: #344054; }
+.network-lock-icon svg { width: 20px; height: 20px; display: block; }
+.network-empty { margin: 0; padding: 13px; border: 1px dashed var(--border); border-radius: 12px; color: var(--muted); background: #f6f8fa; }
 .password-row { display: flex; gap: 8px; align-items: center; }
 .password-row input { min-width: 0; }
 button { font: inherit; cursor: pointer; }

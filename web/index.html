@@ -25,10 +25,10 @@
           <button id="refresh" class="icon-button" type="button" aria-label="Обновить список сетей" title="Обновить">↻</button>
         </div>
 
-        <label class="field-label" for="network">Домашняя Wi-Fi сеть</label>
-        <select id="network" autocomplete="off" disabled>
-          <option value="">Загрузка сетей…</option>
-        </select>
+        <span class="field-label" id="network-label">Домашняя Wi-Fi сеть</span>
+        <div id="network" class="network-list" role="listbox" aria-labelledby="network-label">
+          <p class="network-empty">Загрузка сетей…</p>
+        </div>
 
         <label class="field-label" for="password">Пароль сети</label>
         <div class="password-row">

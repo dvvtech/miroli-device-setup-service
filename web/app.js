@@ -1,5 +1,5 @@
 const statusElement = document.querySelector("#status");
-const networkSelect = document.querySelector("#network");
+const networkList = document.querySelector("#network");
 const passwordInput = document.querySelector("#password");
 const refreshButton = document.querySelector("#refresh");
 const togglePasswordButton = document.querySelector("#toggle-password");
@@ -8,6 +8,15 @@ const messageElement = document.querySelector("#message");
 
 let sessionReady = false;
 let busy = false;
+let selectedNetworkSsid = "";
+let networkItems = [];
+
+// Inline SVG padlock (no external assets). Shown only for secured networks.
+const LOCK_ICON_SVG = `<svg viewBox="0 0 24 24" width="20" height="20" fill="none" aria-hidden="true" focusable="false"><path d="M8 10V7a4 4 0 1 1 8 0v3" fill="none" stroke="currentColor" stroke-width="2.4"/><rect x="4" y="10" width="16" height="11" rx="2.5" fill="currentColor"/><circle cx="12" cy="15.2" r="1.9" fill="#fff"/><rect x="11.15" y="15.2" width="1.7" height="3.1" rx="0.85" fill="#fff"/></svg>`;
+
+function isSecuredNetwork(network) {
+  return Boolean(network.security) && network.security !== "Open";
+}
 
 function showMessage(message, kind = "") {
   messageElement.textContent = message;
@@ -18,11 +27,23 @@ function showMessage(message, kind = "") {
 function setBusy(value) {
   busy = value;
   refreshButton.disabled = value || !sessionReady;
-  networkSelect.disabled = value || !sessionReady || networkSelect.options.length < 2;
+  for (const item of networkItems) {
+    item.disabled = value || !sessionReady;
+  }
   passwordInput.disabled = value || !sessionReady;
   togglePasswordButton.disabled = value || !sessionReady;
-  connectButton.disabled = value || !sessionReady || !networkSelect.value || !passwordInput.value;
+  connectButton.disabled = value || !sessionReady || !selectedNetworkSsid || !passwordInput.value;
   connectButton.textContent = value ? "Подключение…" : "Подключить зеркало";
+}
+
+function selectNetwork(ssid) {
+  selectedNetworkSsid = ssid;
+  for (const item of networkItems) {
+    const selected = item.value === ssid;
+    item.dataset.selected = selected ? "true" : "false";
+    item.setAttribute("aria-selected", String(selected));
+  }
+  setBusy(false);
 }
 
 async function api(path, options = {}) {
@@ -68,16 +89,44 @@ async function refreshNetworks() {
   showMessage();
   try {
     const { networks } = await api("/api/v1/wifi/networks");
-    networkSelect.replaceChildren();
-    const placeholder = document.createElement("option");
-    placeholder.value = "";
-    placeholder.textContent = networks.length ? "Выберите сеть" : "Сети не найдены";
-    networkSelect.append(placeholder);
+    networkList.replaceChildren();
+    networkItems = [];
+    selectedNetworkSsid = "";
+    if (!networks.length) {
+      const empty = document.createElement("p");
+      empty.className = "network-empty";
+      empty.textContent = "Сети не найдены";
+      networkList.append(empty);
+    }
     for (const network of networks) {
-      const option = document.createElement("option");
-      option.value = network.ssid;
-      option.textContent = `${network.ssid} · ${network.security} · ${network.signal}%`;
-      networkSelect.append(option);
+      const secured = isSecuredNetwork(network);
+      const item = document.createElement("button");
+      item.type = "button";
+      item.className = "network-option";
+      item.value = network.ssid;
+      item.dataset.ssid = network.ssid;
+      item.dataset.secured = String(secured);
+      item.dataset.selected = "false";
+      item.setAttribute("role", "option");
+      item.setAttribute("aria-selected", "false");
+      item.setAttribute("aria-label", secured ? `${network.ssid}, защищённая сеть` : network.ssid);
+      item.addEventListener("click", () => selectNetwork(network.ssid));
+
+      const ssidLabel = document.createElement("span");
+      ssidLabel.className = "network-ssid";
+      ssidLabel.textContent = network.ssid;
+      item.append(ssidLabel);
+
+      if (secured) {
+        const lockIcon = document.createElement("span");
+        lockIcon.className = "network-lock-icon";
+        lockIcon.setAttribute("aria-hidden", "true");
+        lockIcon.innerHTML = LOCK_ICON_SVG;
+        item.append(lockIcon);
+      }
+
+      networkItems.push(item);
+      networkList.append(item);
     }
     statusElement.textContent = networks.length ? "Зеркало готово к настройке" : "Рядом нет видимых сетей";
   } catch (error) {
@@ -112,7 +161,7 @@ async function startSession() {
 }
 
 refreshButton.addEventListener("click", refreshNetworks);
-networkSelect.addEventListener("change", () => setBusy(false));
+// Selecting a network is handled by selectNetwork() in the click handler above.
 passwordInput.addEventListener("input", () => setBusy(false));
 togglePasswordButton.addEventListener("click", () => {
   const show = passwordInput.type === "password";
@@ -128,7 +177,7 @@ connectButton.addEventListener("click", async () => {
   try {
     const result = await api("/api/v1/wifi/connect", {
       method: "POST",
-      body: JSON.stringify({ ssid: networkSelect.value, password: passwordInput.value }),
+      body: JSON.stringify({ ssid: selectedNetworkSsid, password: passwordInput.value }),
     });
     // 202 means the helper accepted the attempt; the password field is
     // cleared only now, never on a failed submission (e.g. 409 busy).
