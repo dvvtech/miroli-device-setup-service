@@ -133,7 +133,7 @@ export class NetworkManagerDbusAdapter {
    */
   tryConnect(credentials) {
     if (!this.#connector) throw radioDisabled();
-    if (this.#currentAttempt) {
+    if (this.#currentAttempt || this.#currentRecovery) {
       const error = new Error("A connection attempt is already in progress");
       error.code = "connect_busy";
       throw error;
@@ -145,10 +145,14 @@ export class NetworkManagerDbusAdapter {
     attempt.then(
       () => { clear(); this.#inSetupSession = false; },
       (error) => {
-        clear();
         // Stage 4: a failed attempt ends with verified AP recovery (temp
-        // deletion is recovery's first step). Best-effort in the background.
-        this.#recoverAfterFailure(error, credentials.ssid);
+        // deletion is recovery's first step). The busy lock is held for the
+        // whole recovery: #currentAttempt is released only once recovery
+        // settles (restored or not), so a retry cannot start while Setup AP
+        // restoration is still in flight.
+        const recovery = this.#recoverAfterFailure(error, credentials.ssid);
+        if (!recovery) { clear(); return; }
+        recovery.then(clear, clear);
       },
     );
     // Avoid an unhandled rejection for the fire-and-forget background run;

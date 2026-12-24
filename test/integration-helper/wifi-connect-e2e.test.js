@@ -38,6 +38,9 @@ class FakeNmClient {
     this.tempBehavior = tempBehavior;
     this.holdActivation = holdActivation;
     this.heldResolvers = [];
+    this.recoveryGate = null;
+    this.releaseRecoveryGate = null;
+    this.recoveryGateEntered = false;
     this.calls = [];
     this.nextPath = 100;
     this.nextActive = 50;
@@ -52,7 +55,20 @@ class FakeNmClient {
   }
   mutations() { return this.calls.filter((c) => ["add", "activate", "delete"].includes(c.m)); }
   releaseHeld() { const resolvers = this.heldResolvers; this.heldResolvers = []; for (const r of resolvers) r(); }
-  async listProfilePaths() { return [...this.profiles.keys()]; }
+  /** Arm a one-shot gate: the next listProfilePaths() call (recovery's first step) blocks until released. */
+  holdNextRecovery() {
+    this.recoveryGate = new Promise((resolve) => { this.releaseRecoveryGate = resolve; });
+    this.recoveryGateEntered = false;
+  }
+  async listProfilePaths() {
+    if (this.recoveryGate) {
+      const gate = this.recoveryGate;
+      this.recoveryGate = null;
+      this.recoveryGateEntered = true;
+      await gate;
+    }
+    return [...this.profiles.keys()];
+  }
   async getProfileSettings(p) { return this.profiles.get(p); }
   async deleteConnection(p) { this.calls.push({ m: "delete", path: p }); this.profiles.delete(p); }
   async getDevices() {
@@ -232,6 +248,49 @@ test("wrong credentials: 202 acceptance, background failure restores Setup AP, r
   fake.releaseHeld();
   await assert.rejects(retryAttempt, (e) => e.stage === "activate-temp");
   await nmAdapter.waitForCurrentRecovery();
+  assert.equal(logs.join(" ").includes(PASSWORD), false);
+});
+
+test("retry during AP recovery gets 409 connect_busy and touches no NetworkManager state", { skip: !onLinux }, async (t) => {
+  const { fake, nmAdapter, logs, postConnect } = await setup(t, { tempBehavior: "wrong", holdActivation: true });
+
+  const first = await postConnect({ ssid: "HomeNet", password: PASSWORD });
+  assert.equal(first.status, 202);
+  const firstAttempt = nmAdapter.waitForCurrentAttempt();
+  assert.ok(firstAttempt, "attempt is held by the fake, so it cannot have settled yet");
+
+  // Arm the recovery gate while the attempt is still running: recovery's
+  // first profile listing will block until the test releases it.
+  fake.holdNextRecovery();
+  await waitFor(() => fake.heldResolvers.length > 0, "held temp activation");
+  fake.releaseHeld();
+  await assert.rejects(firstAttempt, (e) => e.stage === "activate-temp");
+
+  await waitFor(() => fake.recoveryGateEntered, "recovery entered its gated first step");
+  const recoveryPromise = nmAdapter.waitForCurrentRecovery();
+  assert.ok(recoveryPromise, "recovery is running");
+  assert.ok(nmAdapter.waitForCurrentAttempt(), "busy lock is still held during recovery");
+
+  const mutationsBefore = fake.mutations().length;
+  const duringRecovery = await postConnect({ ssid: "HomeNet", password: PASSWORD });
+  assert.equal(duringRecovery.status, 409);
+  assert.deepEqual(await duringRecovery.json(), { error: "connect_busy" });
+  assert.equal(fake.mutations().length, mutationsBefore, "busy retry must not mutate NetworkManager during recovery");
+
+  fake.releaseRecoveryGate();
+  const recovery = await recoveryPromise;
+  assert.equal(recovery.restored, true, "Setup AP restored once the gate opens");
+  await waitFor(() => nmAdapter.waitForCurrentAttempt() === null, "busy lock released after recovery");
+  assert.equal(nmAdapter.waitForCurrentRecovery(), null);
+
+  const retry = await postConnect({ ssid: "HomeNet", password: PASSWORD });
+  assert.equal(retry.status, 202, "a new attempt is accepted only after recovery completes");
+  const retryAttempt = nmAdapter.waitForCurrentAttempt();
+  assert.ok(retryAttempt, "retry attempt is held by the fake");
+  await waitFor(() => fake.heldResolvers.length > 0, "held retry activation");
+  fake.releaseHeld();
+  await assert.rejects(retryAttempt, (e) => e.stage === "activate-temp");
+  await waitFor(() => nmAdapter.waitForCurrentAttempt() === null, "lock released after retry recovery");
   assert.equal(logs.join(" ").includes(PASSWORD), false);
 });
 
