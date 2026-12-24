@@ -23,6 +23,9 @@ export class MockNetworkManagerAdapter extends NetworkManagerAdapter {
   #rollbackCount = 0;
   #operationStatusReadCount = 0;
   #currentAttempt = null;
+  // Same in-memory outcome contract as the D-Bus adapter (see there).
+  #connectGeneration = 0;
+  #lastConnectOutcome = null;
   #connectDelayMs;
   #tryConnectCount = 0;
 
@@ -60,6 +63,8 @@ export class MockNetworkManagerAdapter extends NetworkManagerAdapter {
       throw error;
     }
     this.#tryConnectCount += 1;
+    const generation = ++this.#connectGeneration;
+    this.#lastConnectOutcome = null;
     const scenario = this.#scenario;
     const delayMs = this.#connectDelayMs;
     const attempt = (async () => {
@@ -76,7 +81,20 @@ export class MockNetworkManagerAdapter extends NetworkManagerAdapter {
     })();
     this.#currentAttempt = attempt;
     const clear = () => { if (this.#currentAttempt === attempt) this.#currentAttempt = null; };
-    attempt.then(clear, clear);
+    // Outcome is recorded before the busy slot is released, mirroring the
+    // D-Bus adapter: a get-status after settlement always sees it.
+    attempt.then(
+      (result) => {
+        if (this.#connectGeneration === generation) {
+          this.#lastConnectOutcome = result?.outcome === "connected" ? "connected" : "failed";
+        }
+        clear();
+      },
+      () => {
+        if (this.#connectGeneration === generation) this.#lastConnectOutcome = "failed";
+        clear();
+      },
+    );
     attempt.catch(() => {});
     return { accepted: true };
   }
@@ -105,6 +123,8 @@ export class MockNetworkManagerAdapter extends NetworkManagerAdapter {
       wifiState: "managed",
       activeConnection: "mock-home-profile",
       ipv4Address: "192.0.2.10",
+      connectGeneration: this.#connectGeneration,
+      connectOutcome: this.#lastConnectOutcome,
     };
   }
 

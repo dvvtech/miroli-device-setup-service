@@ -558,6 +558,13 @@ test("app.js: confirmed CONNECTED state from the existing status API navigates t
   assert.deepEqual(app.redirects, [MAIN_APP_URL]);
 });
 
+test("app.js: reopened page observing CONNECTED at init redirects without starting setup", async () => {
+  const app = await loadAppForConnect({ statusState: () => "CONNECTED" });
+  await flush();
+  assert.deepEqual(app.redirects, [MAIN_APP_URL]);
+  assert.equal(app.count("GET", "/api/v1/wifi/networks"), 0, "redirect happens before any setup refresh");
+});
+
 test("app.js: status still reachable at the deadline is a failure, not a redirect", async () => {
   // Device never left the Setup AP (attempt failed before/outside the radio
   // switch): every probe answers, so even at the deadline it is still in

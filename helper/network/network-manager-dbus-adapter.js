@@ -67,6 +67,13 @@ export class NetworkManagerDbusAdapter {
   #connector = null;
   #currentAttempt = null;
   #currentRecovery = null;
+  // In-memory terminal outcome of the latest attempt, reported via the
+  // existing get-status operation so the Web process can move its state
+  // machine only after the full TryConnector contract succeeded. Cleared
+  // synchronously when a new attempt is reserved, so a late read can never
+  // attribute the previous attempt's outcome to the new one.
+  #connectGeneration = 0;
+  #lastConnectOutcome = null;
   #inSetupSession = false;
   #setupAp = null;
   #logger = null;
@@ -177,6 +184,13 @@ export class NetworkManagerDbusAdapter {
     // await before returning), then verify against NM's AP list and only
     // then start the connector. A verification failure rejects the attempt
     // promise before any profile exists, so AP recovery is not triggered.
+    // The previous outcome is dropped here, before the helper answers
+    // "accepted", so no later get-status can report it for this attempt.
+    const generation = ++this.#connectGeneration;
+    this.#lastConnectOutcome = null;
+    const recordOutcome = (outcome) => {
+      if (this.#connectGeneration === generation) this.#lastConnectOutcome = outcome;
+    };
     const attempt = (async () => {
       await this.#verifyApSecurity(credentials);
       return this.#connector.run({ ...credentials, interfaceName: this.#interfaceName });
@@ -185,16 +199,30 @@ export class NetworkManagerDbusAdapter {
     this.#inSetupSession = true;
     const clear = () => { if (this.#currentAttempt === attempt) this.#currentAttempt = null; };
     attempt.then(
-      () => { clear(); this.#inSetupSession = false; },
+      (result) => {
+        // Full-success contract: promotion completed AND the temp profile
+        // was deleted. A connector result without tempDeleted (temp no
+        // longer matched the attempt) is fail-closed: never "connected".
+        recordOutcome(result?.outcome === "connected" && result.tempDeleted === true
+          ? "connected" : "failed");
+        clear(); this.#inSetupSession = false;
+      },
       (error) => {
         // Stage 4: a failed attempt ends with verified AP recovery (temp
         // deletion is recovery's first step). The busy lock is held for the
         // whole recovery: #currentAttempt is released only once recovery
         // settles (restored or not), so a retry cannot start while Setup AP
-        // restoration is still in flight.
+        // restoration is still in flight. The outcome is recorded before
+        // the lock is released, so get-status never misses it.
         const recovery = this.#recoverAfterFailure(error, credentials.ssid);
-        if (!recovery) { clear(); return; }
-        recovery.then(clear, clear);
+        if (!recovery) { recordOutcome("failed"); clear(); return; }
+        recovery.then(
+          (restored) => {
+            recordOutcome(restored?.restored === false ? "recovery_failed" : "failed");
+            clear();
+          },
+          () => { recordOutcome("recovery_failed"); clear(); },
+        );
       },
     );
     // Avoid an unhandled rejection for the fire-and-forget background run;
@@ -230,6 +258,8 @@ export class NetworkManagerDbusAdapter {
       ipv4Address: activated?.ipv4Addresses?.[0]?.address ?? null,
       deviceState: device.state,
       connecting: this.#currentAttempt !== null,
+      connectGeneration: this.#connectGeneration,
+      connectOutcome: this.#lastConnectOutcome,
       apActive: activated?.id === "miroli-setup-ap",
     };
   }

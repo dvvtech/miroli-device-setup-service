@@ -60,6 +60,84 @@ export function createSetupServer({
 
   let gate = listenerGate;
   let setupEnabled = setupMode;
+  // Terminal-outcome reconciliation for the latest accepted connect attempt.
+  // The helper reports its outcome through the existing get-status
+  // operation; this process polls it (a) on GET /api/v1/status while
+  // CONNECTING and (b) via a bounded in-memory watch started at acceptance,
+  // because after the Setup AP goes down the browser may never poll again.
+  // `connectEpoch` is bumped on every accepted/refused attempt: a poll that
+  // started before the bump is discarded when it resolves, so a late result
+  // of a previous attempt can never move the state of a newer one. The
+  // helper generation binds the watch to one attempt as well.
+  const OUTCOME_POLL_MS = 1_000;
+  const OUTCOME_WATCH_MS = 75_000; // attempt 30s + AP recovery 32s + margin
+  let connectEpoch = 0;
+  let activeConnectGeneration = null;
+  let outcomeTimer = null;
+
+  function stopOutcomeWatch() {
+    if (outcomeTimer !== null) {
+      clearTimeout(outcomeTimer);
+      outcomeTimer = null;
+    }
+  }
+
+  // Returns true once a terminal outcome has been applied (watch can stop).
+  async function reconcileConnectOutcome(epoch) {
+    if (epoch !== connectEpoch) return true;
+    const { state } = stateMachine.snapshot();
+    if (state !== "CONNECTING" && state !== "CONNECT_REQUESTED") return true;
+    let helperStatus;
+    try {
+      helperStatus = await adapter.getStatus();
+    } catch {
+      return false; // helper transiently unreachable: keep the snapshot as-is
+    }
+    if (epoch !== connectEpoch) return true;
+    const after = stateMachine.snapshot().state;
+    if (after !== "CONNECTING" && after !== "CONNECT_REQUESTED") return true;
+    const generation = helperStatus?.connectGeneration;
+    if (!Number.isInteger(generation) || generation < 0) return false;
+    if (activeConnectGeneration === null) activeConnectGeneration = generation;
+    if (generation !== activeConnectGeneration) return false;
+    if (helperStatus.connectOutcome === "connected") {
+      transitionIfAllowed(stateMachine, "CONNECTED");
+      activeConnectGeneration = null;
+      return true;
+    }
+    if (helperStatus.connectOutcome === "failed") {
+      // AP recovery completed: back to a retryable setup-ready state.
+      transitionIfAllowed(stateMachine, "RECOVERY");
+      transitionIfAllowed(stateMachine, "SETUP_READY");
+      activeConnectGeneration = null;
+      return true;
+    }
+    if (helperStatus.connectOutcome === "recovery_failed") {
+      transitionIfAllowed(stateMachine, "RECOVERY");
+      activeConnectGeneration = null;
+      return true;
+    }
+    return false;
+  }
+
+  function startOutcomeWatch(epoch) {
+    stopOutcomeWatch();
+    const deadline = now() + OUTCOME_WATCH_MS;
+    const tick = async () => {
+      outcomeTimer = null;
+      let done = false;
+      try {
+        done = await reconcileConnectOutcome(epoch);
+      } catch {
+        done = false;
+      }
+      if (done || epoch !== connectEpoch || now() >= deadline) return;
+      outcomeTimer = setTimeout(tick, OUTCOME_POLL_MS);
+      outcomeTimer.unref?.();
+    };
+    outcomeTimer = setTimeout(tick, OUTCOME_POLL_MS);
+    outcomeTimer.unref?.();
+  }
   const bindingPolicy = new ListenerBindingPolicy({ apAddress: host, loopbackTestHost });
   const server = createServer((request, response) => {
     void handleRequest(request, response).catch(() => {
@@ -142,6 +220,10 @@ export function createSetupServer({
     }
 
     if (url.pathname === "/api/v1/status" && request.method === "GET") {
+      // While CONNECTING, fold in the helper's terminal outcome (if any)
+      // through the existing get-status operation before answering; a
+      // helper error or a non-terminal outcome changes nothing.
+      await reconcileConnectOutcome(connectEpoch).catch(() => false);
       sendJson(response, 200, { setupMode: setupEnabled, ...stateMachine.snapshot() });
       return;
     }
@@ -184,6 +266,13 @@ export function createSetupServer({
         await adapter.tryConnect(credentials);
         transitionIfAllowed(stateMachine, "CONNECT_REQUESTED");
         transitionIfAllowed(stateMachine, "CONNECTING");
+        // New attempt epoch: any poll started earlier is now stale. The
+        // bounded watch then learns the terminal outcome from the helper
+        // itself (existing get-status), even if the browser never polls
+        // again after the Setup AP disappears.
+        connectEpoch += 1;
+        activeConnectGeneration = null;
+        if (stateMachine.snapshot().state === "CONNECTING") startOutcomeWatch(connectEpoch);
         sendJson(response, 202, { accepted: true });
       } catch (error) {
         const code = normalizeError(error);
@@ -192,6 +281,8 @@ export function createSetupServer({
         } else if (code === "radio_mutations_disabled") {
           sendJson(response, 423, { error: "radio_mutations_disabled" });
         } else {
+          connectEpoch += 1;
+          stopOutcomeWatch();
           transitionIfAllowed(stateMachine, "RECOVERY");
           sendSafeError(response, 503, code);
         }
@@ -248,6 +339,7 @@ export function createSetupServer({
       return server.address();
     },
     async stopListener() {
+      stopOutcomeWatch();
       if (!server.listening) return;
       await new Promise((resolve, reject) => {
         server.close((error) => (error ? reject(error) : resolve()));

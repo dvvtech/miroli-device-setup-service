@@ -276,6 +276,130 @@ test("there is no operation polling or rollback endpoint", async (t) => {
   assert.equal(rollback.status, 404);
 });
 
+test("full success moves CONNECTING to CONNECTED via helper status; no CONNECTED before completion", async (t) => {
+  const adapter = new MockNetworkManagerAdapter({ scenario: "success", connectDelayMs: 250 });
+  const { instance, stateMachine, baseUrl } = await createRunningServer({ adapter, allowMockConnectForTests: true });
+  t.after(() => instance.stopListener());
+  const { cookie } = await authenticate(baseUrl);
+
+  const response = await postConnect(baseUrl, cookie, { ssid: "Example-Home", password: "synthetic-test-secret", security: "WPA2-PSK" });
+  assert.equal(response.status, 202);
+  assert.equal(stateMachine.state, "CONNECTING");
+
+  // While the attempt runs, status must not claim success.
+  const mid = await (await fetch(`${baseUrl}/api/v1/status`, { headers: { cookie } })).json();
+  assert.equal(mid.state, "CONNECTING");
+
+  const outcome = await adapter.waitForCurrentAttempt();
+  assert.equal(outcome.outcome, "connected");
+  // The next status read folds in the helper's terminal outcome.
+  const done = await (await fetch(`${baseUrl}/api/v1/status`, { headers: { cookie } })).json();
+  assert.equal(done.state, "CONNECTED");
+  assert.equal(stateMachine.state, "CONNECTED");
+});
+
+test("confirmed failure returns to SETUP_READY (never CONNECTED) and retry can succeed", async (t) => {
+  const adapter = new MockNetworkManagerAdapter({ scenario: "wrong-password", connectDelayMs: 30 });
+  const { instance, stateMachine, baseUrl } = await createRunningServer({ adapter, allowMockConnectForTests: true });
+  t.after(() => instance.stopListener());
+  const { cookie } = await authenticate(baseUrl);
+  const getStatus = async () => (await fetch(`${baseUrl}/api/v1/status`, { headers: { cookie } })).json();
+
+  const first = await postConnect(baseUrl, cookie, { ssid: "Example-Home", password: "synthetic-test-secret", security: "WPA2-PSK" });
+  assert.equal(first.status, 202);
+  await assert.rejects(adapter.waitForCurrentAttempt(), { code: "wrong_password" });
+  const failed = await getStatus();
+  assert.equal(failed.state, "SETUP_READY");
+  assert.notEqual(stateMachine.state, "CONNECTED");
+
+  adapter.setScenario("success");
+  const retry = await postConnect(baseUrl, cookie, { ssid: "Example-Home", password: "synthetic-test-secret", security: "WPA2-PSK" });
+  assert.equal(retry.status, 202, "retry allowed after confirmed failure");
+  await adapter.waitForCurrentAttempt();
+  assert.equal((await getStatus()).state, "CONNECTED");
+});
+
+test("late outcome of a previous attempt cannot move the state of a newer attempt", async (t) => {
+  // Controllable adapter speaking the existing get-status outcome contract:
+  // generation increments per attempt, outcome cleared at reservation.
+  class OutcomeAdapter {
+    generation = 0;
+    outcome = null;
+    finish = null;
+    fail = null;
+    heldStatus = null;
+    tryConnect() {
+      this.generation += 1;
+      this.outcome = null;
+      const attempt = new Promise((resolve, reject) => {
+        this.finish = () => { this.outcome = "connected"; resolve({ outcome: "connected" }); };
+        this.fail = () => { this.outcome = "failed"; reject(Object.assign(new Error("nope"), { code: "connection_failed" })); };
+      });
+      attempt.catch(() => {});
+      this.attempt = attempt;
+      return { accepted: true };
+    }
+    holdNextStatus(value) {
+      let release;
+      const promise = new Promise((resolve) => { release = resolve; });
+      this.heldStatus = { promise, value, release };
+    }
+    releaseStatus() {
+      const held = this.heldStatus;
+      this.heldStatus = null;
+      held.release();
+    }
+  }
+  const adapter = new OutcomeAdapter();
+  // getStatus resolves with the stale snapshot captured at hold time when a
+  // poll was held, like a slow in-flight poll from the previous attempt.
+  adapter.getStatus = async () => {
+    if (adapter.heldStatus) {
+      const held = adapter.heldStatus;
+      await held.promise;
+      return held.value;
+    }
+    return { connectGeneration: adapter.generation, connectOutcome: adapter.outcome };
+  };
+  const { instance, stateMachine, baseUrl } = await createRunningServer({ adapter, radioGate: true });
+  t.after(() => instance.stopListener());
+  const { cookie } = await authenticate(baseUrl);
+  const getStatus = async () => (await fetch(`${baseUrl}/api/v1/status`, { headers: { cookie } })).json();
+  const post = () => postConnect(baseUrl, cookie, { ssid: "Example-Home", password: "synthetic-test-secret", security: "WPA2-PSK" });
+
+  // Attempt 1 fails: state returns to SETUP_READY.
+  assert.equal((await post()).status, 202);
+  adapter.fail();
+  await assert.rejects(adapter.attempt);
+  assert.equal((await getStatus()).state, "SETUP_READY");
+
+  // Attempt 2 succeeds: CONNECTED.
+  assert.equal((await post()).status, 202);
+  adapter.finish();
+  await adapter.attempt;
+  assert.equal((await getStatus()).state, "CONNECTED");
+
+  // Attempt 3 starts (outcome cleared): the stale generation-2 "connected"
+  // must not be applied to it.
+  assert.equal((await post()).status, 202);
+  assert.equal(stateMachine.state, "CONNECTING");
+  assert.equal((await getStatus()).state, "CONNECTING");
+
+  // A status poll that started during attempt 3 resolves late with the
+  // generation-2 snapshot, after attempt 4 was accepted: epoch guard must
+  // discard it, leaving attempt 4 CONNECTING until its own outcome lands.
+  adapter.holdNextStatus({ connectGeneration: 2, connectOutcome: "connected" });
+  const latePoll = getStatus();
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.equal((await post()).status, 202);
+  adapter.releaseStatus();
+  const lateResult = await latePoll;
+  assert.equal(lateResult.state, "CONNECTING", "stale poll must not confirm the new attempt");
+  adapter.finish();
+  await adapter.attempt;
+  assert.equal((await getStatus()).state, "CONNECTED");
+});
+
 test("listener stops when setup mode is disabled", async (t) => {
   const { instance, baseUrl } = await createRunningServer();
   t.after(() => instance.stopListener());

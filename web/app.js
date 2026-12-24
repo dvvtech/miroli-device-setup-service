@@ -261,6 +261,13 @@ async function startSession() {
     await api("/api/v1/session", { method: "POST", body: JSON.stringify({ token }) });
     sessionReady = true;
     const status = await api("/api/v1/status");
+    // Reopened page after a confirmed success: the only reliable positive
+    // signal is the API state itself — hand off immediately. Anything else
+    // (SETUP_READY, CONNECTING, ...) is not a success and setup proceeds.
+    if (status.state === "CONNECTED" && typeof window !== "undefined" && window.location?.assign) {
+      window.location.assign(MAIN_APP_URL);
+      return;
+    }
     statusElement.textContent = status.setupMode ? "Зеркало готово к настройке" : "Настройка сейчас недоступна";
     // Clear the initial busy state from page load only now that session
     // initialization is done, otherwise refreshNetworks() returns at its

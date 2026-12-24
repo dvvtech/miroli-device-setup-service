@@ -34,8 +34,10 @@ function settingsFor({ id, uuid, ssid = "HomeNet", type = "802-11-wireless" }) {
 }
 
 class FakeNmClient {
-  constructor({ tempBehavior = "ok", permanentBehavior = "ok", throwOnPermanentCreate = false, holdActivation = false, failPermanentDelete = false, hangOn = null, latePermanentCreateMs = 0, hangPermanentCreate = false } = {}) {
+  constructor({ tempBehavior = "ok", permanentBehavior = "ok", throwOnPermanentCreate = false, holdActivation = false, failPermanentDelete = false, failTempDeleteAfterPermanent = false, hangOn = null, latePermanentCreateMs = 0, hangPermanentCreate = false } = {}) {
     this.failPermanentDelete = failPermanentDelete;
+    this.failTempDeleteAfterPermanent = failTempDeleteAfterPermanent;
+    this.permanentCreated = false;
     this.hangOn = hangOn;
     this.latePermanentCreateMs = latePermanentCreateMs;
     this.hangPermanentCreate = hangPermanentCreate;
@@ -64,8 +66,15 @@ class FakeNmClient {
     if (this.failPermanentDelete && String(this.profiles.get(path)?.connection?.id ?? "").startsWith("miroli-permanent-")) {
       throw new Error("delete-boom");
     }
+    // Step-7 temp deletion fails only after promotion created the permanent
+    // profile (preclean deletions of leftover temps still succeed).
+    if (this.failTempDeleteAfterPermanent && this.permanentCreated
+      && String(this.profiles.get(path)?.connection?.id ?? "").startsWith("miroli-setup-")) {
+      throw new Error("temp-delete-boom");
+    }
     this.profiles.delete(path);
   }
+  async getActiveConnections() { return []; }
   async getAccessPointPaths() { return ["/AP/1"]; }
   async getAccessPointProps() {
     return { ssidBytes: Buffer.from("HomeNet"), strength: 80, flags: 1, wpaFlags: 0, rsnFlags: 0x100 };
@@ -82,6 +91,7 @@ class FakeNmClient {
     if (isPermanent && this.latePermanentCreateMs > 0) {
       await new Promise((resolve) => setTimeout(resolve, this.latePermanentCreateMs));
     }
+    if (isPermanent) this.permanentCreated = true;
     const path = `/Settings/${this.nextPath++}`;
     this.calls.push({ m: "add", path, flags, id: settings.connection.id, uuid: settings.connection.uuid, autoconnect: settings.connection.autoconnect });
     this.profiles.set(path, settings);
@@ -430,6 +440,72 @@ test("adapter tryConnect: disabled by default, mutex gives connect_busy, then co
   const outcome = await done;
   assert.equal(outcome.outcome, "connected");
   assert.equal(adapter.waitForCurrentAttempt(), null);
+});
+
+test("adapter getStatus reports the terminal outcome only after full success; new attempt clears it", async () => {
+  const client = new FakeNmClient({ holdActivation: true });
+  let i = 0;
+  const uuids = ["outcome-attempt-1", "outcome-perm-1", "outcome-attempt-2", "outcome-perm-2"];
+  const adapter = new NetworkManagerDbusAdapter({
+    client, enableTryConnect: true,
+    tryConnectOptions: { timeoutMs: 5000, pollIntervalMs: 1, uuidFactory: () => uuids[i++] },
+  });
+  assert.deepEqual(adapter.tryConnect({ ssid: "HomeNet", password: "pw-123456" }), { accepted: true });
+  const first = adapter.waitForCurrentAttempt();
+  for (let n = 0; n < 1000 && !client.releaseActivation; n += 1) await new Promise((r) => setTimeout(r, 1));
+  assert.ok(client.releaseActivation, "first activation held by the fake");
+  // Mid-attempt: no outcome may be reported yet.
+  let status = await adapter.getStatus();
+  assert.equal(status.connectOutcome, null);
+  assert.equal(status.connectGeneration, 1);
+  client.releaseActivation();
+  const outcome = await first;
+  assert.equal(outcome.outcome, "connected");
+  assert.equal(outcome.tempDeleted, true);
+  status = await adapter.getStatus();
+  assert.equal(status.connectOutcome, "connected");
+  assert.equal(status.connectGeneration, 1);
+  assert.equal(status.connecting, false);
+
+  // A new attempt clears the previous outcome synchronously at reservation:
+  // a generation-1 "connected" must never be reported for generation 2.
+  client.releaseActivation = null;
+  assert.deepEqual(adapter.tryConnect({ ssid: "HomeNet", password: "pw-123456" }), { accepted: true });
+  status = await adapter.getStatus();
+  assert.equal(status.connectOutcome, null);
+  assert.equal(status.connectGeneration, 2);
+  const second = adapter.waitForCurrentAttempt();
+  for (let n = 0; n < 1000 && !client.releaseActivation; n += 1) await new Promise((r) => setTimeout(r, 1));
+  assert.ok(client.releaseActivation, "second activation held by the fake");
+  client.releaseActivation();
+  await second;
+  status = await adapter.getStatus();
+  assert.equal(status.connectOutcome, "connected");
+  assert.equal(status.connectGeneration, 2);
+});
+
+test("adapter getStatus never reports connected on promotion or temp-cleanup failure", async () => {
+  for (const [label, options] of [
+    ["promotion failure", { throwOnPermanentCreate: true }],
+    ["temp cleanup failure", { failTempDeleteAfterPermanent: true }],
+  ]) {
+    const client = new FakeNmClient(options);
+    let i = 0;
+    const uuids = [`${label}-attempt`, `${label}-perm`];
+    const adapter = new NetworkManagerDbusAdapter({
+      client, enableTryConnect: true,
+      tryConnectOptions: { timeoutMs: 5000, pollIntervalMs: 1, uuidFactory: () => uuids[i++] },
+    });
+    assert.deepEqual(adapter.tryConnect({ ssid: "HomeNet", password: "pw-123456" }), { accepted: true }, label);
+    await assert.rejects(adapter.waitForCurrentAttempt(), undefined, label);
+    const status = await adapter.getStatus();
+    assert.equal(status.connectOutcome, "failed", label);
+    assert.equal(status.connecting, false, label);
+    assert.equal(
+      [...client.profiles.values()].some((s) => s.connection.id.startsWith("miroli-permanent-")),
+      false, `${label}: no permanent profile may remain`,
+    );
+  }
 });
 
 test("wrapDbusSettings produces a{sa{sv}} Variants with correct signatures", () => {
