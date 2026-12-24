@@ -39,8 +39,13 @@ export class MockNetworkManagerAdapter extends NetworkManagerAdapter {
   // further tryConnect calls fail with "connect_busy" for the lifetime of
   // this adapter instance and never consume a generation.
   #retryBlocked = false;
-  #apActive = false;
-  #wifiState = "managed";
+  // The mock starts in Setup AP mode (as the device does when setup begins):
+  // getStatus() fields must agree with this state, not report a home
+  // connection that was never made.
+  #apActive = true;
+  #wifiState = "ap";
+  #activeConnection = "mock-setup-profile";
+  #ipv4Address = "192.0.2.1";
   #tempDeleted;
   #connectDelayMs;
   #tryConnectCount = 0;
@@ -119,12 +124,26 @@ export class MockNetworkManagerAdapter extends NetworkManagerAdapter {
       this.#lastConnectOutcome = outcome;
       if (outcome === "recovery_failed") this.#retryBlocked = true;
       if (outcome === "failed") {
+        // Confirmed AP recovery: report the Setup AP connection again.
         this.#apActive = true;
         this.#wifiState = "ap";
+        this.#activeConnection = "mock-setup-profile";
+        this.#ipv4Address = "192.0.2.1";
       }
       if (outcome === "connected") {
         this.#apActive = false;
         this.#wifiState = "managed";
+        this.#activeConnection = "mock-home-profile";
+        this.#ipv4Address = "192.0.2.10";
+      }
+      if (outcome === "recovery_failed") {
+        // Fail-closed: recovery is unconfirmed, so claim neither the AP
+        // nor a home connection (nulls, as in production getStatus() when
+        // no connection is activated on the device).
+        this.#apActive = false;
+        this.#wifiState = "managed";
+        this.#activeConnection = null;
+        this.#ipv4Address = null;
       }
     };
     attempt.then(
@@ -172,8 +191,8 @@ export class MockNetworkManagerAdapter extends NetworkManagerAdapter {
       available: true,
       wifiState: this.#wifiState,
       interface: "wlan0",
-      activeConnection: "mock-home-profile",
-      ipv4Address: "192.0.2.10",
+      activeConnection: this.#activeConnection,
+      ipv4Address: this.#ipv4Address,
       deviceState: 100,
       connecting: this.#currentAttempt !== null,
       connectGeneration: this.#connectGeneration,

@@ -81,6 +81,54 @@ test("mock F8: connected is reported only with tempDeleted=true; GET status has 
   assert.equal(status.apActive, false);
 });
 
+test("mock status consistency: initial state is the Setup AP with matching connection fields", async () => {
+  const status = await new MockNetworkManagerAdapter().getStatus();
+  assert.equal(status.wifiState, "ap");
+  assert.equal(status.apActive, true);
+  assert.equal(status.activeConnection, "mock-setup-profile");
+  assert.equal(status.ipv4Address, "192.0.2.1");
+  assert.equal(status.connectOutcome, null);
+  assert.equal(status.connectGeneration, 0);
+});
+
+test("mock status consistency: successful connect reports the managed home profile, not the AP", async () => {
+  const adapter = new MockNetworkManagerAdapter({ scenario: "success" });
+  adapter.tryConnect({ ssid: "Example-Home", password: "synthetic-test-secret" });
+  await adapter.waitForCurrentAttempt();
+  const status = await adapter.getStatus();
+  assert.equal(status.connectOutcome, "connected");
+  assert.equal(status.wifiState, "managed");
+  assert.equal(status.apActive, false);
+  assert.equal(status.activeConnection, "mock-home-profile");
+  assert.equal(status.ipv4Address, "192.0.2.10");
+});
+
+test("mock status consistency: ordinary failed after AP recovery reports the Setup AP again", async () => {
+  const adapter = new MockNetworkManagerAdapter({ scenario: "wrong-password" });
+  adapter.tryConnect({ ssid: "Example-Home", password: "synthetic-test-secret" });
+  await assert.rejects(adapter.waitForCurrentAttempt(), { code: "wrong_password" });
+  const status = await adapter.getStatus();
+  assert.equal(status.connectOutcome, "failed");
+  assert.equal(status.wifiState, "ap");
+  assert.equal(status.apActive, true);
+  assert.equal(status.activeConnection, "mock-setup-profile");
+  assert.equal(status.ipv4Address, "192.0.2.1");
+});
+
+test("mock status consistency: recovery_failed claims neither restored AP nor home connection", async () => {
+  for (const options of [{ scenario: "recovery-failed" }, { scenario: "temp-delete-failed" }]) {
+    const adapter = new MockNetworkManagerAdapter(options);
+    adapter.tryConnect({ ssid: "Example-Home", password: "synthetic-test-secret" });
+    await adapter.waitForCurrentAttempt().catch(() => {});
+    const status = await adapter.getStatus();
+    assert.equal(status.connectOutcome, "recovery_failed", JSON.stringify(options));
+    assert.equal(status.apActive, false, JSON.stringify(options));
+    assert.notEqual(status.wifiState, "ap", JSON.stringify(options));
+    assert.equal(status.activeConnection, null, JSON.stringify(options));
+    assert.equal(status.ipv4Address, null, JSON.stringify(options));
+  }
+});
+
 test("mock F8: connected without confirmed temp deletion is fail-closed recovery_failed, never connected", async () => {
   for (const options of [{ scenario: "temp-delete-failed" }, { scenario: "success", tempDeleted: false }]) {
     const adapter = new MockNetworkManagerAdapter(options);
