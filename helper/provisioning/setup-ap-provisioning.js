@@ -116,7 +116,9 @@ function ipv4Be32ToString(value) {
  * and the IPv4 address either in the current "address-data" aa{sv} form
  * ({address:s, prefix:u}) or, if NM returns only the deprecated legacy
  * "addresses" aau form ([addr-be32, prefix, gateway-be32]), in that form.
- * If "address-data" is present it is authoritative and must match exactly.
+ * If "address-data" is present it is authoritative. Either form must contain
+ * EXACTLY ONE entry, and it must be exactly 192.168.4.1/24 — extra entries
+ * (correct or not) fail the check.
  * (PSK excluded: the client redacts secrets on readback.)
  */
 export function isProvisionedApSettings(settings, { uuid, ssid, channel, interfaceName = "wlan0" } = {}) {
@@ -139,13 +141,17 @@ export function isProvisionedApSettings(settings, { uuid, ssid, channel, interfa
   if (!ipv4 || ipv4.method !== "shared") return false;
   if ("address-data" in ipv4) {
     const data = ipv4["address-data"];
-    if (!Array.isArray(data) || !data.some((e) => e && typeof e === "object"
-      && e.address === AP_IPV4_ADDRESS && e.prefix === AP_IPV4_PREFIX)) return false;
+    if (!Array.isArray(data) || data.length !== 1) return false;
+    const [only] = data;
+    if (!only || typeof only !== "object"
+      || only.address !== AP_IPV4_ADDRESS || only.prefix !== AP_IPV4_PREFIX) return false;
   } else if ("addresses" in ipv4) {
     // Equivalent legacy aau representation: [address(be32), prefix, gateway(be32)].
     const legacy = ipv4.addresses;
-    if (!Array.isArray(legacy) || !legacy.some((e) => Array.isArray(e)
-      && ipv4Be32ToString(e[0]) === AP_IPV4_ADDRESS && e[1] === AP_IPV4_PREFIX)) return false;
+    if (!Array.isArray(legacy) || legacy.length !== 1) return false;
+    const [only] = legacy;
+    if (!Array.isArray(only) || ipv4Be32ToString(only[0]) !== AP_IPV4_ADDRESS
+      || only[1] !== AP_IPV4_PREFIX) return false;
   } else {
     return false;
   }

@@ -171,6 +171,42 @@ test("readback: present-but-wrong address-data is authoritative over legacy addr
   assert.equal(isProvisionedApSettings(s, READBACK_EXPECTED), false);
 });
 
+// Exactly-one-entry rule for IPv4 addresses (both representations).
+for (const form of ["address-data", "addresses"]) {
+  const entry = (address, prefix, gateway = 0) => (form === "address-data"
+    ? { address, prefix }
+    : [(((Number(address.split(".")[0]) << 24) | (Number(address.split(".")[1]) << 16)
+      | (Number(address.split(".")[2]) << 8) | Number(address.split(".")[3])) >>> 0), prefix, gateway]);
+  const withEntries = (entries) => {
+    const s = validReadback();
+    delete s.ipv4["address-data"];
+    delete s.ipv4.addresses;
+    s.ipv4[form] = entries;
+    return s;
+  };
+
+  test(`readback ipv4 ${form}: single correct entry passes`, () => {
+    assert.equal(isProvisionedApSettings(
+      withEntries([entry("192.168.4.1", 24)]), READBACK_EXPECTED), true);
+  });
+  test(`readback ipv4 ${form}: correct entry plus an extra wrong entry fails`, () => {
+    assert.equal(isProvisionedApSettings(withEntries([
+      entry("192.168.4.1", 24), entry("192.168.4.2", 24),
+    ]), READBACK_EXPECTED), false);
+    assert.equal(isProvisionedApSettings(withEntries([
+      entry("192.168.4.2", 24), entry("192.168.4.1", 24),
+    ]), READBACK_EXPECTED), false);
+  });
+  test(`readback ipv4 ${form}: several correct entries fail (exactly one required)`, () => {
+    assert.equal(isProvisionedApSettings(withEntries([
+      entry("192.168.4.1", 24), entry("192.168.4.1", 24),
+    ]), READBACK_EXPECTED), false);
+  });
+  test(`readback ipv4 ${form}: empty array fails`, () => {
+    assert.equal(isProvisionedApSettings(withEntries([]), READBACK_EXPECTED), false);
+  });
+}
+
 const READBACK_REJECTIONS = [
   ["uuid mismatch", (s) => { s.connection.uuid = FOREIGN_UUID; }],
   ["uuid missing", (s) => { delete s.connection.uuid; }],
