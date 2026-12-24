@@ -34,9 +34,10 @@ function settingsFor({ id, uuid, ssid = "HomeNet", type = "802-11-wireless" }) {
 }
 
 class FakeNmClient {
-  constructor({ tempBehavior = "ok", permanentBehavior = "ok", throwOnPermanentCreate = false, holdActivation = false, failPermanentDelete = false, failTempDeleteAfterPermanent = false, hangOn = null, latePermanentCreateMs = 0, hangPermanentCreate = false } = {}) {
+  constructor({ tempBehavior = "ok", permanentBehavior = "ok", throwOnPermanentCreate = false, holdActivation = false, failPermanentDelete = false, failTempDeleteAfterPermanent = false, tempMismatchAfterPermanent = false, hangOn = null, latePermanentCreateMs = 0, hangPermanentCreate = false } = {}) {
     this.failPermanentDelete = failPermanentDelete;
     this.failTempDeleteAfterPermanent = failTempDeleteAfterPermanent;
+    this.tempMismatchAfterPermanent = tempMismatchAfterPermanent;
     this.permanentCreated = false;
     this.hangOn = hangOn;
     this.latePermanentCreateMs = latePermanentCreateMs;
@@ -60,7 +61,18 @@ class FakeNmClient {
   }
   mutations() { return this.calls.filter((c) => ["add", "activate", "delete"].includes(c.m)); }
   async listProfilePaths() { this.calls.push({ m: "list" }); return [...this.profiles.keys()]; }
-  async getProfileSettings(path) { this.calls.push({ m: "settings", path }); return this.profiles.get(path); }
+  async getProfileSettings(path) {
+    this.calls.push({ m: "settings", path });
+    const settings = this.profiles.get(path);
+    // After promotion, the temp profile readback no longer matches the
+    // attempt (different SSID): step 7 must refuse to delete it and report
+    // tempDeleted=false instead of deleting blindly.
+    if (this.tempMismatchAfterPermanent && this.permanentCreated && settings
+      && String(settings.connection?.id ?? "").startsWith("miroli-setup-")) {
+      return { ...settings, "802-11-wireless": { ...settings["802-11-wireless"], ssid: Buffer.from("OtherNet") } };
+    }
+    return settings;
+  }
   async deleteConnection(path) {
     this.calls.push({ m: "delete", path });
     if (this.failPermanentDelete && String(this.profiles.get(path)?.connection?.id ?? "").startsWith("miroli-permanent-")) {
@@ -499,6 +511,43 @@ test("adapter getStatus never reports connected on promotion or temp-cleanup fai
       false, `${label}: no permanent profile may remain`,
     );
   }
+});
+
+test("adapter: tempDeleted=false is recovery_failed, retry latched, unverified temp left untouched", async () => {
+  const client = new FakeNmClient({ tempMismatchAfterPermanent: true });
+  let i = 0;
+  const uuids = ["incomplete-attempt", "incomplete-perm"];
+  const adapter = new NetworkManagerDbusAdapter({
+    client, enableTryConnect: true,
+    setupAp: { expectedApUuid: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" },
+    tryConnectOptions: { timeoutMs: 5000, pollIntervalMs: 1, uuidFactory: () => uuids[i++] },
+  });
+  assert.deepEqual(adapter.tryConnect({ ssid: "HomeNet", password: "pw-123456" }), { accepted: true });
+  const result = await adapter.waitForCurrentAttempt();
+  // Connector semantics are unchanged: permanent is up, temp not deleted.
+  assert.equal(result.outcome, "connected");
+  assert.equal(result.tempDeleted, false);
+
+  const status = await adapter.getStatus();
+  assert.equal(status.connectOutcome, "recovery_failed", "neither connected nor plain failed");
+  assert.equal(status.connectGeneration, 1);
+  assert.equal(status.connecting, false);
+  assert.equal(status.apActive, false);
+
+  // The unverified temp profile was NOT deleted and no foreign cleanup ran;
+  // the permanent profile remains (no AP activation tore it down).
+  const tempPath = client.mutations().find((c) => c.m === "add" && c.id === "miroli-setup-incomplete-attempt")?.path;
+  assert.ok(tempPath, "temp profile was created");
+  assert.ok(client.profiles.has(tempPath), "mismatched temp profile left untouched");
+  assert.equal(client.mutations().filter((c) => c.m === "delete" && c.path === tempPath).length, 0);
+  assert.ok([...client.profiles.values()].some((s) => s.connection.id.startsWith("miroli-permanent-")));
+  assert.equal(client.mutations().filter((c) => c.m === "activate").length, 2, "only temp+permanent activations, no blind AP activation");
+
+  // Retry stays blocked and the blocked attempt does not clear the outcome.
+  assert.throws(() => adapter.tryConnect({ ssid: "HomeNet", password: "pw-123456" }), { code: "connect_busy" });
+  const after = await adapter.getStatus();
+  assert.equal(after.connectOutcome, "recovery_failed");
+  assert.equal(after.connectGeneration, 1);
 });
 
 test("wrapDbusSettings produces a{sa{sv}} Variants with correct signatures", () => {

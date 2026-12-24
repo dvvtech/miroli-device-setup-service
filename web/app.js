@@ -154,6 +154,17 @@ function finishConnectionAmbiguous() {
   // busy stays latched: no repeat connect POST from this state.
 }
 
+function finishConnectionRecoveryFailed() {
+  // Fail-closed terminal outcome reported by the API: the connection may
+  // be up, but setup did not finish cleanly and the Setup AP was not
+  // verifiably restored. No automatic redirect and no retry from here;
+  // only the manual main-app link.
+  connectOutcomeUnknown = true;
+  showMessage("Настройка завершена не полностью: зеркало могло подключиться к Wi-Fi, но точку настройки восстановить не удалось. Попробуйте открыть приложение управления", "ambiguous");
+  if (openAppLink) openAppLink.hidden = false;
+  // busy stays latched: no repeat connect POST from this state.
+}
+
 async function watchConnectionOutcome() {
   if (connectWatchActive || connectOutcomeUnknown) return;
   connectWatchActive = true;
@@ -169,6 +180,13 @@ async function watchConnectionOutcome() {
       if (payload?.state === "CONNECTED") {
         // Confirmed success reported by the existing API: hand off.
         window.location.assign(MAIN_APP_URL);
+        return;
+      }
+      if (payload?.connectOutcome === "recovery_failed") {
+        // Fail-closed terminal: checked before the reachable-again branch
+        // below, because a reachable status here does NOT mean the Setup
+        // AP was restored or that a retry is safe.
+        finishConnectionRecoveryFailed();
         return;
       }
       if (payload !== null) {
@@ -266,6 +284,14 @@ async function startSession() {
     // (SETUP_READY, CONNECTING, ...) is not a success and setup proceeds.
     if (status.state === "CONNECTED" && typeof window !== "undefined" && window.location?.assign) {
       window.location.assign(MAIN_APP_URL);
+      return;
+    }
+    if (status.connectOutcome === "recovery_failed") {
+      // Reopened page onto the fail-closed terminal: same handling as the
+      // watcher — message plus manual link, UI stays locked, no setup flow.
+      statusElement.textContent = "Настройка сейчас недоступна";
+      finishConnectionRecoveryFailed();
+      setBusy(true);
       return;
     }
     statusElement.textContent = status.setupMode ? "Зеркало готово к настройке" : "Настройка сейчас недоступна";

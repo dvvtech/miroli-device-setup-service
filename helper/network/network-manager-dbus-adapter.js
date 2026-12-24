@@ -74,6 +74,13 @@ export class NetworkManagerDbusAdapter {
   // attribute the previous attempt's outcome to the new one.
   #connectGeneration = 0;
   #lastConnectOutcome = null;
+  // Latched when a connector result is not a full success but also not a
+  // cleanly recovered failure (tempDeleted=false): the permanent profile
+  // may be working while the temp could not be verified/deleted and the
+  // Setup AP was NOT restored. A retry must stay blocked (connect_busy)
+  // for the lifetime of this helper process instead of being released
+  // into a plain "failed" state.
+  #retryBlocked = false;
   #inSetupSession = false;
   #setupAp = null;
   #logger = null;
@@ -175,7 +182,7 @@ export class NetworkManagerDbusAdapter {
 
   tryConnect(credentials) {
     if (!this.#connector) throw radioDisabled();
-    if (this.#currentAttempt || this.#currentRecovery) {
+    if (this.#currentAttempt || this.#currentRecovery || this.#retryBlocked) {
       const error = new Error("A connection attempt is already in progress");
       error.code = "connect_busy";
       throw error;
@@ -200,11 +207,24 @@ export class NetworkManagerDbusAdapter {
     const clear = () => { if (this.#currentAttempt === attempt) this.#currentAttempt = null; };
     attempt.then(
       (result) => {
-        // Full-success contract: promotion completed AND the temp profile
-        // was deleted. A connector result without tempDeleted (temp no
-        // longer matched the attempt) is fail-closed: never "connected".
-        recordOutcome(result?.outcome === "connected" && result.tempDeleted === true
-          ? "connected" : "failed");
+        if (result?.outcome === "connected" && result.tempDeleted === true) {
+          // Full-success contract: promotion completed AND temp deleted.
+          recordOutcome("connected");
+        } else if (result?.outcome === "connected") {
+          // tempDeleted=false: the permanent profile is up, but the temp
+          // profile could not be verified/deleted (ownership mismatch) and
+          // the Setup AP was NOT restored. This is neither success nor a
+          // recovered failure: report recovery_failed and latch the retry
+          // block. No AP recovery is attempted here — restoreSetupAp would
+          // re-run the same ownership check and abort before activating
+          // the AP anyway, and activating the AP blindly would tear down
+          // the working permanent connection. The unverified temp profile
+          // is deliberately left untouched.
+          this.#retryBlocked = true;
+          recordOutcome("recovery_failed");
+        } else {
+          recordOutcome("failed");
+        }
         clear(); this.#inSetupSession = false;
       },
       (error) => {

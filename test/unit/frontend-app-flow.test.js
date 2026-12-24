@@ -359,7 +359,7 @@ function createFakeClock() {
   };
 }
 
-async function loadAppForConnect({ statusReachable = () => true, statusState = () => "CONNECTING" } = {}) {
+async function loadAppForConnect({ statusReachable = () => true, statusState = () => "CONNECTING", statusOutcome = () => undefined } = {}) {
   const source = await readFile(new URL("../../web/app.js", import.meta.url), "utf8");
   const clock = createFakeClock();
   const elements = new Map();
@@ -370,7 +370,7 @@ async function loadAppForConnect({ statusReachable = () => true, statusState = (
   const calls = [];
   const redirects = [];
   const reply = (status, payload) => ({ ok: status >= 200 && status < 300, status, json: async () => payload });
-  const state = { statusReachable, statusState };
+  const state = { statusReachable, statusState, statusOutcome };
   let connectPosted = false;
   const fetch = async (path, options = {}) => {
     calls.push({ path, method: options.method ?? "GET" });
@@ -380,8 +380,9 @@ async function loadAppForConnect({ statusReachable = () => true, statusState = (
       // The init-time status call must succeed; the scenario only applies
       // to probes after the connect POST.
       const reachable = !connectPosted || state.statusReachable(clock.now());
+      const outcome = state.statusOutcome(clock.now());
       return reachable
-        ? reply(200, { setupMode: true, state: state.statusState(clock.now()) })
+        ? reply(200, { setupMode: true, state: state.statusState(clock.now()), ...(outcome !== undefined ? { connectOutcome: outcome } : {}) })
         : reply(500, { error: "operation_failed" });
     }
     if (path === "/api/v1/wifi/networks") {
@@ -563,6 +564,44 @@ test("app.js: reopened page observing CONNECTED at init redirects without starti
   await flush();
   assert.deepEqual(app.redirects, [MAIN_APP_URL]);
   assert.equal(app.count("GET", "/api/v1/wifi/networks"), 0, "redirect happens before any setup refresh");
+});
+
+test("app.js: recovery_failed from the status API is fail-closed — no redirect, no retry, manual link", async () => {
+  const app = await loadAppForConnect({ statusReachable: () => true });
+  await startOpenConnect(app);
+  assert.deepEqual(app.redirects, []);
+
+  app.state.statusState = () => "RECOVERY";
+  app.state.statusOutcome = () => "recovery_failed";
+  await app.clock.advance(POLL_MS);
+
+  assert.deepEqual(app.redirects, [], "recovery_failed never redirects");
+  assert.equal(app.byId("message").dataset.kind, "ambiguous");
+  assert.match(app.byId("message").textContent, /Настройка завершена не полностью/u);
+  assert.equal(app.byId("open-app").hidden, false, "manual Miroli link shown");
+  assert.equal(app.byId("connect").disabled, true, "retry stays locked");
+
+  // Watcher has stopped and no retry POST can be started from this state.
+  const statusCalls = app.count("GET", "/api/v1/status");
+  app.byId("connect").listeners.click();
+  await app.clock.advance(10 * POLL_MS);
+  assert.equal(app.count("POST", "/api/v1/wifi/connect"), 1);
+  assert.equal(app.count("GET", "/api/v1/status"), statusCalls);
+  assert.deepEqual(app.redirects, []);
+});
+
+test("app.js: reopened page onto recovery_failed shows the fail-closed message and starts no setup", async () => {
+  const app = await loadAppForConnect({
+    statusState: () => "RECOVERY",
+    statusOutcome: () => "recovery_failed",
+  });
+  await flush();
+  assert.deepEqual(app.redirects, []);
+  assert.equal(app.byId("message").dataset.kind, "ambiguous");
+  assert.match(app.byId("message").textContent, /Настройка завершена не полностью/u);
+  assert.equal(app.byId("open-app").hidden, false);
+  assert.equal(app.byId("connect").disabled, true);
+  assert.equal(app.count("GET", "/api/v1/wifi/networks"), 0, "no setup refresh from the latched state");
 });
 
 test("app.js: status still reachable at the deadline is a failure, not a redirect", async () => {

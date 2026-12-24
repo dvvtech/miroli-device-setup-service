@@ -411,6 +411,57 @@ test("late outcome of a previous attempt cannot move the state of a newer attemp
   assert.equal((await getStatus()).state, "CONNECTED");
 });
 
+test("recovery_failed outcome: state stays RECOVERY (never CONNECTED/SETUP_READY) and retry is 409", async (t) => {
+  // Fake speaking the existing get-status outcome contract; its attempt
+  // finishes like the connector's tempDeleted=false result.
+  class RecoveryFailedAdapter {
+    generation = 0;
+    outcome = null;
+    tryConnectCalls = 0;
+    finishIncomplete = null;
+    attempt = null;
+    tryConnect() {
+      this.tryConnectCalls += 1;
+      this.generation += 1;
+      this.outcome = null;
+      this.attempt = new Promise((resolve) => {
+        this.finishIncomplete = () => {
+          this.outcome = "recovery_failed";
+          resolve({ outcome: "connected", tempDeleted: false });
+        };
+      });
+      return { accepted: true };
+    }
+    async getStatus() {
+      return { connectGeneration: this.generation, connectOutcome: this.outcome };
+    }
+  }
+  const adapter = new RecoveryFailedAdapter();
+  const { instance, stateMachine, baseUrl } = await createRunningServer({ adapter, radioGate: true });
+  t.after(() => instance.stopListener());
+  const { cookie } = await authenticate(baseUrl);
+  const getStatus = async () => (await fetch(`${baseUrl}/api/v1/status`, { headers: { cookie } })).json();
+
+  const first = await postConnect(baseUrl, cookie, { ssid: "Example-Home", password: "synthetic-test-secret", security: "WPA2-PSK" });
+  assert.equal(first.status, 202);
+  adapter.finishIncomplete();
+  await adapter.attempt;
+
+  const terminal = await getStatus();
+  assert.equal(terminal.state, "RECOVERY");
+  assert.equal(terminal.connectOutcome, "recovery_failed");
+  assert.notEqual(stateMachine.state, "CONNECTED");
+  assert.notEqual(stateMachine.state, "SETUP_READY");
+
+  const retry = await postConnect(baseUrl, cookie, { ssid: "Example-Home", password: "synthetic-test-secret", security: "WPA2-PSK" });
+  assert.equal(retry.status, 409, "retry blocked after recovery_failed");
+  assert.deepEqual(await retry.json(), { error: "connect_busy" });
+  assert.equal(adapter.tryConnectCalls, 1, "blocked retry must not reach the helper adapter");
+  const after = await getStatus();
+  assert.equal(after.state, "RECOVERY");
+  assert.equal(after.connectOutcome, "recovery_failed");
+});
+
 test("listener stops when setup mode is disabled", async (t) => {
   const { instance, baseUrl } = await createRunningServer();
   t.after(() => instance.stopListener());

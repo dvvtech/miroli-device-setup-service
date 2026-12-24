@@ -73,6 +73,11 @@ export function createSetupServer({
   const OUTCOME_WATCH_MS = 75_000; // attempt 30s + AP recovery 32s + margin
   let connectEpoch = 0;
   let activeConnectGeneration = null;
+  // Last terminal outcome applied by reconciliation, cleared when a new
+  // attempt is accepted. Exposed on GET /api/v1/status so the UI can tell
+  // a fail-closed recovery_failed (no retry, no redirect) from a plain
+  // reachable-after-outage failure.
+  let lastConnectOutcome = null;
   let outcomeTimer = null;
 
   function stopOutcomeWatch() {
@@ -102,6 +107,7 @@ export function createSetupServer({
     if (generation !== activeConnectGeneration) return false;
     if (helperStatus.connectOutcome === "connected") {
       transitionIfAllowed(stateMachine, "CONNECTED");
+      lastConnectOutcome = "connected";
       activeConnectGeneration = null;
       return true;
     }
@@ -109,11 +115,16 @@ export function createSetupServer({
       // AP recovery completed: back to a retryable setup-ready state.
       transitionIfAllowed(stateMachine, "RECOVERY");
       transitionIfAllowed(stateMachine, "SETUP_READY");
+      lastConnectOutcome = "failed";
       activeConnectGeneration = null;
       return true;
     }
     if (helperStatus.connectOutcome === "recovery_failed") {
+      // Fail-closed terminal: Setup AP was not (verifiably) restored, so
+      // the state machine stays in RECOVERY — never SETUP_READY — and the
+      // POST guard below keeps retrying blocked.
       transitionIfAllowed(stateMachine, "RECOVERY");
+      lastConnectOutcome = "recovery_failed";
       activeConnectGeneration = null;
       return true;
     }
@@ -224,7 +235,11 @@ export function createSetupServer({
       // through the existing get-status operation before answering; a
       // helper error or a non-terminal outcome changes nothing.
       await reconcileConnectOutcome(connectEpoch).catch(() => false);
-      sendJson(response, 200, { setupMode: setupEnabled, ...stateMachine.snapshot() });
+      sendJson(response, 200, {
+        setupMode: setupEnabled,
+        ...stateMachine.snapshot(),
+        ...(lastConnectOutcome ? { connectOutcome: lastConnectOutcome } : {}),
+      });
       return;
     }
 
@@ -260,6 +275,13 @@ export function createSetupServer({
       }
 
       try {
+        // Fail-closed latch from a recovery_failed outcome: the Setup AP
+        // was not verifiably restored, so no new attempt may start (the
+        // helper latches the same block; this keeps the API honest even
+        // if its state is the only thing a caller can observe).
+        if (lastConnectOutcome === "recovery_failed") {
+          throw Object.assign(new Error("Connection attempt is blocked after an unrecovered outcome"), { code: "connect_busy" });
+        }
         // The helper accepts the attempt and continues it in the background;
         // this request never waits for the connection outcome and there is
         // no operation id or polling endpoint to observe it afterwards.
@@ -272,6 +294,7 @@ export function createSetupServer({
         // again after the Setup AP disappears.
         connectEpoch += 1;
         activeConnectGeneration = null;
+        lastConnectOutcome = null;
         if (stateMachine.snapshot().state === "CONNECTING") startOutcomeWatch(connectEpoch);
         sendJson(response, 202, { accepted: true });
       } catch (error) {
@@ -283,6 +306,7 @@ export function createSetupServer({
         } else {
           connectEpoch += 1;
           stopOutcomeWatch();
+          lastConnectOutcome = null;
           transitionIfAllowed(stateMachine, "RECOVERY");
           sendSafeError(response, 503, code);
         }
