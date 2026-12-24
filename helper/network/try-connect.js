@@ -68,6 +68,11 @@ const defaultSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
  * profile is deliberately NOT deleted here — stage-4 AP recovery removes it as
  * its first step. The password lives only in the D-Bus calls below (and in
  * NetworkManager's own root-only keyfiles); it is never logged or returned.
+ *
+ * `timeoutMs` is ONE overall deadline for the whole attempt: every client
+ * call (including activation waits and polls) is bounded by the time
+ * remaining until that deadline, so a hung D-Bus reply cannot stall the
+ * attempt beyond it.
  */
 export class TryConnector {
   #client;
@@ -97,11 +102,46 @@ export class TryConnector {
     this.#logger = logger;
   }
 
-  async #waitActivated(activePath, { expectedUuid, expectedConnectionPath, stage, tempPath, permanentPath = null }) {
-    const deadline = this.#now() + this.#timeoutMs;
+  #timeoutError(ctx) {
+    return new TryConnectError("attempt_timeout", ctx.stage,
+      "Connection attempt exceeded its overall deadline",
+      { tempPath: ctx.tempPath, permanentPath: ctx.permanentPath });
+  }
+
+  /** Bound one client call by the time remaining until the overall deadline. */
+  async #call(ctx, stage, operation) {
+    ctx.stage = stage;
+    const remaining = ctx.deadline - this.#now();
+    if (remaining <= 0) throw this.#timeoutError(ctx);
+    let timer = null;
+    try {
+      return await Promise.race([
+        Promise.resolve().then(operation),
+        new Promise((_, reject) => {
+          timer = setTimeout(() => reject(this.#timeoutError(ctx)), remaining);
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  async #waitActivated(ctx, activePath, { expectedUuid, expectedConnectionPath, stage }) {
     let lastState = null;
     for (;;) {
-      const active = await this.#client.getActiveConnection(activePath);
+      let active;
+      try {
+        active = await this.#call(ctx, stage, () => this.#client.getActiveConnection(activePath));
+      } catch (error) {
+        // The overall deadline fired inside the poll: keep the wait-specific
+        // code based on the last observed state.
+        if (error?.code === "attempt_timeout") {
+          const code = lastState === ACTIVATED ? "ipv4_not_obtained" : "activation_timeout";
+          throw new TryConnectError(code, stage, "Timed out waiting for Activated + IPv4",
+            { tempPath: ctx.tempPath, permanentPath: ctx.permanentPath });
+        }
+        throw error;
+      }
       lastState = active?.state ?? null;
       const identityMatches = active?.uuid === expectedUuid && active?.connection === expectedConnectionPath;
       if (identityMatches && lastState === ACTIVATED) {
@@ -111,23 +151,38 @@ export class TryConnector {
       } else if (identityMatches && lastState === DEACTIVATED) {
         throw new TryConnectError("connection_failed", stage,
           "Activation ended in deactivated state (for example a wrong password)",
-          { tempPath, permanentPath });
+          { tempPath: ctx.tempPath, permanentPath: ctx.permanentPath });
       }
-      if (this.#now() >= deadline) {
+      const remaining = ctx.deadline - this.#now();
+      if (remaining <= 0) {
         const code = lastState === ACTIVATED ? "ipv4_not_obtained" : "activation_timeout";
         throw new TryConnectError(code, stage, "Timed out waiting for Activated + IPv4",
-          { tempPath, permanentPath });
+          { tempPath: ctx.tempPath, permanentPath: ctx.permanentPath });
       }
-      await this.#sleep(this.#pollIntervalMs);
+      await this.#sleep(Math.min(this.#pollIntervalMs, remaining));
     }
   }
 
-  async #deleteCandidateQuietly(path) {
-    if (!path) return;
+  /**
+   * Delete the permanent candidate after a failed promotion, surfacing any
+   * failure as its own normalized error: the candidate carries
+   * autoconnect=true, so silently leaving it behind would be wrong.
+   */
+  async #deleteCandidate(ctx, permanentPath, promotionError) {
     try {
-      await this.#client.deleteConnection(path);
-    } catch (error) {
-      this.#logger?.warn?.("tryConnect: failed to delete permanent candidate", { path, code: error?.code });
+      await this.#call(ctx, "cleanup-permanent", () => this.#client.deleteConnection(permanentPath));
+    } catch (cleanupError) {
+      throw new TryConnectError("permanent_candidate_cleanup_failed",
+        promotionError?.stage ?? ctx.stage,
+        "Failed promotion left a permanent profile that could not be deleted; "
+          + "the permanent profile may still exist in NetworkManager",
+        {
+          tempPath: ctx.tempPath,
+          permanentPath,
+          permanentMayRemain: true,
+          cause: cleanupError,
+          promotionError,
+        });
     }
   }
 
@@ -135,13 +190,22 @@ export class TryConnector {
     if (!ssid || !password) {
       throw new TryConnectError("invalid_request", "validate", "SSID and password are required");
     }
+    // One overall deadline for the entire attempt (all stages and polls).
+    const ctx = {
+      deadline: this.#now() + this.#timeoutMs,
+      stage: "preclean",
+      tempPath: null,
+      permanentPath: null,
+    };
     // Pre-clean: remove leftover temp profiles from earlier attempts (triple check only).
-    for (const path of await this.#client.listProfilePaths()) {
-      const settings = await this.#client.getProfileSettings(path);
-      if (isOwnTempProfile(settings)) await this.#client.deleteConnection(path);
+    for (const path of await this.#call(ctx, "preclean", () => this.#client.listProfilePaths())) {
+      const settings = await this.#call(ctx, "preclean", () => this.#client.getProfileSettings(path));
+      if (isOwnTempProfile(settings)) {
+        await this.#call(ctx, "preclean", () => this.#client.deleteConnection(path));
+      }
     }
 
-    const devices = await this.#client.getDevices();
+    const devices = await this.#call(ctx, "find-device", () => this.#client.getDevices());
     const device = devices.find((d) => d.interfaceName === interfaceName && d.deviceType === 2)
       ?? devices.find((d) => d.interfaceName === interfaceName);
     if (!device) throw new NmDbusUnavailableError(`Wi-Fi device ${interfaceName} not found`);
@@ -151,19 +215,22 @@ export class TryConnector {
       id: `${TEMP_PREFIX}${attemptUuid}`, uuid: attemptUuid, ssid, password,
       interfaceName, autoconnect: false,
     });
-    const { path: tempPath } = await this.#client.addConnection2(tempSettings, FLAG_IN_MEMORY);
+    const { path: tempPath } = await this.#call(ctx, "create-temp",
+      () => this.#client.addConnection2(tempSettings, FLAG_IN_MEMORY));
+    ctx.tempPath = tempPath;
 
     // Re-read and re-verify ownership before touching the radio.
-    const readback = await this.#client.getProfileSettings(tempPath);
+    const readback = await this.#call(ctx, "verify-temp", () => this.#client.getProfileSettings(tempPath));
     if (!isOwnTempProfile(readback, { expectedUuid: attemptUuid, expectedSsid: ssid })) {
       throw new TryConnectError("connection_failed", "verify-temp",
         "Temporary profile readback did not match the attempt", { tempPath });
     }
 
     // (2)+(3) Activate temp by its object path; wait for Activated + IPv4.
-    const tempActivePath = await this.#client.activateConnection(tempPath, device.path);
-    const tempWait = await this.#waitActivated(tempActivePath, {
-      expectedUuid: attemptUuid, expectedConnectionPath: tempPath, stage: "activate-temp", tempPath,
+    const tempActivePath = await this.#call(ctx, "activate-temp",
+      () => this.#client.activateConnection(tempPath, device.path));
+    const tempWait = await this.#waitActivated(ctx, tempActivePath, {
+      expectedUuid: attemptUuid, expectedConnectionPath: tempPath, stage: "activate-temp",
     });
 
     // (4) Separate permanent TO_DISK profile with the same settings (new UUID).
@@ -174,19 +241,22 @@ export class TryConnector {
     });
     let permanentPath = null;
     try {
-      ({ path: permanentPath } = await this.#client.addConnection2(permanentSettings, FLAG_TO_DISK));
+      ({ path: permanentPath } = await this.#call(ctx, "create-permanent",
+        () => this.#client.addConnection2(permanentSettings, FLAG_TO_DISK)));
+      ctx.permanentPath = permanentPath;
       // (5)+(6) Activate permanent by its path; wait for ITS Activated + IPv4.
-      const permanentActivePath = await this.#client.activateConnection(permanentPath, device.path);
-      const permanentWait = await this.#waitActivated(permanentActivePath, {
+      const permanentActivePath = await this.#call(ctx, "activate-permanent",
+        () => this.#client.activateConnection(permanentPath, device.path));
+      const permanentWait = await this.#waitActivated(ctx, permanentActivePath, {
         expectedUuid: permanentUuid, expectedConnectionPath: permanentPath,
-        stage: "activate-permanent", tempPath, permanentPath,
+        stage: "activate-permanent",
       });
       // (7) Only now — permanent confirmed working — delete the temp profile,
       // after re-verifying it still passes the triple check + exact attempt match.
-      const tempNow = await this.#client.getProfileSettings(tempPath);
+      const tempNow = await this.#call(ctx, "delete-temp", () => this.#client.getProfileSettings(tempPath));
       let tempDeleted = false;
       if (isOwnTempProfile(tempNow, { expectedUuid: attemptUuid, expectedSsid: ssid })) {
-        await this.#client.deleteConnection(tempPath);
+        await this.#call(ctx, "delete-temp", () => this.#client.deleteConnection(tempPath));
         tempDeleted = true;
       } else {
         this.#logger?.warn?.("tryConnect: temp profile no longer matches attempt; not deleting", { tempPath });
@@ -201,8 +271,9 @@ export class TryConnector {
       };
     } catch (error) {
       // Promotion failed: remove the permanent candidate, keep the temp for
-      // stage-4 AP recovery (never delete it here).
-      await this.#deleteCandidateQuietly(permanentPath);
+      // stage-4 AP recovery (never delete it here). If the candidate cannot
+      // be removed, that failure is reported separately (see #deleteCandidate).
+      if (permanentPath) await this.#deleteCandidate(ctx, permanentPath, error);
       if (error instanceof TryConnectError) throw error;
       throw new TryConnectError(error?.code ?? "connection_failed",
         permanentPath ? "activate-permanent" : "create-permanent",

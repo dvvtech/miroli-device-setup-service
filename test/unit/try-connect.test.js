@@ -21,7 +21,9 @@ function settingsFor({ id, uuid, ssid = "HomeNet", type = "802-11-wireless" }) {
 }
 
 class FakeNmClient {
-  constructor({ tempBehavior = "ok", permanentBehavior = "ok", throwOnPermanentCreate = false, holdActivation = false } = {}) {
+  constructor({ tempBehavior = "ok", permanentBehavior = "ok", throwOnPermanentCreate = false, holdActivation = false, failPermanentDelete = false, hangOn = null } = {}) {
+    this.failPermanentDelete = failPermanentDelete;
+    this.hangOn = hangOn;
     this.calls = [];
     this.profiles = new Map([
       ["/Settings/90", settingsFor({ id: `miroli-setup-${OLD_UUID}`, uuid: OLD_UUID, ssid: "OldNet" })],
@@ -42,8 +44,15 @@ class FakeNmClient {
   mutations() { return this.calls.filter((c) => ["add", "activate", "delete"].includes(c.m)); }
   async listProfilePaths() { this.calls.push({ m: "list" }); return [...this.profiles.keys()]; }
   async getProfileSettings(path) { this.calls.push({ m: "settings", path }); return this.profiles.get(path); }
-  async deleteConnection(path) { this.calls.push({ m: "delete", path }); this.profiles.delete(path); }
+  async deleteConnection(path) {
+    this.calls.push({ m: "delete", path });
+    if (this.failPermanentDelete && String(this.profiles.get(path)?.connection?.id ?? "").startsWith("miroli-permanent-")) {
+      throw new Error("delete-boom");
+    }
+    this.profiles.delete(path);
+  }
   async getDevices() {
+    if (this.hangOn === "getDevices") return new Promise(() => {});
     this.calls.push({ m: "devices" });
     return [{ path: "/Devices/3", interfaceName: "wlan0", deviceType: 2, state: 100, mode: 2 }];
   }
@@ -71,6 +80,7 @@ class FakeNmClient {
     return path;
   }
   async getActiveConnection(path) {
+    if (this.hangOn === "getActiveConnection") return new Promise(() => {});
     const rec = this.actives.get(path);
     const n = (this.pollCounts.get(path) ?? 0) + 1;
     this.pollCounts.set(path, n);
@@ -178,6 +188,44 @@ test("permanent creation throws: wrapped stage create-permanent, temp kept", asy
   );
   const remainingIds = [...client.profiles.values()].map((s) => s.connection.id);
   assert.ok(remainingIds.includes("miroli-setup-attempt-uuid-1"));
+});
+
+test("candidate delete failure is surfaced: permanent may remain, temp kept", async () => {
+  const client = new FakeNmClient({ permanentBehavior: "wrong-password", failPermanentDelete: true });
+  await assert.rejects(
+    makeConnector(client).run({ ssid: "HomeNet", password: "secret-home-pw" }),
+    (e) => {
+      assert.equal(e.code, "permanent_candidate_cleanup_failed");
+      assert.equal(e.permanentMayRemain, true);
+      assert.ok(e.permanentPath, "permanent path reported");
+      assert.equal(e.cause?.message, "delete-boom");
+      assert.equal(e.promotionError?.stage, "activate-permanent");
+      return true;
+    },
+  );
+  const remainingIds = [...client.profiles.values()].map((s) => s.connection.id);
+  assert.ok(remainingIds.some((id) => id.startsWith("miroli-permanent-")), "candidate indeed still present");
+  assert.ok(remainingIds.includes("miroli-setup-attempt-uuid-1"), "temp still kept");
+});
+
+test("overall deadline bounds a hanging D-Bus call (getDevices)", async () => {
+  const client = new FakeNmClient({ hangOn: "getDevices" });
+  const started = Date.now();
+  await assert.rejects(
+    makeConnector(client).run({ ssid: "HomeNet", password: "secret-home-pw" }),
+    (e) => e.code === "attempt_timeout" && e.stage === "find-device",
+  );
+  assert.ok(Date.now() - started < 2000, "attempt must not hang past the deadline");
+});
+
+test("overall deadline bounds a hanging poll, mapped to activation_timeout", async () => {
+  const client = new FakeNmClient({ hangOn: "getActiveConnection" });
+  await assert.rejects(
+    makeConnector(client).run({ ssid: "HomeNet", password: "secret-home-pw" }),
+    (e) => e.code === "activation_timeout" && e.stage === "activate-temp",
+  );
+  const remainingIds = [...client.profiles.values()].map((s) => s.connection.id);
+  assert.ok(remainingIds.includes("miroli-setup-attempt-uuid-1"), "temp kept");
 });
 
 test("isOwnTempProfile triple check incl. lookalike and SSID mismatch", () => {
