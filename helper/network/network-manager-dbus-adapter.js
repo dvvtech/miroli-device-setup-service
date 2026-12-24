@@ -25,6 +25,11 @@ function decodeSsid(value) {
 const KEY_MGMT_PSK = 0x100;
 const KEY_MGMT_802_1X = 0x200;
 const KEY_MGMT_SAE = 0x400;
+// Key-management bits this classifier understands. Anything else at or above
+// 0x100 (OWE 0x800, OWE transition 0x1000, EAP Suite-B 192 0x2000, future bits)
+// is an unknown authentication mode; the low byte holds cipher bits only.
+const KEY_MGMT_KNOWN_MASK = KEY_MGMT_PSK | KEY_MGMT_802_1X | KEY_MGMT_SAE;
+const KEY_MGMT_REGION_MASK = ~0xff;
 // NM80211ApFlags.
 const AP_FLAG_PRIVACY = 0x1;
 
@@ -36,8 +41,9 @@ const AP_FLAG_PRIVACY = 0x1;
 export function securityLabel({ wpaFlags = 0, rsnFlags = 0, flags = 0 } = {}) {
   const wpa = Number(wpaFlags) || 0;
   const rsn = Number(rsnFlags) || 0;
+  if (((wpa | rsn) & KEY_MGMT_REGION_MASK & ~KEY_MGMT_KNOWN_MASK) !== 0) return "Unknown";
   if ((wpa | rsn) & KEY_MGMT_802_1X) return "WPA-Enterprise";
-  if (rsn & KEY_MGMT_SAE && rsn & KEY_MGMT_PSK) return "WPA2/WPA3";
+  if (rsn & KEY_MGMT_SAE && (wpa | rsn) & KEY_MGMT_PSK) return "WPA2/WPA3";
   if ((wpa | rsn) & KEY_MGMT_SAE) return "WPA3-SAE";
   if (rsn & KEY_MGMT_PSK) return "WPA2-PSK";
   if (wpa & KEY_MGMT_PSK) return "WPA1-PSK";

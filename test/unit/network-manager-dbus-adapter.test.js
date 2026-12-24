@@ -72,11 +72,22 @@ test("securityLabel distinguishes key-management types (NM80211ApSecurityFlags)"
   assert.equal(securityLabel({ flags: PRIVACY, wpaFlags: 0, rsnFlags: 392 }), "WPA2-PSK");
   assert.equal(securityLabel({ flags: PRIVACY, wpaFlags: 0, rsnFlags: SAE | CCMP }), "WPA3-SAE");
   assert.equal(securityLabel({ flags: PRIVACY, wpaFlags: 0, rsnFlags: PSK | SAE | CCMP }), "WPA2/WPA3");
+  // Mixed transition: PSK only in WPA flags, SAE in RSN flags.
+  assert.equal(securityLabel({ flags: PRIVACY, wpaFlags: PSK, rsnFlags: SAE }), "WPA2/WPA3");
   // Enterprise (802.1X) in either WPA or RSN flags wins over PSK/SAE.
   assert.equal(securityLabel({ flags: PRIVACY, wpaFlags: 0, rsnFlags: EAP | CCMP }), "WPA-Enterprise");
   assert.equal(securityLabel({ flags: PRIVACY, wpaFlags: EAP | TKIP, rsnFlags: 0 }), "WPA-Enterprise");
   // WPA PSK plus a separate RSN cipher-only set stays WPA1 (RSN has no key mgmt).
   assert.equal(securityLabel({ flags: PRIVACY, wpaFlags: PSK, rsnFlags: CCMP }), "WPA1-PSK");
+  // Unknown key-management bits (OWE 0x800, OWE transition 0x1000, Suite-B 0x2000)
+  // are never Open/WEP, with or without Privacy; cipher bits stay ignored.
+  assert.equal(securityLabel({ flags: PRIVACY, wpaFlags: 0, rsnFlags: 0x800 }), "Unknown");
+  assert.equal(securityLabel({ flags: 0, wpaFlags: 0, rsnFlags: 0x800 }), "Unknown");
+  assert.equal(securityLabel({ flags: PRIVACY, wpaFlags: 0x1000, rsnFlags: CCMP }), "Unknown");
+  assert.equal(securityLabel({ flags: 0, wpaFlags: 0, rsnFlags: 0x2000 }), "Unknown");
+  assert.equal(securityLabel({ flags: PRIVACY, wpaFlags: 0, rsnFlags: 0x8000 }), "Unknown");
+  // Unknown bits win over known ones too (fail-safe, no guessed auth type).
+  assert.equal(securityLabel({ flags: PRIVACY, wpaFlags: 0, rsnFlags: PSK | 0x800 }), "Unknown");
 });
 
 test("mutations are rejected in the read-only adapter", async () => {
