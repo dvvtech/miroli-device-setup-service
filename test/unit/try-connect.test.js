@@ -21,9 +21,10 @@ function settingsFor({ id, uuid, ssid = "HomeNet", type = "802-11-wireless" }) {
 }
 
 class FakeNmClient {
-  constructor({ tempBehavior = "ok", permanentBehavior = "ok", throwOnPermanentCreate = false, holdActivation = false, failPermanentDelete = false, hangOn = null } = {}) {
+  constructor({ tempBehavior = "ok", permanentBehavior = "ok", throwOnPermanentCreate = false, holdActivation = false, failPermanentDelete = false, hangOn = null, latePermanentCreateMs = 0 } = {}) {
     this.failPermanentDelete = failPermanentDelete;
     this.hangOn = hangOn;
+    this.latePermanentCreateMs = latePermanentCreateMs;
     this.calls = [];
     this.profiles = new Map([
       ["/Settings/90", settingsFor({ id: `miroli-setup-${OLD_UUID}`, uuid: OLD_UUID, ssid: "OldNet" })],
@@ -59,6 +60,9 @@ class FakeNmClient {
   async addConnection2(settings, flags) {
     const isPermanent = settings.connection.id.startsWith("miroli-permanent-");
     if (isPermanent && this.throwOnPermanentCreate) throw new Error("create-permanent-boom");
+    if (isPermanent && this.latePermanentCreateMs > 0) {
+      await new Promise((resolve) => setTimeout(resolve, this.latePermanentCreateMs));
+    }
     const path = `/Settings/${this.nextPath++}`;
     this.calls.push({ m: "add", path, flags, id: settings.connection.id, uuid: settings.connection.uuid, autoconnect: settings.connection.autoconnect });
     this.profiles.set(path, settings);
@@ -226,6 +230,59 @@ test("overall deadline bounds a hanging poll, mapped to activation_timeout", asy
   );
   const remainingIds = [...client.profiles.values()].map((s) => s.connection.id);
   assert.ok(remainingIds.includes("miroli-setup-attempt-uuid-1"), "temp kept");
+});
+
+test("ordinary candidate cleanup still runs after the overall deadline expires", async () => {
+  // Permanent activation never completes: the overall deadline expires inside
+  // the permanent wait. Cleanup must still delete the candidate (grace window)
+  // instead of being short-circuited by the already-passed deadline.
+  const client = new FakeNmClient({ permanentBehavior: "timeout" });
+  await assert.rejects(
+    makeConnector(client).run({ ssid: "HomeNet", password: "secret-home-pw" }),
+    (e) => e.code === "activation_timeout" && e.stage === "activate-permanent",
+  );
+  const remainingIds = [...client.profiles.values()].map((s) => s.connection.id);
+  assert.ok(!remainingIds.some((id) => id.startsWith("miroli-permanent-")), "candidate deleted despite expired deadline");
+  assert.ok(remainingIds.includes("miroli-setup-attempt-uuid-1"), "temp kept for AP recovery");
+});
+
+test("late AddConnection2(TO_DISK) success after deadline is deleted by compensation", async () => {
+  // Permanent creation takes 150ms but the whole attempt deadline is 60ms:
+  // the profile appears in NM only after the timeout error has been decided.
+  const client = new FakeNmClient({ latePermanentCreateMs: 150 });
+  await assert.rejects(
+    makeConnector(client).run({ ssid: "HomeNet", password: "secret-home-pw" }),
+    (e) => {
+      assert.equal(e.code, "attempt_timeout");
+      assert.ok(e.permanentPath, "late-created permanent path is reported, not lost");
+      return true;
+    },
+  );
+  const remainingIds = [...client.profiles.values()].map((s) => s.connection.id);
+  assert.ok(!remainingIds.some((id) => id.startsWith("miroli-permanent-")), "late permanent must be deleted");
+  assert.ok(remainingIds.includes("miroli-setup-attempt-uuid-1"), "temp kept for AP recovery");
+  assert.ok(
+    client.mutations().filter((c) => c.m === "delete").some((c) => c.path !== "/Settings/90"),
+    "compensation delete was issued for the late profile",
+  );
+});
+
+test("undeletable late permanent: permanent_candidate_cleanup_failed with permanentMayRemain", async () => {
+  const client = new FakeNmClient({ latePermanentCreateMs: 150, failPermanentDelete: true });
+  await assert.rejects(
+    makeConnector(client).run({ ssid: "HomeNet", password: "secret-home-pw" }),
+    (e) => {
+      assert.equal(e.code, "permanent_candidate_cleanup_failed");
+      assert.equal(e.permanentMayRemain, true);
+      assert.ok(e.permanentPath);
+      assert.equal(e.cause?.message, "delete-boom");
+      assert.equal(e.promotionError?.code, "attempt_timeout");
+      return true;
+    },
+  );
+  const remainingIds = [...client.profiles.values()].map((s) => s.connection.id);
+  assert.ok(remainingIds.some((id) => id.startsWith("miroli-permanent-")), "candidate indeed remains");
+  assert.ok(remainingIds.includes("miroli-setup-attempt-uuid-1"), "temp still kept");
 });
 
 test("isOwnTempProfile triple check incl. lookalike and SSID mismatch", () => {

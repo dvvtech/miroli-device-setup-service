@@ -108,19 +108,36 @@ export class TryConnector {
       { tempPath: ctx.tempPath, permanentPath: ctx.permanentPath });
   }
 
-  /** Bound one client call by the time remaining until the overall deadline. */
-  async #call(ctx, stage, operation) {
+  /**
+   * Bound one client call by the time remaining until the overall deadline.
+   * A timeout does NOT cancel the underlying D-Bus call: if `onTimeout` is
+   * given it receives the still-pending operation promise (and the timeout
+   * error) once the deadline wins, and decides the outcome after observing
+   * the call's actual settlement — used for AddConnection2(TO_DISK), whose
+   * late success must be compensated, never silently left behind. Without a
+   * handler the late rejection (if any) is swallowed to avoid an unhandled
+   * rejection; the call's result is then simply discarded.
+   * `graceMs` extends the bound for post-deadline cleanup calls.
+   */
+  async #call(ctx, stage, operation, { graceMs = 0, onTimeout = null } = {}) {
     ctx.stage = stage;
     const remaining = ctx.deadline - this.#now();
-    if (remaining <= 0) throw this.#timeoutError(ctx);
+    if (remaining <= 0 && !graceMs) throw this.#timeoutError(ctx);
+    const timeoutError = this.#timeoutError(ctx);
+    const operationPromise = Promise.resolve().then(operation);
     let timer = null;
     try {
       return await Promise.race([
-        Promise.resolve().then(operation),
+        operationPromise,
         new Promise((_, reject) => {
-          timer = setTimeout(() => reject(this.#timeoutError(ctx)), remaining);
+          timer = setTimeout(() => reject(timeoutError), Math.max(remaining, 0) + graceMs);
         }),
       ]);
+    } catch (error) {
+      if (error !== timeoutError) throw error;
+      if (onTimeout) return await onTimeout(operationPromise, timeoutError);
+      operationPromise.catch(() => {});
+      throw timeoutError;
     } finally {
       if (timer) clearTimeout(timer);
     }
@@ -170,7 +187,10 @@ export class TryConnector {
    */
   async #deleteCandidate(ctx, permanentPath, promotionError) {
     try {
-      await this.#call(ctx, "cleanup-permanent", () => this.#client.deleteConnection(permanentPath));
+      // Cleanup is allowed a grace window past the attempt deadline: the
+      // deadline bounds the attempt, it must not prevent compensation.
+      await this.#call(ctx, "cleanup-permanent", () => this.#client.deleteConnection(permanentPath),
+        { graceMs: this.#timeoutMs });
     } catch (cleanupError) {
       throw new TryConnectError("permanent_candidate_cleanup_failed",
         promotionError?.stage ?? ctx.stage,
@@ -242,7 +262,23 @@ export class TryConnector {
     let permanentPath = null;
     try {
       ({ path: permanentPath } = await this.#call(ctx, "create-permanent",
-        () => this.#client.addConnection2(permanentSettings, FLAG_TO_DISK)));
+        () => this.#client.addConnection2(permanentSettings, FLAG_TO_DISK), {
+          // AddConnection2 cannot be cancelled: if it succeeds after the
+          // deadline, delete the late-created permanent profile before
+          // reporting the timeout (its path is recorded on the error).
+          onTimeout: async (latePromise, timeoutError) => {
+            let late;
+            try {
+              late = await latePromise;
+            } catch {
+              throw timeoutError; // creation ultimately failed: nothing to clean up
+            }
+            ctx.permanentPath = late.path;
+            timeoutError.permanentPath = late.path;
+            await this.#deleteCandidate(ctx, late.path, timeoutError);
+            throw timeoutError;
+          },
+        }));
       ctx.permanentPath = permanentPath;
       // (5)+(6) Activate permanent by its path; wait for ITS Activated + IPv4.
       const permanentActivePath = await this.#call(ctx, "activate-permanent",
