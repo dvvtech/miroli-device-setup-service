@@ -51,6 +51,18 @@ export function wrapDbusSettings(settings, Variant) {
     if (Buffer.isBuffer(value) || value instanceof Uint8Array) return new Variant("ay", Buffer.from(value));
     if (typeof value === "boolean") return new Variant("b", value);
     if (typeof value === "number") return new Variant("u", value);
+    if (Array.isArray(value)) {
+      // e.g. ipv4.addresses: [{address, prefix}] -> aa{sv}; scalar arrays -> as/au.
+      if (value.length && value.every((v) => v && typeof v === "object" && !Buffer.isBuffer(v) && !(v instanceof Uint8Array))) {
+        return new Variant("aa{sv}", value.map((entry) => {
+          const wrapped = {};
+          for (const [k, v] of Object.entries(entry)) wrapped[k] = wrapLeaf(v);
+          return wrapped;
+        }));
+      }
+      if (value.every((v) => typeof v === "number")) return new Variant("au", value);
+      return new Variant("as", value.map(String));
+    }
     return new Variant("s", String(value));
   };
   const out = {};

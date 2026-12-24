@@ -14,7 +14,8 @@
     "test": "node --test",
     "test:unit": "node --test test/unit/*.test.js",
     "test:integration-helper": "node --test test/integration-helper/*.test.js",
-    "build:native": "node scripts/build-native.js --force"
+    "build:native": "node scripts/build-native.js --force",
+    "provision:setup-ap": "node scripts/provision-setup-ap.js"
   },
   "devDependencies": {
     "node-gyp": "^11.2.0"
