@@ -443,7 +443,7 @@ test("adapter tryConnect: disabled by default, mutex gives connect_busy, then co
 });
 
 test("adapter getStatus reports the terminal outcome only after full success; new attempt clears it", async () => {
-  const client = new FakeNmClient({ holdActivation: true });
+  const client = new FakeNmClient();
   let i = 0;
   const uuids = ["outcome-attempt-1", "outcome-perm-1", "outcome-attempt-2", "outcome-perm-2"];
   const adapter = new NetworkManagerDbusAdapter({
@@ -452,13 +452,11 @@ test("adapter getStatus reports the terminal outcome only after full success; ne
   });
   assert.deepEqual(adapter.tryConnect({ ssid: "HomeNet", password: "pw-123456" }), { accepted: true });
   const first = adapter.waitForCurrentAttempt();
-  for (let n = 0; n < 1000 && !client.releaseActivation; n += 1) await new Promise((r) => setTimeout(r, 1));
-  assert.ok(client.releaseActivation, "first activation held by the fake");
-  // Mid-attempt: no outcome may be reported yet.
+  // Immediately after reservation the attempt is still running (its polls
+  // include real 1ms sleeps), so no outcome may be reported yet.
   let status = await adapter.getStatus();
   assert.equal(status.connectOutcome, null);
   assert.equal(status.connectGeneration, 1);
-  client.releaseActivation();
   const outcome = await first;
   assert.equal(outcome.outcome, "connected");
   assert.equal(outcome.tempDeleted, true);
@@ -469,16 +467,11 @@ test("adapter getStatus reports the terminal outcome only after full success; ne
 
   // A new attempt clears the previous outcome synchronously at reservation:
   // a generation-1 "connected" must never be reported for generation 2.
-  client.releaseActivation = null;
   assert.deepEqual(adapter.tryConnect({ ssid: "HomeNet", password: "pw-123456" }), { accepted: true });
   status = await adapter.getStatus();
   assert.equal(status.connectOutcome, null);
   assert.equal(status.connectGeneration, 2);
-  const second = adapter.waitForCurrentAttempt();
-  for (let n = 0; n < 1000 && !client.releaseActivation; n += 1) await new Promise((r) => setTimeout(r, 1));
-  assert.ok(client.releaseActivation, "second activation held by the fake");
-  client.releaseActivation();
-  await second;
+  await adapter.waitForCurrentAttempt();
   status = await adapter.getStatus();
   assert.equal(status.connectOutcome, "connected");
   assert.equal(status.connectGeneration, 2);

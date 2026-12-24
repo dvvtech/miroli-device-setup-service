@@ -45,6 +45,8 @@ test("getStatus derives managed state, active uuid and IPv4 from the Wi-Fi devic
     ipv4Address: "192.168.0.112",
     deviceState: 100,
     connecting: false,
+    connectGeneration: 0,
+    connectOutcome: null,
     apActive: false,
   });
 });

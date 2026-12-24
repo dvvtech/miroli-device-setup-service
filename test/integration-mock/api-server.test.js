@@ -361,7 +361,13 @@ test("late outcome of a previous attempt cannot move the state of a newer attemp
     }
     return { connectGeneration: adapter.generation, connectOutcome: adapter.outcome };
   };
-  const { instance, stateMachine, baseUrl } = await createRunningServer({ adapter, radioGate: true });
+  const generousLimiter = new RequestRateLimiter({
+    limits: Object.fromEntries(
+      ["bootstrap", "session", "scan", "connect", "operation", "rollback"]
+        .map((name) => [name, { count: 60, windowMs: 60_000 }]),
+    ),
+  });
+  const { instance, stateMachine, baseUrl } = await createRunningServer({ adapter, radioGate: true, rateLimiter: generousLimiter });
   t.after(() => instance.stopListener());
   const { cookie } = await authenticate(baseUrl);
   const getStatus = async () => (await fetch(`${baseUrl}/api/v1/status`, { headers: { cookie } })).json();
@@ -389,11 +395,16 @@ test("late outcome of a previous attempt cannot move the state of a newer attemp
   // generation-2 snapshot, after attempt 4 was accepted: epoch guard must
   // discard it, leaving attempt 4 CONNECTING until its own outcome lands.
   adapter.holdNextStatus({ connectGeneration: 2, connectOutcome: "connected" });
-  const latePoll = getStatus();
+  const latePoll = getStatus().catch((error) => ({ error }));
   await new Promise((resolve) => setTimeout(resolve, 30));
-  assert.equal((await post()).status, 202);
+  // Start attempt 4 without awaiting it first: the held poll must be
+  // released unconditionally so a failure here can never wedge the server.
+  const fourthPost = post();
+  await new Promise((resolve) => setTimeout(resolve, 30));
   adapter.releaseStatus();
+  assert.equal((await fourthPost).status, 202);
   const lateResult = await latePoll;
+  assert.equal(lateResult.error, undefined);
   assert.equal(lateResult.state, "CONNECTING", "stale poll must not confirm the new attempt");
   adapter.finish();
   await adapter.attempt;
