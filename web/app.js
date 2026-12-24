@@ -18,6 +18,10 @@ function isSecuredNetwork(network) {
   return Boolean(network.security) && network.security !== "Open";
 }
 
+function isHiddenSetupNetwork(network) {
+  return String(network.ssid ?? "").toLowerCase().startsWith("miroli-setup-");
+}
+
 function showMessage(message, kind = "") {
   messageElement.textContent = message;
   if (kind) messageElement.dataset.kind = kind;
@@ -89,16 +93,17 @@ async function refreshNetworks() {
   showMessage();
   try {
     const { networks } = await api("/api/v1/wifi/networks");
+    const visibleNetworks = networks.filter((network) => !isHiddenSetupNetwork(network));
     networkList.replaceChildren();
     networkItems = [];
     selectedNetworkSsid = "";
-    if (!networks.length) {
+    if (!visibleNetworks.length) {
       const empty = document.createElement("p");
       empty.className = "network-empty";
       empty.textContent = "Сети не найдены";
       networkList.append(empty);
     }
-    for (const network of networks) {
+    for (const network of visibleNetworks) {
       const secured = isSecuredNetwork(network);
       const item = document.createElement("button");
       item.type = "button";
@@ -127,7 +132,7 @@ async function refreshNetworks() {
       networkItems.push(item);
       networkList.append(item);
     }
-    statusElement.textContent = networks.length ? "Зеркало готово к настройке" : "Рядом нет видимых сетей";
+    statusElement.textContent = visibleNetworks.length ? "Зеркало готово к настройке" : "Рядом нет видимых сетей";
   } catch (error) {
     statusElement.textContent = "Не удалось получить список сетей";
     showMessage(displayError(error), "error");

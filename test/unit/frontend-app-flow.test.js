@@ -253,3 +253,73 @@ test("app.js shows SSID with a lock for secured networks only, without security 
   byId("password").listeners.input();
   assert.equal(byId("connect").disabled, false);
 });
+
+test("app.js hides Miroli-Setup- networks case-insensitively and keeps ordinary networks", async () => {
+  const source = await readFile(new URL("../../web/app.js", import.meta.url), "utf8");
+  const elements = new Map();
+  const byId = (id) => {
+    if (!elements.has(id)) elements.set(id, new StubElement(id));
+    return elements.get(id);
+  };
+  const document = {
+    querySelector: (selector) => byId(selector.replace(/^#/, "")),
+    createElement: (tag) => new StubElement(tag),
+  };
+  const hidden = [
+    "Miroli-Setup-E406",
+    "miroli-setup-abc123",
+    "MIROLI-SETUP-XYZ",
+    "MiRoLi-SeTuP-001",
+    "Miroli-Setup-",
+  ];
+  const kept = [
+    "HomeNet",
+    "Miroli-Home",
+    "Miroli-Setup",
+    "Miroli-SetupX",
+    "My-Miroli-Setup-1",
+    "Setup-Home",
+  ];
+  const fetch = async (path) => {
+    const reply = (status, payload) => ({ ok: status >= 200 && status < 300, status, json: async () => payload });
+    if (path === "/api/v1/bootstrap") return reply(200, { token: "test-bootstrap-token" });
+    if (path === "/api/v1/session") return reply(201, { authenticated: true });
+    if (path === "/api/v1/status") return reply(200, { setupMode: true, state: "SETUP_READY" });
+    if (path === "/api/v1/wifi/networks") {
+      return reply(200, {
+        networks: [
+          ...hidden.map((ssid) => ({ ssid, signal: 90, security: "WPA2-PSK" })),
+          { ssid: "HomeNet", signal: 80, security: "WPA2-PSK" },
+          { ssid: "Miroli-Home", signal: 70, security: "Open" },
+          { ssid: "Miroli-Setup", signal: 60, security: "WPA3-SAE" },
+          { ssid: "Miroli-SetupX", signal: 55, security: "Open" },
+          { ssid: "My-Miroli-Setup-1", signal: 50, security: "WPA2-PSK" },
+          { ssid: "Setup-Home", signal: 45, security: "Open" },
+        ],
+      });
+    }
+    return reply(404, { error: "operation_failed" });
+  };
+
+  vm.runInNewContext(source, { document, fetch, console }, { filename: "app.js" });
+  await flush();
+
+  const items = byId("network").children;
+  // Every Miroli-Setup- prefix variant (any case, any suffix) is hidden...
+  assert.deepEqual(items.map((item) => item.value), kept);
+  for (const ssid of hidden) {
+    assert.equal(items.some((item) => item.value === ssid), false, ssid);
+  }
+  // ...while ordinary networks are untouched, including lookalikes without the exact prefix.
+  for (const ssid of kept) {
+    assert.equal(items.some((item) => item.value === ssid), true, ssid);
+  }
+  // Lock semantics for the kept networks are unaffected by the filter.
+  assert.equal(items[0].dataset.secured, "true");
+  assert.equal(items[1].dataset.secured, "false");
+  assert.equal(byId("status").textContent, "Зеркало готово к настройке");
+
+  // Selecting a kept network still works after filtering.
+  items[0].listeners.click();
+  assert.equal(items[0].attributes["aria-pressed"], "true");
+});
