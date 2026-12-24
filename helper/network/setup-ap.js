@@ -8,12 +8,46 @@ const ACTIVATED = 2;
 const DEACTIVATED = 4;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
 
+export const DEFAULT_RECOVERY_CALL_TIMEOUT_MS = 5_000;
+
 export class SetupApError extends Error {
   constructor(code, message, details = {}) {
     super(message);
     this.name = "SetupApError";
     this.code = code;
     Object.assign(this, details);
+  }
+}
+
+/**
+ * Bound one recovery D-Bus call by a per-call timeout, mirroring
+ * TryConnector.#call: the underlying call is NOT cancelled (dbus-next has no
+ * cancellation), so a late settlement is simply discarded — the catch below
+ * swallows a late rejection and no recovery step runs after the timeout.
+ * A timeout is always a fail-closed SetupApError (callTimeout: true), never
+ * a success; callers must not blindly retry the timed-out operation.
+ */
+async function boundedCall(stage, operation, callTimeoutMs) {
+  const timeoutMs = Number.isFinite(callTimeoutMs) && callTimeoutMs > 0
+    ? callTimeoutMs : DEFAULT_RECOVERY_CALL_TIMEOUT_MS;
+  const operationPromise = Promise.resolve().then(operation);
+  let timer = null;
+  try {
+    return await Promise.race([
+      operationPromise,
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new SetupApError(
+          "setup_ap_recovery_failed",
+          `NetworkManager call timed out during Setup AP recovery (${stage})`,
+          { stage, callTimeout: true, timeoutMs },
+        )), timeoutMs);
+      }),
+    ]);
+  } catch (error) {
+    if (error?.callTimeout === true) operationPromise.catch(() => {});
+    throw error;
+  } finally {
+    if (timer) clearTimeout(timer);
   }
 }
 
@@ -78,10 +112,10 @@ export function isSetupApProfile(settings, expectedUuid) {
 }
 
 /** Find the trusted Setup AP profile by id + externally anchored UUID; null if absent/untrusted. */
-export async function findSetupApProfile(client, expectedUuid) {
+export async function findSetupApProfile(client, expectedUuid, { callTimeoutMs } = {}) {
   if (!expectedUuid) return null;
-  for (const path of await client.listProfilePaths()) {
-    const settings = await client.getProfileSettings(path);
+  for (const path of await boundedCall("find-ap", () => client.listProfilePaths(), callTimeoutMs)) {
+    const settings = await boundedCall("find-ap", () => client.getProfileSettings(path), callTimeoutMs);
     if (isSetupApProfile(settings, expectedUuid)) return { path, uuid: String(settings.connection.uuid) };
   }
   return null;
@@ -91,17 +125,17 @@ export async function findSetupApProfile(client, expectedUuid) {
  * Verify (triple check + exact attempt UUID/SSID when given) and delete a temp
  * profile. A mismatch is an error and the profile is left untouched.
  */
-export async function deleteVerifiedTemp(client, { tempPath, expectedUuid = null, expectedSsid = null }) {
-  const settings = await client.getProfileSettings(tempPath);
+export async function deleteVerifiedTemp(client, { tempPath, expectedUuid = null, expectedSsid = null, callTimeoutMs }) {
+  const settings = await boundedCall("delete-temp", () => client.getProfileSettings(tempPath), callTimeoutMs);
   if (!isOwnTempProfile(settings, { expectedUuid, expectedSsid })) {
     throw new SetupApError("temp_profile_mismatch",
       "Refusing to delete a profile that is not a verified setup temp profile",
       { stage: "delete-temp", tempPath });
   }
-  await client.deleteConnection(tempPath);
+  await boundedCall("delete-temp", () => client.deleteConnection(tempPath), callTimeoutMs);
   // Deletion is only done once the profile is actually gone from NM; a
   // silently ineffective delete must abort recovery, not proceed to the AP.
-  const remaining = (await client.listProfilePaths()).map(String);
+  const remaining = (await boundedCall("delete-temp", () => client.listProfilePaths(), callTimeoutMs)).map(String);
   if (remaining.includes(String(tempPath))) {
     throw new SetupApError("temp_profile_mismatch",
       "Temporary profile still present after deletion; refusing to proceed",
@@ -112,10 +146,10 @@ export async function deleteVerifiedTemp(client, { tempPath, expectedUuid = null
 
 const defaultSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-async function waitForApActivated(client, activePath, { expectedConnectionPath, expectedDevicePath, timeoutMs, pollIntervalMs, sleep, now }) {
+async function waitForApActivated(client, activePath, { expectedConnectionPath, expectedDevicePath, timeoutMs, pollIntervalMs, sleep, now, callTimeoutMs }) {
   const deadline = now() + timeoutMs;
   for (;;) {
-    const active = await client.getActiveConnection(activePath);
+    const active = await boundedCall("activate-ap", () => client.getActiveConnection(activePath), callTimeoutMs);
     const onExpectedDevice = Array.isArray(active?.devices) && active.devices.includes(expectedDevicePath);
     if (active?.connection === expectedConnectionPath && onExpectedDevice && active?.state === ACTIVATED) {
       const address = active.ipv4Addresses?.[0]?.address;
@@ -147,20 +181,21 @@ export async function restoreSetupAp({
   pauseMs = 1_000,
   waitTimeoutMs = 10_000,
   pollIntervalMs = 500,
+  callTimeoutMs = DEFAULT_RECOVERY_CALL_TIMEOUT_MS,
   sleep = defaultSleep,
   now = () => Date.now(),
   logger = null,
 } = {}) {
   // Verify recovery prerequisites BEFORE deleting anything: a trusted AP
   // profile (anchored UUID, wireless, mode=ap) and a real Wi-Fi device.
-  const ap = await findSetupApProfile(client, expectedApUuid);
+  const ap = await findSetupApProfile(client, expectedApUuid, { callTimeoutMs });
   if (!ap) {
     throw new SetupApError("setup_ap_recovery_failed",
       "Setup AP recovery aborted: trusted Setup AP profile not found",
       { stage: "find-ap", tempDeleted: false });
   }
 
-  const devices = await client.getDevices();
+  const devices = await boundedCall("find-device", () => client.getDevices(), callTimeoutMs);
   const device = devices.find((d) => d.interfaceName === interfaceName && d.deviceType === 2);
   if (!device) {
     throw new SetupApError("setup_ap_recovery_failed",
@@ -175,6 +210,7 @@ export async function restoreSetupAp({
         tempPath: temp.path,
         expectedUuid: temp.expectedUuid ?? null,
         expectedSsid: temp.expectedSsid ?? null,
+        callTimeoutMs,
       });
       tempDeleted = true;
     } catch (error) {
@@ -187,13 +223,21 @@ export async function restoreSetupAp({
   let lastError = null;
   for (let attempt = 1; attempt <= attempts; attempt += 1) {
     try {
-      const activePath = await client.activateConnection(ap.path, device.path);
+      const activePath = await boundedCall("activate-ap", () => client.activateConnection(ap.path, device.path), callTimeoutMs);
       const ipv4Address = await waitForApActivated(client, activePath, {
         expectedConnectionPath: ap.path, expectedDevicePath: device.path,
-        timeoutMs: waitTimeoutMs, pollIntervalMs, sleep, now,
+        timeoutMs: waitTimeoutMs, pollIntervalMs, sleep, now, callTimeoutMs,
       });
       return { restored: true, apPath: ap.path, ipv4Address, attemptsUsed: attempt, tempDeleted };
     } catch (error) {
+      // A timed-out call may still complete late in NetworkManager; retrying
+      // the activation here could run it in parallel with that late effect.
+      // Abort recovery fail-closed instead (no blind retry, no second shot).
+      if (error?.callTimeout === true) {
+        throw new SetupApError("setup_ap_recovery_failed",
+          "Setup AP recovery aborted: a NetworkManager call timed out; not retrying blindly",
+          { stage: "activate-ap", attempts: attempt, tempDeleted, callTimeout: true, cause: error });
+      }
       lastError = error;
       logger?.warn?.("restoreSetupAp activation attempt failed", { attempt, code: error?.code });
       if (attempt < attempts) await sleep(pauseMs);

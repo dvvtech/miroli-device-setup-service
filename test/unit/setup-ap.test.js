@@ -444,3 +444,199 @@ test("restore: deletion that does not remove the temp profile aborts recovery, A
   assert.equal(client.mutations().filter((c) => c.m === "activate").length, 0,
     "AP activation must not proceed when temp deletion did not take effect");
 });
+
+// --- D-Bus call deadlines in recovery (Gate 3 Stage 4A, finding F4) --------
+// A pending-forever promise stands in for a hung D-Bus call: dbus-next cannot
+// be cancelled, so recovery must stop waiting at the per-call deadline and
+// fail closed; the late settlement (when a test resolves it) is discarded.
+
+const HANG_FAST = { ...FAST, callTimeoutMs: 25 };
+const never = () => new Promise(() => {});
+function deferred() {
+  let resolve, reject;
+  const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+  return { promise, resolve, reject };
+}
+
+test("restore: hanging getProfileSettings in find-ap times out fail-closed, nothing touched", async () => {
+  const client = new FakeClient();
+  client.getProfileSettings = () => never();
+  await assert.rejects(restoreSetupAp({
+    client, expectedApUuid: AP_UUID,
+    temp: { path: "/Settings/90", expectedUuid: OLD_UUID, expectedSsid: "OldNet" },
+    ...HANG_FAST,
+  }), (e) => e.code === "setup_ap_recovery_failed" && e.stage === "find-ap" && e.callTimeout === true);
+  assert.ok(client.profiles.has("/Settings/90"), "temp kept: AP existence never confirmed");
+  assert.equal(client.mutations().length, 0, "no blind delete/activate after timeout");
+});
+
+test("restore: hanging deleteConnection times out, no blind retry of the delete", async () => {
+  const client = new FakeClient();
+  client.deleteConnection = async (path) => {
+    client.calls.push({ m: "delete", path });
+    return never();
+  };
+  await assert.rejects(restoreSetupAp({
+    client, expectedApUuid: AP_UUID,
+    temp: { path: "/Settings/90", expectedUuid: OLD_UUID, expectedSsid: "OldNet" },
+    ...HANG_FAST,
+  }), (e) => e.code === "setup_ap_recovery_failed" && e.stage === "delete-temp"
+    && e.tempDeleted === false && e.cause?.callTimeout === true);
+  assert.equal(client.mutations().filter((c) => c.m === "delete").length, 1,
+    "delete attempted exactly once; timeout is not retried blindly");
+  assert.equal(client.mutations().filter((c) => c.m === "activate").length, 0);
+  assert.ok(client.profiles.has("/Settings/90"), "unverified outcome: profile left as-is");
+  assert.ok(client.profiles.has("/Settings/91") && client.profiles.has("/Settings/1"),
+    "no other profile touched");
+});
+
+test("restore: hanging activateConnection times out without a parallel retry activation", async () => {
+  const client = new FakeClient();
+  client.activateConnection = async (path) => {
+    client.calls.push({ m: "activate", path });
+    return never();
+  };
+  await assert.rejects(restoreSetupAp({
+    client, expectedApUuid: AP_UUID,
+    temp: { path: "/Settings/90", expectedUuid: OLD_UUID, expectedSsid: "OldNet" },
+    ...HANG_FAST,
+  }), (e) => e.code === "setup_ap_recovery_failed" && e.stage === "activate-ap" && e.callTimeout === true);
+  assert.equal(client.mutations().filter((c) => c.m === "activate").length, 1,
+    "timed-out activation is not retried while its late completion is still possible");
+  assert.ok(!client.profiles.has("/Settings/90"), "verified temp was already deleted before activation");
+});
+
+test("restore: hanging getActiveConnection poll aborts recovery instead of retrying activation", async () => {
+  const client = new FakeClient();
+  client.getActiveConnection = () => never();
+  await assert.rejects(restoreSetupAp({
+    client, expectedApUuid: AP_UUID, temp: null, ...HANG_FAST,
+  }), (e) => e.code === "setup_ap_recovery_failed" && e.stage === "activate-ap" && e.callTimeout === true);
+  assert.equal(client.mutations().filter((c) => c.m === "activate").length, 1,
+    "poll timeout must not spawn another activation attempt");
+});
+
+function hangingAdapter(client) {
+  let i = 0;
+  const uuids = ["hang-uuid-1", "hang-uuid-2"];
+  return new NetworkManagerDbusAdapter({
+    client,
+    enableTryConnect: true,
+    setupAp: { expectedApUuid: AP_UUID, restoreOptions: HANG_FAST },
+    tryConnectOptions: { timeoutMs: 2000, pollIntervalMs: 1, uuidFactory: () => uuids[i++] },
+  });
+}
+
+async function driveToRecoveryFailure(adapter) {
+  assert.deepEqual(adapter.tryConnect({ ssid: "HomeNet", password: "wrong-pw-123456" }), { accepted: true });
+  await assert.rejects(adapter.waitForCurrentAttempt(), (e) => e.stage === "activate-temp");
+  const recovery = await adapter.waitForCurrentRecovery();
+  assert.equal(recovery.restored, false, "timed-out recovery is never a successful restore");
+  const status = await adapter.getStatus();
+  assert.equal(status.connectOutcome, "recovery_failed");
+  assert.equal(status.connecting, false, "busy slot released only after the fail-closed outcome");
+  assert.equal(adapter.waitForCurrentAttempt(), null);
+  assert.throws(
+    () => adapter.tryConnect({ ssid: "HomeNet", password: "wrong-pw-123456" }),
+    (e) => e.code === "connect_busy",
+    "retryBlocked latched: a new attempt is refused",
+  );
+  return recovery;
+}
+
+test("adapter: hanging getProfileSettings during recovery ends recovery_failed + latched retry", async () => {
+  const client = new FakeClient({ tempBehavior: "wrong" });
+  // Preclean reads the AP profile once during the attempt; hang from the
+  // recovery find-ap read (2nd read of /Settings/50) onwards.
+  let apReads = 0;
+  const origGet = client.getProfileSettings.bind(client);
+  client.getProfileSettings = async (p) => {
+    if (p === "/Settings/50") { apReads += 1; if (apReads >= 2) return never(); }
+    return origGet(p);
+  };
+  await driveToRecoveryFailure(hangingAdapter(client));
+  assert.equal(client.mutations().filter((c) => c.m === "activate" && c.path === "/Settings/50").length, 0,
+    "AP never activated blindly after the timeout");
+});
+
+test("adapter: hanging deleteConnection during recovery stays fail-closed, delete not retried", async () => {
+  const client = new FakeClient({ tempBehavior: "wrong" });
+  // Preclean deletes the leftover /Settings/90 during the attempt; hang every
+  // later delete (the recovery delete of the attempt temp).
+  const origDelete = client.deleteConnection.bind(client);
+  client.deleteConnection = async (p) => {
+    if (p !== "/Settings/90") { client.calls.push({ m: "delete", path: p }); return never(); }
+    return origDelete(p);
+  };
+  await driveToRecoveryFailure(hangingAdapter(client));
+  const tempPath = client.mutations().find((c) => c.m === "add")?.path;
+  assert.equal(client.mutations().filter((c) => c.m === "delete" && c.path === tempPath).length, 1,
+    "recovery delete attempted once, never retried after timeout");
+  assert.equal(client.mutations().filter((c) => c.m === "activate" && c.path === "/Settings/50").length, 0);
+  assert.ok(client.profiles.has("/Settings/91") && client.profiles.has("/Settings/1"), "foreign/home untouched");
+});
+
+test("adapter: hanging activateConnection + late completion cannot change the latched outcome", async () => {
+  const client = new FakeClient({ tempBehavior: "wrong" });
+  const late = deferred();
+  let apActivations = 0;
+  const origActivate = client.activateConnection.bind(client);
+  client.activateConnection = async (conn, dev) => {
+    if (conn === "/Settings/50") {
+      apActivations += 1;
+      client.calls.push({ m: "activate", path: conn });
+      return late.promise;
+    }
+    return origActivate(conn, dev);
+  };
+  const adapter = hangingAdapter(client);
+  await driveToRecoveryFailure(adapter);
+  assert.equal(apActivations, 1, "no parallel/second activation after the timeout");
+  // The original D-Bus call finally settles, after recovery already failed closed.
+  late.resolve("/ActiveConnection/999");
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(apActivations, 1, "late completion starts no further operations");
+  assert.ok(!client.actives.has("/ActiveConnection/999"), "late path never polled or adopted");
+  assert.equal((await adapter.getStatus()).connectOutcome, "recovery_failed",
+    "late completion does not rewrite the terminal outcome");
+  assert.throws(
+    () => adapter.tryConnect({ ssid: "HomeNet", password: "wrong-pw-123456" }),
+    (e) => e.code === "connect_busy",
+    "retryBlocked survives the late completion",
+  );
+});
+
+test("adapter: hanging getActiveConnection poll is recovery_failed, never plain failed", async () => {
+  const client = new FakeClient({ tempBehavior: "wrong" });
+  let apActivated = false;
+  const origActivate = client.activateConnection.bind(client);
+  client.activateConnection = async (conn, dev) => {
+    const p = await origActivate(conn, dev);
+    if (conn === "/Settings/50") apActivated = true;
+    return p;
+  };
+  const origGetActive = client.getActiveConnection.bind(client);
+  client.getActiveConnection = async (p) => (apActivated ? never() : origGetActive(p));
+  await driveToRecoveryFailure(hangingAdapter(client));
+  assert.equal(client.mutations().filter((c) => c.m === "activate" && c.path === "/Settings/50").length, 1,
+    "poll timeout aborts recovery instead of re-activating the AP");
+});
+
+test("adapter: fast successful recovery still reports plain failed and retry is allowed", async () => {
+  const client = new FakeClient({ tempBehavior: "wrong" });
+  let i = 0;
+  const uuids = ["fast-uuid-1", "fast-uuid-2", "fast-uuid-3", "fast-uuid-4"];
+  const adapter = new NetworkManagerDbusAdapter({
+    client,
+    enableTryConnect: true,
+    setupAp: { expectedApUuid: AP_UUID, restoreOptions: FAST },
+    tryConnectOptions: { timeoutMs: 2000, pollIntervalMs: 1, uuidFactory: () => uuids[i++] },
+  });
+  for (let round = 0; round < 2; round += 1) {
+    assert.deepEqual(adapter.tryConnect({ ssid: "HomeNet", password: "wrong-pw-123456" }), { accepted: true });
+    await assert.rejects(adapter.waitForCurrentAttempt(), (e) => e.stage === "activate-temp");
+    assert.equal((await adapter.waitForCurrentRecovery()).restored, true);
+    assert.equal((await adapter.getStatus()).connectOutcome, "failed",
+      "confirmed AP recovery reports plain failed, not a latched block");
+  }
+});
