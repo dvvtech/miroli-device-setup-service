@@ -92,7 +92,7 @@ test("main Node Unix server rejects a client with a different real UID", { skip:
   assert.equal(primaryGroup.status, 0, primaryGroup.stderr);
   const primaryGroupName = primaryGroup.stdout.split(":", 1)[0];
   const script = "const n=require('node:net');const s=n.createConnection(process.argv[1]);s.on('error',()=>process.exit(0));s.on('close',()=>process.exit(0));s.on('data',()=>process.exit(2));";
-  const child = spawn("sudo", ["-n", "-u", "nobody", "-g", primaryGroupName, process.execPath, "-e", script, socketPath], { stdio: ["ignore", "ignore", "pipe"] });
+  const child = spawn("sudo", ["-n", "setpriv", "--reuid=nobody", `--regid=${primaryGroupName}`, "--clear-groups", process.execPath, "-e", script, socketPath], { stdio: ["ignore", "ignore", "pipe"] });
   let stderr = "";
   child.stderr.setEncoding("utf8").on("data", (value) => { stderr += value; });
   const exitCode = await new Promise((resolve, reject) => {
