@@ -1,5 +1,5 @@
 import { constants as fsConstants } from "node:fs";
-import { lstat, mkdir, open, readFile, unlink } from "node:fs/promises";
+import { chmod, chown, lstat, mkdir, open, readFile, unlink } from "node:fs/promises";
 import path from "node:path";
 import { randomBytes as cryptoRandomBytes, randomUUID } from "node:crypto";
 import {
@@ -88,7 +88,10 @@ export function buildSetupApSettings({ uuid, ssid, psk, channel, interfaceName =
       channel,
     },
     "802-11-wireless-security": { "key-mgmt": "wpa-psk", psk },
-    ipv4: { method: "shared", addresses: [{ address: AP_IPV4_ADDRESS, prefix: AP_IPV4_PREFIX }] },
+    // NM 1.52 D-Bus schema (nm-settings-dbus, ipv4 setting): "address-data" is
+    // aa{sv} of {address:s, prefix:u}; the legacy "addresses" key is a
+    // deprecated aau and the daemon ignores address-data when it is sent.
+    ipv4: { method: "shared", "address-data": [{ address: AP_IPV4_ADDRESS, prefix: AP_IPV4_PREFIX }] },
     ipv6: { method: "ignore" },
   };
 }
@@ -101,18 +104,52 @@ function decodeSsid(value) {
   return "";
 }
 
-/** Readback check of a created profile against everything provisioning asked NM for (PSK excluded: client redacts it). */
-export function isProvisionedApSettings(settings, { uuid, ssid, channel, interfaceName = "wlan0" }) {
+function ipv4Be32ToString(value) {
+  const n = Number(value) >>> 0;
+  return `${(n >>> 24) & 0xff}.${(n >>> 16) & 0xff}.${(n >>> 8) & 0xff}.${n & 0xff}`;
+}
+
+/**
+ * Strict readback check: every provisioned parameter must be PRESENT and
+ * equal — a missing value never passes. The only tolerated variation is
+ * NetworkManager's own representation of the same fact: SSID as ay bytes,
+ * and the IPv4 address either in the current "address-data" aa{sv} form
+ * ({address:s, prefix:u}) or, if NM returns only the deprecated legacy
+ * "addresses" aau form ([addr-be32, prefix, gateway-be32]), in that form.
+ * If "address-data" is present it is authoritative and must match exactly.
+ * (PSK excluded: the client redacts secrets on readback.)
+ */
+export function isProvisionedApSettings(settings, { uuid, ssid, channel, interfaceName = "wlan0" } = {}) {
+  if (!settings || typeof settings !== "object") return false;
   if (!isSetupApProfile(settings, uuid)) return false;
   const con = settings.connection;
-  const wl = settings["802-11-wireless"] ?? {};
+  if (con.id !== SETUP_AP_PROFILE_ID) return false;
+  if (con.type !== "802-11-wireless") return false;
+  if (typeof con.uuid !== "string" || con.uuid.toLowerCase() !== String(uuid ?? "").toLowerCase()) return false;
   if (con.autoconnect !== false) return false;
-  if (con["interface-name"] != null && con["interface-name"] !== interfaceName) return false;
-  if (decodeSsid(wl.ssid) !== ssid) return false;
-  if (wl.band != null && wl.band !== "bg") return false;
-  if (wl.channel != null && Number(wl.channel) !== channel) return false;
+  if (con["interface-name"] !== interfaceName) return false;
+  const wl = settings["802-11-wireless"];
+  if (!wl || typeof wl !== "object") return false;
+  if (!ssid || decodeSsid(wl.ssid) !== ssid) return false;
+  if (wl.mode !== "ap") return false;
+  if (wl.band !== "bg") return false;
+  if (!Number.isInteger(channel) || !Number.isInteger(Number(wl.channel)) || Number(wl.channel) !== channel) return false;
   if (settings["802-11-wireless-security"]?.["key-mgmt"] !== "wpa-psk") return false;
-  if (settings.ipv4?.method !== "shared") return false;
+  const ipv4 = settings.ipv4;
+  if (!ipv4 || ipv4.method !== "shared") return false;
+  if ("address-data" in ipv4) {
+    const data = ipv4["address-data"];
+    if (!Array.isArray(data) || !data.some((e) => e && typeof e === "object"
+      && e.address === AP_IPV4_ADDRESS && e.prefix === AP_IPV4_PREFIX)) return false;
+  } else if ("addresses" in ipv4) {
+    // Equivalent legacy aau representation: [address(be32), prefix, gateway(be32)].
+    const legacy = ipv4.addresses;
+    if (!Array.isArray(legacy) || !legacy.some((e) => Array.isArray(e)
+      && ipv4Be32ToString(e[0]) === AP_IPV4_ADDRESS && e[1] === AP_IPV4_PREFIX)) return false;
+  } else {
+    return false;
+  }
+  if (settings.ipv6?.method !== "ignore") return false;
   return true;
 }
 
@@ -133,10 +170,53 @@ async function readExistingAnchor(anchorPath) {
 }
 
 /**
+ * Validate an EXISTING anchor directory (e.g. /etc/miroli) without touching
+ * it: lstat must show a plain directory (never a symlink), and on POSIX it
+ * must be owned by uid:gid (root:root in production) with mode exactly 0700.
+ * Returns true if present+valid, false if absent. A present-but-nonconforming
+ * directory is never "fixed" (no chmod/chown) — provisioning fails closed and
+ * the operator must repair it explicitly.
+ */
+export async function assertAnchorDirectory(dir, { uid = 0, gid = 0, stage = "validate-anchor-dir" } = {}) {
+  let stat;
+  try {
+    stat = await lstat(dir);
+  } catch (error) {
+    if (error.code === "ENOENT" || error.code === "ENOTDIR") return false;
+    throw new SetupApProvisioningError(stage, "Cannot inspect the anchor directory", { cause: error });
+  }
+  if (stat.isSymbolicLink() || !stat.isDirectory()) {
+    throw new SetupApProvisioningError(stage, "Anchor directory is not a plain directory (symlink or non-directory)");
+  }
+  if (process.platform !== "win32") {
+    if (stat.uid !== uid || stat.gid !== gid) {
+      throw new SetupApProvisioningError(stage, "Anchor directory owner/group mismatch; refusing to change it");
+    }
+    if ((stat.mode & 0o777) !== 0o700) {
+      throw new SetupApProvisioningError(stage, "Anchor directory mode is not 0700; refusing to change it");
+    }
+  }
+  return true;
+}
+
+/** Create the anchor directory we own the creation of, then pin it to uid:gid 0700 and re-verify. */
+async function createAnchorDirectory(dir, uid, gid) {
+  await mkdir(dir, { recursive: true, mode: 0o700 });
+  if (process.platform !== "win32") {
+    await chown(dir, uid, gid);
+    await chmod(dir, 0o700);
+  }
+  const present = await assertAnchorDirectory(dir, { uid, gid, stage: "write-anchor" });
+  if (!present) throw new SetupApProvisioningError("write-anchor", "Anchor directory could not be created");
+}
+
+/**
  * Write the anchor: regular file, created O_EXCL (never follows a symlink,
  * never overwrites), mode 0600, owner root:root unless uid/gid are given
  * (tests pass their own uid/gid), content exactly "<uuid>\n". On any failure
- * the partially created file is removed again.
+ * the partially created file is removed again. The parent directory is
+ * validated by assertAnchorDirectory; a pre-existing nonconforming directory
+ * is never repaired here.
  */
 export async function writeApUuidAnchor(anchorPath, uuid, { uid = 0, gid = 0 } = {}) {
   const canonical = String(uuid ?? "").toLowerCase();
@@ -147,11 +227,8 @@ export async function writeApUuidAnchor(anchorPath, uuid, { uid = 0, gid = 0 } =
   let handle;
   let created = false;
   try {
-    await mkdir(dir, { recursive: true, mode: 0o700 });
-    const dirStat = await lstat(dir).catch((e) => { if (e.code === "ENOENT") return null; throw e; });
-    if (dirStat && (!dirStat.isDirectory() || dirStat.isSymbolicLink())) {
-      throw new SetupApProvisioningError("write-anchor", "Anchor directory is not a plain directory");
-    }
+    const dirPresent = await assertAnchorDirectory(dir, { uid, gid, stage: "write-anchor" });
+    if (!dirPresent) await createAnchorDirectory(dir, uid, gid);
     handle = await open(anchorPath,
       fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | (fsConstants.O_NOFOLLOW ?? 0), 0o600);
     created = true;
@@ -223,7 +300,7 @@ export async function provisionSetupAp({
   client, anchorPath = DEFAULT_AP_ANCHOR_PATH, channel,
   ssid, psk, interfaceName = "wlan0",
   uuidFactory = randomUUID, randomBytes = cryptoRandomBytes,
-  uid = 0, gid = 0, logger = null,
+  uid = 0, gid = 0, logger = null, writeAnchor = writeApUuidAnchor,
 } = {}) {
   if (!client) throw new SetupApProvisioningError("validate", "A NetworkManager client is required");
   // Validate the channel (required input) before touching anything.
@@ -231,6 +308,11 @@ export async function provisionSetupAp({
     throw new SetupApProvisioningError("validate",
       `Setup AP channel must be one of ${ALLOWED_AP_CHANNELS.join("/")}; it is a required provisioning input`);
   }
+  // If the anchor directory already exists it must be a plain root-owned
+  // 0700 directory; a symlink/wrong owner/mode fails closed BEFORE any
+  // profile mutation and is never auto-repaired. An absent directory is
+  // created (and pinned) only at anchor-write time.
+  await assertAnchorDirectory(path.dirname(anchorPath), { uid, gid });
   const anchoredUuid = await readExistingAnchor(anchorPath);
 
   const profiles = [];
@@ -283,12 +365,13 @@ export async function provisionSetupAp({
       throw new SetupApProvisioningError("verify-profile",
         "Created Setup AP profile readback does not match the provisioned settings", { profilePath });
     }
-    await writeApUuidAnchor(anchorPath, uuid, { uid, gid });
+    await writeAnchor(anchorPath, uuid, { uid, gid });
     anchorCreated = true;
-    // Final cross-check (same criterion the runtime helper uses).
+    // Final cross-check: anchor value AND the full strict profile readback.
     const finalAnchor = await readApUuidAnchor({ anchorPath });
     const finalSettings = await client.getProfileSettings(profilePath);
-    if (finalAnchor !== uuid || !isSetupApProfile(finalSettings, uuid)) {
+    if (finalAnchor !== uuid
+      || !isProvisionedApSettings(finalSettings, { uuid, ssid: credentials.ssid, channel, interfaceName })) {
       throw new SetupApProvisioningError("verify-final",
         "Final anchor/profile cross-check failed", { profilePath });
     }
