@@ -5,6 +5,7 @@ import { TryConnector } from "./try-connect.js";
 import {
   readApUuidAnchor, restoreSetupAp,
 } from "./setup-ap.js";
+import { WifiSecurity, normalizeWifiSecurity } from "../../src/setup/wifi-security.js";
 
 const WIFI_DEVICE_TYPE = 2;
 const ACTIVATED = 2;
@@ -131,6 +132,40 @@ export class NetworkManagerDbusAdapter {
    * a second call while one runs fails with code "connect_busy" (the HTTP API
    * maps it to 409). Exposed over the helper wire protocol as "try-connect".
    */
+  /**
+   * Authoritative check against NetworkManager's current (cached) AP list:
+   * the client-supplied security mode is never trusted on its own. Any AP
+   * broadcasting the SSID whose classified security equals the requested
+   * mode (after allowing the legacy omitted-mode WPA2 default) passes; no
+   * match — absent SSID, changed mode, or Unknown — fails closed with
+   * "security_mismatch" before any profile is created. Only cached AP
+   * properties are read (GetAccessPoints), never a fresh radio scan.
+   */
+  async #verifyApSecurity({ ssid, security }) {
+    const mode = security === undefined ? WifiSecurity.WPA2_PSK : normalizeWifiSecurity(security);
+    if (!mode) {
+      const error = new Error("Unsupported Wi-Fi security mode");
+      error.code = "unsupported_security";
+      throw error;
+    }
+    if (typeof this.#client.getAccessPointPaths !== "function"
+      || typeof this.#client.getAccessPointProps !== "function") {
+      const error = new Error("NetworkManager access-point read is unavailable");
+      error.code = "security_mismatch";
+      throw error;
+    }
+    const device = await this.#wifiDevice();
+    const paths = await this.#client.getAccessPointPaths(device.path);
+    for (const path of paths) {
+      const ap = await this.#client.getAccessPointProps(path);
+      if (decodeSsid(ap.ssidBytes) !== ssid) continue;
+      if (securityLabel(ap) === mode) return;
+    }
+    const error = new Error("Requested security mode does not match the network as seen by NetworkManager");
+    error.code = "security_mismatch";
+    throw error;
+  }
+
   tryConnect(credentials) {
     if (!this.#connector) throw radioDisabled();
     if (this.#currentAttempt || this.#currentRecovery) {
@@ -138,7 +173,14 @@ export class NetworkManagerDbusAdapter {
       error.code = "connect_busy";
       throw error;
     }
-    const attempt = this.#connector.run({ ...credentials, interfaceName: this.#interfaceName });
+    // Reserve the busy slot synchronously (the async IIFE runs to its first
+    // await before returning), then verify against NM's AP list and only
+    // then start the connector. A verification failure rejects the attempt
+    // promise before any profile exists, so AP recovery is not triggered.
+    const attempt = (async () => {
+      await this.#verifyApSecurity(credentials);
+      return this.#connector.run({ ...credentials, interfaceName: this.#interfaceName });
+    })();
     this.#currentAttempt = attempt;
     this.#inSetupSession = true;
     const clear = () => { if (this.#currentAttempt === attempt) this.#currentAttempt = null; };

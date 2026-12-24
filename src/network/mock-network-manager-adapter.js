@@ -12,9 +12,9 @@ export const MOCK_SCENARIOS = Object.freeze([
 ]);
 
 const SAMPLE_NETWORKS = Object.freeze([
-  { ssid: "Example-Home", signal: 88, security: "WPA2" },
-  { ssid: "Example-Guest", signal: 61, security: "WPA2" },
-  { ssid: "Example-IoT", signal: 37, security: "WPA3" },
+  { ssid: "Example-Home", signal: 88, security: "WPA2-PSK" },
+  { ssid: "Example-Guest", signal: 61, security: "WPA2/WPA3" },
+  { ssid: "Example-IoT", signal: 37, security: "WPA3-SAE" },
 ]);
 
 export class MockNetworkManagerAdapter extends NetworkManagerAdapter {

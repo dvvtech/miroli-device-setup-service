@@ -96,7 +96,14 @@ export function wrapDbusSettings(settings, Variant) {
   const out = {};
   for (const [section, values] of Object.entries(settings)) {
     out[section] = {};
-    for (const [key, value] of Object.entries(values)) out[section][key] = wrapLeaf(value);
+    for (const [key, value] of Object.entries(values)) {
+      // NMSettingWirelessSecurity.pmf is an int32 property in NM 1.52.1
+      // (0=default, 1=disable, 2=optional, 3=required); every other numeric
+      // leaf used here is uint32. Sending "u" for pmf would be a D-Bus type
+      // mismatch, so it gets its correct signature.
+      out[section][key] = section === "802-11-wireless-security" && key === "pmf"
+        ? new Variant("i", Number(value)) : wrapLeaf(value);
+    }
   }
   return out;
 }

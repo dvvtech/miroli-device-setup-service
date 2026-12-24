@@ -32,7 +32,7 @@ test("helper protocol validates credential requests without exposing them in res
     version: 1,
     id: "connect-1",
     operation: "try-connect",
-    payload: { ssid: "Example-Home", password },
+    payload: { ssid: "Example-Home", password, security: "WPA2-PSK" },
   }));
   assert.equal(request.payload.password, password);
   assert.throws(() => serializeHelperResponse({ id: "connect-1", result: { password } }), { code: "secret_in_response" });

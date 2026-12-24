@@ -17,10 +17,11 @@ test("validates Wi-Fi passphrases and raw PSKs", () => {
 });
 
 test("validates the credential object and rejects non-object input", () => {
-  assert.deepEqual(validateWifiCredentials({ ssid: "Example-Home", password: "temporary-test-pass" }), {
+  assert.deepEqual(validateWifiCredentials({ ssid: "Example-Home", password: "temporary-test-pass", security: "WPA2-PSK" }), {
     ssid: "Example-Home",
     password: "temporary-test-pass",
+    security: "WPA2-PSK",
   });
   assert.throws(() => validateWifiCredentials(null), { code: "invalid_request" });
-  assert.throws(() => validateWifiCredentials({ ssid: "Example-Home", password: "temporary-test-pass", command: "id" }), { code: "invalid_request" });
+  assert.throws(() => validateWifiCredentials({ ssid: "Example-Home", password: "temporary-test-pass", security: "WPA2-PSK", command: "id" }), { code: "invalid_request" });
 });

@@ -9,6 +9,7 @@ const messageElement = document.querySelector("#message");
 let sessionReady = false;
 let busy = false;
 let selectedNetworkSsid = "";
+let selectedNetworkSecurity = "";
 let networkItems = [];
 
 // Inline SVG padlock (no external assets). Shown only for secured networks.
@@ -36,12 +37,14 @@ function setBusy(value) {
   }
   passwordInput.disabled = value || !sessionReady;
   togglePasswordButton.disabled = value || !sessionReady;
-  connectButton.disabled = value || !sessionReady || !selectedNetworkSsid || !passwordInput.value;
+  connectButton.disabled = value || !sessionReady || !selectedNetworkSsid
+    || (selectedNetworkSecurity !== "Open" && !passwordInput.value);
   connectButton.textContent = value ? "Подключение…" : "Подключить зеркало";
 }
 
-function selectNetwork(ssid) {
+function selectNetwork(ssid, security = "") {
   selectedNetworkSsid = ssid;
+  selectedNetworkSecurity = security;
   for (const item of networkItems) {
     const selected = item.value === ssid;
     item.dataset.selected = selected ? "true" : "false";
@@ -71,6 +74,8 @@ function displayError(error) {
   const messages = {
     invalid_ssid: "Выберите Wi-Fi сеть.",
     invalid_password: "Проверьте длину пароля Wi-Fi.",
+    unsupported_security: "Этот тип защиты сети не поддерживается. Выберите другую сеть.",
+    security_mismatch: "Тип защиты сети изменился. Обновите список сетей и выберите её снова.",
     network_manager_unavailable: "Сетевой адаптер временно недоступен. Обновите список сетей.",
     scan_failed: "Не удалось обновить список сетей. Попробуйте ещё раз.",
     wrong_password: "Пароль не подошёл. Подключитесь к точке настройки и повторите попытку.",
@@ -97,6 +102,7 @@ async function refreshNetworks() {
     networkList.replaceChildren();
     networkItems = [];
     selectedNetworkSsid = "";
+    selectedNetworkSecurity = "";
     if (!visibleNetworks.length) {
       const empty = document.createElement("p");
       empty.className = "network-empty";
@@ -114,7 +120,7 @@ async function refreshNetworks() {
       item.dataset.selected = "false";
       item.setAttribute("aria-pressed", "false");
       item.setAttribute("aria-label", secured ? `${network.ssid}, защищённая сеть` : network.ssid);
-      item.addEventListener("click", () => selectNetwork(network.ssid));
+      item.addEventListener("click", () => selectNetwork(network.ssid, network.security));
 
       const ssidLabel = document.createElement("span");
       ssidLabel.className = "network-ssid";
@@ -181,7 +187,9 @@ connectButton.addEventListener("click", async () => {
   try {
     const result = await api("/api/v1/wifi/connect", {
       method: "POST",
-      body: JSON.stringify({ ssid: selectedNetworkSsid, password: passwordInput.value }),
+      body: JSON.stringify(selectedNetworkSecurity === "Open"
+        ? { ssid: selectedNetworkSsid, security: selectedNetworkSecurity }
+        : { ssid: selectedNetworkSsid, password: passwordInput.value, security: selectedNetworkSecurity }),
     });
     // 202 means the helper accepted the attempt; the password field is
     // cleared only now, never on a failed submission (e.g. 409 busy).

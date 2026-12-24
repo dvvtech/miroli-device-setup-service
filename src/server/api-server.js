@@ -14,6 +14,8 @@ const SAFE_ERRORS = new Set([
   "invalid_request",
   "invalid_ssid",
   "invalid_password",
+  "unsupported_security",
+  "security_mismatch",
   "network_manager_unavailable",
   "scan_failed",
   "network_not_found",

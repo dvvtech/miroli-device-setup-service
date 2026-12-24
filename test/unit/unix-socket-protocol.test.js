@@ -42,24 +42,24 @@ test("wire protocol v2 strictly validates UTF-8, operation and fields; epoch is 
   assert.throws(() => parseHelperRequest(Buffer.from(JSON.stringify({ version: 2, requestId: uuid, deviceEpoch: epoch, operation: "shell", payload: {} }))), { code: "unknown_operation" });
   assert.throws(() => parseHelperRequest(Buffer.from(JSON.stringify({ version: 2, requestId: uuid, deviceEpoch: epoch, operation: "get-status", payload: {}, extra: true }))), { code: "invalid_request" });
   // The removed ledger-era operations are unknown on the wire.
-  assert.throws(() => parseHelperRequest(Buffer.from(JSON.stringify({ version: 2, requestId: uuid, deviceEpoch: null, operation: "begin-connect", payload: { ssid: "Example-Home", password: "synthetic-test-secret" } }))), { code: "unknown_operation" });
+  assert.throws(() => parseHelperRequest(Buffer.from(JSON.stringify({ version: 2, requestId: uuid, deviceEpoch: null, operation: "begin-connect", payload: { ssid: "Example-Home", password: "synthetic-test-secret", security: "WPA2-PSK" } }))), { code: "unknown_operation" });
   assert.throws(() => parseHelperRequest(Buffer.from(JSON.stringify({ version: 2, requestId: uuid, deviceEpoch: null, operation: "operation-status", payload: {} }))), { code: "unknown_operation" });
 });
 
 test("wire protocol validates try-connect credentials without an operation id", () => {
   const parsed = parseHelperRequest(encodeHelperRequest({
     requestId: randomUUID(), deviceEpoch: null, operation: "try-connect",
-    payload: { ssid: "Example-Home", password: "synthetic-test-secret" },
+    payload: { ssid: "Example-Home", password: "synthetic-test-secret", security: "WPA2-PSK" },
   }));
   assert.equal(parsed.operation, "try-connect");
-  assert.deepEqual(Object.keys(parsed.payload).sort(), ["password", "ssid"]);
+  assert.deepEqual(Object.keys(parsed.payload).sort(), ["password", "security", "ssid"]);
   assert.throws(() => encodeHelperRequest({
     requestId: randomUUID(), deviceEpoch: null, operation: "try-connect",
-    payload: { ssid: "Example-Home", password: "short" },
+    payload: { ssid: "Example-Home", password: "short", security: "WPA2-PSK" },
   }), { code: "invalid_request" });
   assert.throws(() => encodeHelperRequest({
     requestId: randomUUID(), deviceEpoch: null, operation: "try-connect",
-    payload: { ssid: "Example-Home", password: "synthetic-test-secret", operationId: randomUUID() },
+    payload: { ssid: "Example-Home", password: "synthetic-test-secret", security: "WPA2-PSK", operationId: randomUUID() },
   }), { code: "invalid_request" });
 });
 
@@ -87,7 +87,7 @@ test("parallel duplicates execute a side effect once; the bounded cache evicts o
   const adapter = new MockNetworkManagerAdapter();
   const { service } = makeService(adapter);
   const requestId = randomUUID();
-  const request = encodeHelperRequest({ requestId, deviceEpoch: null, operation: "try-connect", payload: { ssid: "Example-Home", password: "synthetic-test-secret" } });
+  const request = encodeHelperRequest({ requestId, deviceEpoch: null, operation: "try-connect", payload: { ssid: "Example-Home", password: "synthetic-test-secret", security: "WPA2-PSK" } });
   const parallel = await Promise.all([service.handle(request), service.handle(request)]);
   assert.equal(parallel.map((item) => JSON.parse(item.toString("utf8")).ok).filter(Boolean).length, 1);
   assert.equal(adapter.tryConnectCount, 1);
@@ -116,8 +116,8 @@ test("helper maps a busy try-connect to the connect_busy wire error without leak
   const adapter = new MockNetworkManagerAdapter({ connectDelayMs: 50 });
   const service = new HelperService({ adapter, logger: { log: (...a) => logs.push(a.join(" ")), warn: (...a) => logs.push(a.join(" ")) } });
   const password = "synthetic-test-secret";
-  const first = encodeHelperRequest({ requestId: randomUUID(), deviceEpoch: null, operation: "try-connect", payload: { ssid: "Example-Home", password } });
-  const second = encodeHelperRequest({ requestId: randomUUID(), deviceEpoch: null, operation: "try-connect", payload: { ssid: "Example-Home", password } });
+  const first = encodeHelperRequest({ requestId: randomUUID(), deviceEpoch: null, operation: "try-connect", payload: { ssid: "Example-Home", password, security: "WPA2-PSK" } });
+  const second = encodeHelperRequest({ requestId: randomUUID(), deviceEpoch: null, operation: "try-connect", payload: { ssid: "Example-Home", password, security: "WPA2-PSK" } });
   const firstReply = JSON.parse((await service.handle(first)).toString("utf8"));
   assert.equal(firstReply.ok, true);
   assert.deepEqual(firstReply.result, { accepted: true });

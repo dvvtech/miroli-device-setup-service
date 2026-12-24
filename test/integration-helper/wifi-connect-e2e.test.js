@@ -74,8 +74,10 @@ class FakeNmClient {
   async getDevices() {
     return [{ path: "/Devices/3", interfaceName: "wlan0", deviceType: 2, state: 100, mode: 2 }];
   }
-  async getAccessPointPaths() { return []; }
-  async getAccessPointProps() { return {}; }
+  async getAccessPointPaths() { return ["/AP/1"]; }
+  async getAccessPointProps() {
+    return { ssidBytes: Buffer.from("HomeNet"), strength: 80, flags: 1, wpaFlags: 0, rsnFlags: 0x100 };
+  }
   async getActiveConnections() { return [...this.actives.values()].filter((a) => a.state !== 4); }
   async addConnection2(settings) {
     const p = `/Settings/${this.nextPath++}`;
@@ -193,7 +195,7 @@ async function waitFor(condition, label) {
 test("HTTP -> Unix socket -> helper -> TryConnector: 202, parallel 409, promotion, mutex released", { skip: !onLinux }, async (t) => {
   const { fake, nmAdapter, logs, postConnect } = await setup(t, { holdActivation: true });
 
-  const first = await postConnect({ ssid: "HomeNet", password: PASSWORD });
+  const first = await postConnect({ ssid: "HomeNet", password: PASSWORD, security: "WPA2-PSK" });
   assert.equal(first.status, 202);
   const firstBody = await first.text();
   assert.deepEqual(JSON.parse(firstBody), { accepted: true });
@@ -202,7 +204,7 @@ test("HTTP -> Unix socket -> helper -> TryConnector: 202, parallel 409, promotio
 
   await waitFor(() => fake.heldResolvers.length > 0, "held temp activation");
   const addsBefore = fake.mutations().filter((c) => c.m === "add").length;
-  const second = await postConnect({ ssid: "HomeNet", password: PASSWORD });
+  const second = await postConnect({ ssid: "HomeNet", password: PASSWORD, security: "WPA2-PSK" });
   assert.equal(second.status, 409);
   assert.deepEqual(await second.json(), { error: "connect_busy" });
   assert.equal(fake.mutations().filter((c) => c.m === "add").length, addsBefore, "busy request must not touch NetworkManager");
@@ -224,7 +226,7 @@ test("HTTP -> Unix socket -> helper -> TryConnector: 202, parallel 409, promotio
 test("wrong credentials: 202 acceptance, background failure restores Setup AP, retry possible", { skip: !onLinux }, async (t) => {
   const { fake, nmAdapter, logs, postConnect } = await setup(t, { tempBehavior: "wrong", holdActivation: true });
 
-  const first = await postConnect({ ssid: "HomeNet", password: PASSWORD });
+  const first = await postConnect({ ssid: "HomeNet", password: PASSWORD, security: "WPA2-PSK" });
   assert.equal(first.status, 202);
   const firstAttempt = nmAdapter.waitForCurrentAttempt();
   assert.ok(firstAttempt, "attempt is held by the fake, so it cannot have settled yet");
@@ -240,7 +242,7 @@ test("wrong credentials: 202 acceptance, background failure restores Setup AP, r
   assert.ok(!remainingIds.some((id) => id.startsWith("miroli-permanent-")), "no permanent profile from a failed attempt");
   assert.ok(fake.mutations().some((c) => c.m === "activate" && c.path === "/Settings/50"), "AP profile activated by recovery");
 
-  const retry = await postConnect({ ssid: "HomeNet", password: PASSWORD });
+  const retry = await postConnect({ ssid: "HomeNet", password: PASSWORD, security: "WPA2-PSK" });
   assert.equal(retry.status, 202, "user may retry after recovery");
   const retryAttempt = nmAdapter.waitForCurrentAttempt();
   assert.ok(retryAttempt, "retry attempt is held by the fake");
@@ -254,7 +256,7 @@ test("wrong credentials: 202 acceptance, background failure restores Setup AP, r
 test("retry during AP recovery gets 409 connect_busy and touches no NetworkManager state", { skip: !onLinux }, async (t) => {
   const { fake, nmAdapter, logs, postConnect } = await setup(t, { tempBehavior: "wrong", holdActivation: true });
 
-  const first = await postConnect({ ssid: "HomeNet", password: PASSWORD });
+  const first = await postConnect({ ssid: "HomeNet", password: PASSWORD, security: "WPA2-PSK" });
   assert.equal(first.status, 202);
   const firstAttempt = nmAdapter.waitForCurrentAttempt();
   assert.ok(firstAttempt, "attempt is held by the fake, so it cannot have settled yet");
@@ -272,7 +274,7 @@ test("retry during AP recovery gets 409 connect_busy and touches no NetworkManag
   assert.ok(nmAdapter.waitForCurrentAttempt(), "busy lock is still held during recovery");
 
   const mutationsBefore = fake.mutations().length;
-  const duringRecovery = await postConnect({ ssid: "HomeNet", password: PASSWORD });
+  const duringRecovery = await postConnect({ ssid: "HomeNet", password: PASSWORD, security: "WPA2-PSK" });
   assert.equal(duringRecovery.status, 409);
   assert.deepEqual(await duringRecovery.json(), { error: "connect_busy" });
   assert.equal(fake.mutations().length, mutationsBefore, "busy retry must not mutate NetworkManager during recovery");
@@ -283,7 +285,7 @@ test("retry during AP recovery gets 409 connect_busy and touches no NetworkManag
   await waitFor(() => nmAdapter.waitForCurrentAttempt() === null, "busy lock released after recovery");
   assert.equal(nmAdapter.waitForCurrentRecovery(), null);
 
-  const retry = await postConnect({ ssid: "HomeNet", password: PASSWORD });
+  const retry = await postConnect({ ssid: "HomeNet", password: PASSWORD, security: "WPA2-PSK" });
   assert.equal(retry.status, 202, "a new attempt is accepted only after recovery completes");
   const retryAttempt = nmAdapter.waitForCurrentAttempt();
   assert.ok(retryAttempt, "retry attempt is held by the fake");
@@ -303,7 +305,7 @@ test("invalid payload is 400 before the helper; unavailable helper is 503; crede
   assert.equal(fake.mutations().length, 0, "invalid payload must not reach NetworkManager");
 
   await closeUnixServer();
-  const unavailable = await postConnect({ ssid: "HomeNet", password: PASSWORD });
+  const unavailable = await postConnect({ ssid: "HomeNet", password: PASSWORD, security: "WPA2-PSK" });
   assert.equal(unavailable.status, 503);
   const body = await unavailable.text();
   assert.equal(JSON.parse(body).error, "helper_unavailable");

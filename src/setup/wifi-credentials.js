@@ -1,3 +1,5 @@
+import { normalizeWifiSecurity } from "./wifi-security.js";
+
 export class WifiValidationError extends Error {
   constructor(code, message) {
     super(message);
@@ -36,11 +38,23 @@ export function validateWifiCredentials(input) {
   if (!input || typeof input !== "object" || Array.isArray(input)) {
     throw new WifiValidationError("invalid_request", "Expected a JSON object");
   }
-  if (Object.keys(input).some((key) => key !== "ssid" && key !== "password")) {
+  if (Object.keys(input).some((key) => key !== "ssid" && key !== "password" && key !== "security")) {
     throw new WifiValidationError("invalid_request", "Unsupported Wi-Fi request field");
   }
+  const security = normalizeWifiSecurity(input.security);
+  if (!security) {
+    throw new WifiValidationError("unsupported_security", "Unsupported Wi-Fi security mode");
+  }
+  const ssid = validateSsid(input.ssid);
+  if (security === "Open") {
+    if (input.password != null && input.password !== "") {
+      throw new WifiValidationError("invalid_password", "An open network must not carry a password");
+    }
+    return { ssid, password: null, security };
+  }
   return {
-    ssid: validateSsid(input.ssid),
+    ssid,
     password: validateWifiPassword(input.password),
+    security,
   };
 }

@@ -66,6 +66,10 @@ class FakeNmClient {
     }
     this.profiles.delete(path);
   }
+  async getAccessPointPaths() { return ["/AP/1"]; }
+  async getAccessPointProps() {
+    return { ssidBytes: Buffer.from("HomeNet"), strength: 80, flags: 1, wpaFlags: 0, rsnFlags: 0x100 };
+  }
   async getDevices() {
     if (this.hangOn === "getDevices") return new Promise(() => {});
     this.calls.push({ m: "devices" });

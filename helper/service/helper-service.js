@@ -45,8 +45,8 @@ export class HelperService {
           if (typeof this.adapter.tryConnect !== "function") {
             return encodeHelperResponse({ requestId, deviceEpoch, error: "radio_mutations_disabled" });
           }
-          const { ssid, password } = request.payload;
-          result = await this.adapter.tryConnect({ ssid, password });
+          const { ssid, password, security } = request.payload;
+          result = await this.adapter.tryConnect({ ssid, password, security });
           break;
         }
         default:

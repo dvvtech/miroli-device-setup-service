@@ -105,18 +105,18 @@ test("main Node Unix server rejects a client with a different real UID", { skip:
 test("helper returns normalized mock errors and accepts try-connect over the wire", { skip: !onLinux }, async (t) => {
   const { client } = await startHelper(t, "scan-error");
   await assert.rejects(client.scanWifi(), { code: "scan_failed" });
-  assert.deepEqual(await client.tryConnect({ ssid: "Example-Home", password: "synthetic-test-secret" }), { accepted: true });
+  assert.deepEqual(await client.tryConnect({ ssid: "Example-Home", password: "synthetic-test-secret", security: "WPA2-PSK" }), { accepted: true });
 });
 
 test("helper try-connect propagates connect_busy and releases the mutex", { skip: !onLinux }, async (t) => {
   const { client } = await startHelper(t, "success", { MIROLI_MOCK_CONNECT_DELAY_MS: "120" });
-  assert.deepEqual(await client.tryConnect({ ssid: "Example-Home", password: "synthetic-test-secret" }), { accepted: true });
+  assert.deepEqual(await client.tryConnect({ ssid: "Example-Home", password: "synthetic-test-secret", security: "WPA2-PSK" }), { accepted: true });
   await assert.rejects(
-    client.tryConnect({ ssid: "Example-Home", password: "synthetic-test-secret" }),
+    client.tryConnect({ ssid: "Example-Home", password: "synthetic-test-secret", security: "WPA2-PSK" }),
     { code: "connect_busy" },
   );
   await delay(180);
-  assert.deepEqual(await client.tryConnect({ ssid: "Example-Home", password: "synthetic-test-secret" }), { accepted: true });
+  assert.deepEqual(await client.tryConnect({ ssid: "Example-Home", password: "synthetic-test-secret", security: "WPA2-PSK" }), { accepted: true });
 });
 
 test("malformed client is closed without affecting a healthy client", { skip: !onLinux }, async (t) => {

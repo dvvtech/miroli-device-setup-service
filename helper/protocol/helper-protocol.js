@@ -14,6 +14,8 @@ const ALLOWED_OPERATIONS = new Set([
 
 const SAFE_ERROR_CODES = new Set([
   "invalid_request",
+  "unsupported_security",
+  "security_mismatch",
   "network_manager_unavailable",
   "scan_failed",
   "network_not_found",
@@ -99,7 +101,7 @@ function validatePayload(operation, payload) {
     "get-status": [],
     "scan-wifi": [],
     "ensure-setup-profile": ["ssid", "security"],
-    "try-connect": ["ssid", "password"],
+    "try-connect": ["ssid", "password", "security"],
   }[operation];
 
   if (Object.keys(payload).some((key) => !allowedFields.includes(key))) {
@@ -197,7 +199,7 @@ function validateV2Payload(operation, payload) {
     "get-status": [],
     "scan-wifi": [],
     "ensure-setup-profile": ["ssid", "security"],
-    "try-connect": ["ssid", "password"],
+    "try-connect": ["ssid", "password", "security"],
   }[operation];
   if (!allowedFields || Object.keys(payload).some((key) => !allowedFields.includes(key))) {
     throw new HelperProtocolError("invalid_request", "Helper payload contains unsupported fields");
@@ -207,7 +209,7 @@ function validateV2Payload(operation, payload) {
       validateSsid(payload.ssid);
       if (!["WPA2", "WPA3"].includes(payload.security)) throw new Error("unsupported security mode");
     } else if (operation === "try-connect") {
-      validateWifiCredentials({ ssid: payload.ssid, password: payload.password });
+      validateWifiCredentials({ ssid: payload.ssid, password: payload.password, security: payload.security });
     }
   } catch {
     throw new HelperProtocolError("invalid_request", "Helper payload validation failed");

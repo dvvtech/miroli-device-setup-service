@@ -122,8 +122,10 @@ class FakeClient {
     // Like real NM, deactivated connections disappear from the active list.
     return [...this.actives.values()].map((r) => this.#shape(r)).filter((r) => r.state !== 4);
   }
-  async getAccessPointPaths() { return []; }
-  async getAccessPointProps() { return {}; }
+  async getAccessPointPaths() { return ["/AP/1"]; }
+  async getAccessPointProps() {
+    return { ssidBytes: Buffer.from("HomeNet"), strength: 80, flags: 1, wpaFlags: 0, rsnFlags: 0x100 };
+  }
 }
 
 // --- UUID anchor ------------------------------------------------------------

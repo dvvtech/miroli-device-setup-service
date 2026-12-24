@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { NmDbusUnavailableError, isUnknownObjectError } from "./nm-dbus-client.js";
+import { WifiSecurity, normalizeWifiSecurity } from "../../src/setup/wifi-security.js";
 
 export const FLAG_TO_DISK = 0x1;
 export const FLAG_IN_MEMORY = 0x2;
@@ -41,8 +42,104 @@ export function isOwnTempProfile(settings, { expectedUuid = null, expectedSsid =
   return true;
 }
 
-export function buildConnectionSettings({ id, uuid, ssid, password, interfaceName, autoconnect }) {
-  return {
+// NMSettingWirelessSecurityPmf values (NetworkManager 1.52.1):
+// 0 = default, 1 = disable, 2 = optional, 3 = required.
+export const PMF_DISABLE = 1;
+export const PMF_OPTIONAL = 2;
+export const PMF_REQUIRED = 3;
+
+/**
+ * The 802-11-wireless-security section for a normalized security mode.
+ * Semantics verified against NetworkManager 1.52.1 sources
+ * (nm-setting-wireless-security.c verify(), nm-supplicant-config.c):
+ * - WPA2_PSK: "wpa-psk" only, no pmf/proto/pairwise/group overrides — exactly
+ *   the pre-existing WPA2 profile shape (NM defaults apply).
+ * - WPA3_SAE: "sae" (SAE only) + pmf=required (NM rejects pmf values other
+ *   than default/required for "sae" and forces PMF required internally when
+ *   building the supplicant config) + proto=["rsn"] (SAE is RSN-only).
+ *   pairwise/group stay unset: NM documents leaving them empty for maximum
+ *   compatibility, and the supplicant only receives them when set.
+ * - WPA2_WPA3_TRANSITION: "wpa-psk" + pmf=optional. In NM 1.52.1 a "wpa-psk"
+ *   profile handed to wpa_supplicant gets WPA-PSK/WPA-PSK-SHA256/FT-PSK plus
+ *   SAE/FT-SAE when the supplicant/driver report SAE+PMF+BIP capabilities —
+ *   the documented WPA2+WPA3 transition behavior (key-mgmt "wpa-psk" is
+ *   described as "WPA2 + WPA3 personal"). pmf=required would drop plain
+ *   WPA-PSK from the supplicant key_mgmt list (SAE-only in effect) and
+ *   pmf=disable sets ieee80211w=0, under which SAE cannot be negotiated, so
+ *   optional is the only correct transition encoding on 1.52.1.
+ * - OPEN: no security section at all.
+ * Anything else (UNKNOWN, WEP, WPA1, Enterprise, legacy labels) throws a
+ * typed error before any profile is created.
+ */
+export function wirelessSecuritySettings(security, password) {
+  const mode = normalizeWifiSecurity(security);
+  if (!mode) {
+    throw new TryConnectError("unsupported_security", "validate",
+      "Unsupported Wi-Fi security mode");
+  }
+  switch (mode) {
+    case WifiSecurity.OPEN:
+      return null;
+    case WifiSecurity.WPA3_SAE:
+      return { "key-mgmt": "sae", psk: password, pmf: PMF_REQUIRED, proto: ["rsn"] };
+    case WifiSecurity.WPA2_WPA3_TRANSITION:
+      return { "key-mgmt": "wpa-psk", psk: password, pmf: PMF_OPTIONAL };
+    default:
+      return { "key-mgmt": "wpa-psk", psk: password };
+  }
+}
+
+/**
+ * Inverse mapping used to re-verify a profile read back from NetworkManager.
+ * The psk value is deliberately not compared: GetSettings redacts secrets
+ * unless requested with secrets, so only key-mgmt/pmf/proto are evidence.
+ */
+export function securityMatchesSettings(settings, security) {
+  const mode = normalizeWifiSecurity(security);
+  if (!mode) return false;
+  const section = settings?.["802-11-wireless-security"];
+  if (mode === WifiSecurity.OPEN) return section == null;
+  if (!section) return false;
+  if (mode === WifiSecurity.WPA3_SAE) {
+    return section["key-mgmt"] === "sae"
+      && section.pmf === PMF_REQUIRED
+      && Array.isArray(section.proto) && section.proto.includes("rsn");
+  }
+  if (mode === WifiSecurity.WPA2_WPA3_TRANSITION) {
+    return section["key-mgmt"] === "wpa-psk" && section.pmf === PMF_OPTIONAL;
+  }
+  return section["key-mgmt"] === "wpa-psk" && section.pmf !== PMF_REQUIRED;
+}
+
+/**
+ * Derive the security mode of a temp profile being promoted after a helper
+ * restart, from its own settings (the only evidence available then). Our
+ * created profiles encode the mode unambiguously: sae+pmf-required is
+ * WPA3_SAE, wpa-psk+pmf-optional is transition, other wpa-psk is WPA2_PSK,
+ * and a profile without a security section is Open. Returns null otherwise.
+ */
+export function securityFromSettings(settings) {
+  const section = settings?.["802-11-wireless-security"];
+  if (section == null) return WifiSecurity.OPEN;
+  if (section["key-mgmt"] === "sae" && section.pmf === PMF_REQUIRED) return WifiSecurity.WPA3_SAE;
+  if (section["key-mgmt"] === "wpa-psk" && section.pmf === PMF_OPTIONAL) {
+    return WifiSecurity.WPA2_WPA3_TRANSITION;
+  }
+  if (section["key-mgmt"] === "wpa-psk") return WifiSecurity.WPA2_PSK;
+  return null;
+}
+
+export function buildConnectionSettings({ id, uuid, ssid, password, security, interfaceName, autoconnect }) {
+  const mode = security === undefined ? WifiSecurity.WPA2_PSK : normalizeWifiSecurity(security);
+  if (!mode) {
+    throw new TryConnectError("unsupported_security", "validate",
+      "Unsupported Wi-Fi security mode");
+  }
+  if (mode !== WifiSecurity.OPEN && (typeof password !== "string" || !password)) {
+    throw new TryConnectError("invalid_request", "validate",
+      "A Wi-Fi password is required for a secured network");
+  }
+  const settings = {
     connection: {
       id,
       uuid,
@@ -51,10 +148,12 @@ export function buildConnectionSettings({ id, uuid, ssid, password, interfaceNam
       "interface-name": interfaceName,
     },
     "802-11-wireless": { ssid: Buffer.from(ssid, "utf8"), mode: "infrastructure" },
-    "802-11-wireless-security": { "key-mgmt": "wpa-psk", psk: password },
     ipv4: { method: "auto" },
     ipv6: { method: "auto" },
   };
+  const securitySection = wirelessSecuritySettings(mode, password);
+  if (securitySection) settings["802-11-wireless-security"] = securitySection;
+  return settings;
 }
 
 const defaultSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -232,10 +331,20 @@ export class TryConnector {
     }
   }
 
-  async run({ ssid, password, interfaceName = "wlan0", attemptUuid = this.#uuidFactory() } = {}) {
-    if (!ssid || !password) {
-      throw new TryConnectError("invalid_request", "validate", "SSID and password are required");
+  async run({ ssid, password, security, interfaceName = "wlan0", attemptUuid = this.#uuidFactory() } = {}) {
+    // Security is explicit on every production path; the WPA2_PSK default
+    // only preserves the pre-WPA3 programmatic behavior for direct callers
+    // that omit it. Unknown/unsupported modes fail before any NM call.
+    const mode = security === undefined ? WifiSecurity.WPA2_PSK : normalizeWifiSecurity(security);
+    if (!mode) {
+      throw new TryConnectError("unsupported_security", "validate",
+        "Unsupported Wi-Fi security mode");
     }
+    if (!ssid || (mode !== WifiSecurity.OPEN && !password)) {
+      throw new TryConnectError("invalid_request", "validate",
+        mode === WifiSecurity.OPEN ? "SSID is required" : "SSID and password are required");
+    }
+    const secret = mode === WifiSecurity.OPEN ? null : password;
     // One overall deadline for the entire attempt (all stages and polls).
     const ctx = {
       deadline: this.#now() + this.#timeoutMs,
@@ -259,7 +368,7 @@ export class TryConnector {
 
     // (1) Temporary IN_MEMORY profile for this attempt.
     const tempSettings = buildConnectionSettings({
-      id: `${TEMP_PREFIX}${attemptUuid}`, uuid: attemptUuid, ssid, password,
+      id: `${TEMP_PREFIX}${attemptUuid}`, uuid: attemptUuid, ssid, password: secret, security: mode,
       interfaceName, autoconnect: false,
     });
     const { path: tempPath } = await this.#call(ctx, "create-temp",
@@ -270,7 +379,8 @@ export class TryConnector {
     try {
       // Re-read and re-verify ownership before touching the radio.
       const readback = await this.#call(ctx, "verify-temp", () => this.#client.getProfileSettings(tempPath));
-      if (!isOwnTempProfile(readback, { expectedUuid: attemptUuid, expectedSsid: ssid })) {
+      if (!isOwnTempProfile(readback, { expectedUuid: attemptUuid, expectedSsid: ssid })
+        || !securityMatchesSettings(readback, mode)) {
         throw new TryConnectError("connection_failed", "verify-temp",
           "Temporary profile readback did not match the attempt", this.#ctxDetails(ctx));
       }
@@ -283,7 +393,7 @@ export class TryConnector {
       });
 
       return await this.#promote(ctx, {
-        tempPath, attemptUuid, ssid, password, interfaceName, device,
+        tempPath, attemptUuid, ssid, password: secret, security: mode, interfaceName, device,
         fallbackIpv4: tempWait.ipv4Address,
       });
     } catch (error) {
@@ -301,11 +411,11 @@ export class TryConnector {
     }
   }
 
-  async #promote(ctx, { tempPath, attemptUuid, ssid, password, interfaceName, device, fallbackIpv4 = null }) {
+  async #promote(ctx, { tempPath, attemptUuid, ssid, password, security, interfaceName, device, fallbackIpv4 = null }) {
     // (4) Separate permanent TO_DISK profile with the same settings (new UUID).
     const permanentUuid = this.#uuidFactory();
     const permanentSettings = buildConnectionSettings({
-      id: `${PERMANENT_PREFIX}${permanentUuid}`, uuid: permanentUuid, ssid, password,
+      id: `${PERMANENT_PREFIX}${permanentUuid}`, uuid: permanentUuid, ssid, password, security,
       interfaceName, autoconnect: true,
     });
     let permanentPath = null;
@@ -365,6 +475,16 @@ export class TryConnector {
           },
         }));
       ctx.permanentPath = permanentPath;
+      // Read back the permanent candidate before activating it: its security
+      // settings must be the ones just written (key-mgmt/PMF/proto survive
+      // the TO_DISK promotion unchanged).
+      const permanentReadback = await this.#call(ctx, "create-permanent",
+        () => this.#client.getProfileSettings(permanentPath));
+      if (!securityMatchesSettings(permanentReadback, security)) {
+        throw new TryConnectError("connection_failed", "create-permanent",
+          "Permanent profile readback did not match the requested security mode",
+          { tempPath, permanentPath, attemptUuid });
+      }
       // (5)+(6) Activate permanent by its path; wait for ITS Activated + IPv4.
       const permanentActivePath = await this.#call(ctx, "activate-permanent",
         () => this.#client.activateConnection(permanentPath, device.path));
@@ -410,8 +530,10 @@ export class TryConnector {
     const attemptUuid = String(settings?.connection?.uuid ?? "");
     const ssid = decodeSsid(settings?.["802-11-wireless"]?.ssid);
     const password = settings?.["802-11-wireless-security"]?.psk;
+    const security = securityFromSettings(settings);
     if (!isOwnTempProfile(settings, { expectedUuid: attemptUuid, expectedSsid: ssid })
-      || !ssid || typeof password !== "string" || !password) {
+      || !ssid || !security
+      || (security !== WifiSecurity.OPEN && (typeof password !== "string" || !password))) {
       throw new TryConnectError("connection_failed", "promote-existing",
         "Temp profile settings are incomplete or do not match the attempt", { tempPath, attemptUuid });
     }
@@ -434,7 +556,8 @@ export class TryConnector {
         "Temp profile is not Activated + IPv4", { tempPath, attemptUuid });
     }
     return this.#promote(ctx, {
-      tempPath, attemptUuid, ssid, password, interfaceName, device,
+      tempPath, attemptUuid, ssid, password: security === WifiSecurity.OPEN ? null : password,
+      security, interfaceName, device,
       fallbackIpv4: active.ipv4Addresses[0].address,
     });
   }

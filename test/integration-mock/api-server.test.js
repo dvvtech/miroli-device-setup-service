@@ -155,7 +155,7 @@ test("connect stays behind the disabled radio gate and leaks no test password", 
   const { cookie } = await authenticate(baseUrl);
   const password = "synthetic-test-secret";
 
-  const response = await postConnect(baseUrl, cookie, { ssid: "Example-Home", password });
+  const response = await postConnect(baseUrl, cookie, { ssid: "Example-Home", password, security: "WPA2-PSK" });
   assert.equal(response.status, 423);
   const body = await response.text();
   assert.match(body, /radio_mutations_disabled/u);
@@ -170,7 +170,7 @@ test("POST connect returns 202 Accepted immediately without an operation id", as
   const { cookie } = await authenticate(baseUrl);
   const password = "synthetic-test-secret";
 
-  const response = await postConnect(baseUrl, cookie, { ssid: "Example-Home", password });
+  const response = await postConnect(baseUrl, cookie, { ssid: "Example-Home", password, security: "WPA2-PSK" });
   assert.equal(response.status, 202);
   const bodyText = await response.text();
   assert.deepEqual(JSON.parse(bodyText), { accepted: true });
@@ -189,15 +189,15 @@ test("second connect while one runs returns 409 and starts no extra attempt", as
   t.after(() => instance.stopListener());
   const { cookie } = await authenticate(baseUrl);
 
-  const first = await postConnect(baseUrl, cookie, { ssid: "Example-Home", password: "synthetic-test-secret" });
+  const first = await postConnect(baseUrl, cookie, { ssid: "Example-Home", password: "synthetic-test-secret", security: "WPA2-PSK" });
   assert.equal(first.status, 202);
-  const second = await postConnect(baseUrl, cookie, { ssid: "Example-Home", password: "synthetic-test-secret" });
+  const second = await postConnect(baseUrl, cookie, { ssid: "Example-Home", password: "synthetic-test-secret", security: "WPA2-PSK" });
   assert.equal(second.status, 409);
   assert.deepEqual(await second.json(), { error: "connect_busy" });
   assert.equal(adapter.tryConnectCount, 1, "busy attempt must not reach the adapter again");
 
   await adapter.waitForCurrentAttempt();
-  const third = await postConnect(baseUrl, cookie, { ssid: "Example-Home", password: "synthetic-test-secret" });
+  const third = await postConnect(baseUrl, cookie, { ssid: "Example-Home", password: "synthetic-test-secret", security: "WPA2-PSK" });
   assert.equal(third.status, 202, "a new attempt is possible after the previous one settles");
   assert.equal(adapter.tryConnectCount, 2);
   await adapter.waitForCurrentAttempt();
@@ -243,7 +243,7 @@ test("unavailable helper returns 503 without leaking credentials", async (t) => 
   const { cookie } = await authenticate(baseUrl);
   const password = "synthetic-test-secret";
 
-  const response = await postConnect(baseUrl, cookie, { ssid: "Example-Home", password });
+  const response = await postConnect(baseUrl, cookie, { ssid: "Example-Home", password, security: "WPA2-PSK" });
   assert.equal(response.status, 503);
   const body = await response.text();
   assert.equal(JSON.parse(body).error, "helper_unavailable");
@@ -256,7 +256,7 @@ test("NetworkManager unavailability at acceptance returns 503", async (t) => {
   t.after(() => instance.stopListener());
   const { cookie } = await authenticate(baseUrl);
 
-  const response = await postConnect(baseUrl, cookie, { ssid: "Example-Home", password: "synthetic-test-secret" });
+  const response = await postConnect(baseUrl, cookie, { ssid: "Example-Home", password: "synthetic-test-secret", security: "WPA2-PSK" });
   assert.equal(response.status, 503);
   assert.equal((await response.json()).error, "network_manager_unavailable");
   assert.equal(stateMachine.state, "RECOVERY");

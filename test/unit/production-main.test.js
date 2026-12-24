@@ -103,7 +103,7 @@ test("production routes serve on loopback test binding, radio gate stays closed,
   const connect = await fetch(`${baseUrl}/api/v1/wifi/connect`, {
     method: "POST",
     headers: { cookie, "content-type": "application/json" },
-    body: JSON.stringify({ ssid: "Example-Home", password }),
+    body: JSON.stringify({ ssid: "Example-Home", password, security: "WPA2-PSK" }),
   });
   assert.equal(connect.status, 423);
   const connectBody = await connect.text();
