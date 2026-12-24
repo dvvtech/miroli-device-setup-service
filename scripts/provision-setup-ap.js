@@ -25,13 +25,20 @@ if (!Number.isInteger(channel)) {
   process.exit(2);
 }
 
-const result = await provisionSetupAp({
-  client: new NmDbusClient(),
-  anchorPath: process.env.MIROLI_SETUP_AP_ANCHOR_PATH || "/etc/miroli/setup-ap-uuid",
-  channel,
-  interfaceName: process.env.MIROLI_SETUP_AP_INTERFACE || "wlan0",
-});
-// No PSK in output: it lives only in the NetworkManager profile.
-console.log(JSON.stringify({
-  outcome: result.outcome, uuid: result.uuid, path: result.path, ssid: result.ssid, anchorPath: result.anchorPath,
-}));
+const client = new NmDbusClient();
+try {
+  const result = await provisionSetupAp({
+    client,
+    anchorPath: process.env.MIROLI_SETUP_AP_ANCHOR_PATH || "/etc/miroli/setup-ap-uuid",
+    channel,
+    interfaceName: process.env.MIROLI_SETUP_AP_INTERFACE || "wlan0",
+  });
+  // No PSK in output: it lives only in the NetworkManager profile.
+  console.log(JSON.stringify({
+    outcome: result.outcome, uuid: result.uuid, path: result.path, ssid: result.ssid, anchorPath: result.anchorPath,
+  }));
+} finally {
+  // A live D-Bus connection keeps the event loop alive: without this the
+  // process hangs after printing its result instead of exiting 0.
+  client.close();
+}

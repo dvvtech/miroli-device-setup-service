@@ -102,6 +102,24 @@ export class NmDbusClient {
     return this.#bus;
   }
 
+  /**
+   * Disconnect from the system bus and drop cached proxies. Idempotent:
+   * safe to call more than once, and a no-op if no bus was ever created.
+   * One-off CLI entry points must call this (in a finally) — a live bus
+   * keeps the event loop alive, so the process would otherwise never exit.
+   * Long-lived runtime clients simply don't call it.
+   */
+  close() {
+    const bus = this.#bus;
+    this.#bus = null;
+    this.#proxies.clear();
+    try {
+      bus?.disconnect?.();
+    } catch {
+      // Already broken/closed underneath us; nothing left to release.
+    }
+  }
+
   async #proxy(path) {
     const key = String(path);
     if (!this.#proxies.has(key)) {
