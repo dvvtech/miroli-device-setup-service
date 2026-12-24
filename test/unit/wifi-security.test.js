@@ -426,6 +426,35 @@ test("frontend sends the selected network's security (and no password for Open)"
     return elements.get(id);
   };
   const connectBodies = [];
+  // Fake timers drive the post-202 status watcher deterministically.
+  let fakeNow = 0;
+  let statusReachable = true;
+  const timers = new Map();
+  let timerSeq = 0;
+  const fakeSetTimeout = (cb, ms = 0, ...args) => {
+    const id = ++timerSeq;
+    timers.set(id, { at: fakeNow + Math.max(0, Number(ms) || 0), cb, args });
+    return id;
+  };
+  const fakeClearTimeout = (id) => timers.delete(id);
+  const flushMicro = async () => { for (let n = 0; n < 30; n += 1) await new Promise((r) => setImmediate(r)); };
+  const advanceTimers = async (ms) => {
+    const target = fakeNow + ms;
+    for (;;) {
+      let best = null;
+      for (const [id, t] of timers) {
+        if (t.at <= target && (!best || t.at < best.t.at)) best = { id, t };
+      }
+      if (!best) break;
+      timers.delete(best.id);
+      fakeNow = best.t.at;
+      best.t.cb(...best.t.args);
+      await flushMicro();
+    }
+    fakeNow = target;
+    await flushMicro();
+  };
+  const redirects = [];
   const document = {
     querySelector: (selector) => byId(selector.replace(/^#/, "")),
     createElement: (tag) => new StubElement(tag),
@@ -434,7 +463,11 @@ test("frontend sends the selected network's security (and no password for Open)"
   const fetch = async (path, options = {}) => {
     if (path === "/api/v1/bootstrap") return reply(200, { token: "test-bootstrap-token" });
     if (path === "/api/v1/session") return reply(201, { authenticated: true });
-    if (path === "/api/v1/status") return reply(200, { setupMode: true, state: "SETUP_READY" });
+    if (path === "/api/v1/status") {
+      return statusReachable
+        ? reply(200, { setupMode: true, state: "SETUP_READY" })
+        : reply(500, { error: "operation_failed" });
+    }
     if (path === "/api/v1/wifi/networks") {
       return reply(200, {
         networks: [
@@ -449,7 +482,12 @@ test("frontend sends the selected network's security (and no password for Open)"
     }
     return reply(404, { error: "operation_failed" });
   };
-  vm.runInNewContext(source, { document, fetch, console }, { filename: "app.js" });
+  vm.runInNewContext(source, {
+    document, fetch, console,
+    window: { location: { assign: (url) => redirects.push(url) } },
+    setTimeout: fakeSetTimeout, clearTimeout: fakeClearTimeout,
+    Date: { now: () => fakeNow }, AbortController,
+  }, { filename: "app.js" });
   for (let n = 0; n < 30; n += 1) await new Promise((resolve) => setImmediate(resolve));
 
   const items = byId("network").children;
@@ -463,6 +501,17 @@ test("frontend sends the selected network's security (and no password for Open)"
   byId("connect").listeners.click();
   for (let n = 0; n < 30; n += 1) await new Promise((resolve) => setImmediate(resolve));
   assert.deepEqual(connectBodies[0], { ssid: "Future-Net", password: PW, security: "WPA3-SAE" });
+
+  // The post-202 watcher keeps the UI locked until the Setup AP answers
+  // again after an outage (AP recovery): simulate outage, then recovery,
+  // before the next attempt may start.
+  assert.equal(byId("connect").disabled, true);
+  statusReachable = false;
+  await advanceTimers(4_000);
+  statusReachable = true;
+  await advanceTimers(2_000);
+  assert.deepEqual(redirects, []);
+  assert.equal(byId("message").dataset.kind, "error");
 
   // Open network: connect is enabled without a password and sends none.
   items[1].listeners.click();
