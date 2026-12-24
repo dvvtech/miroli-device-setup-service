@@ -27,26 +27,40 @@ Transport replay cache может оставаться коротким и ог�
 
 ## 2. Канонизация входа и idempotency
 
-Для connect fingerprint — `HMAC-SHA-256(K, canonicalBytes)`, где K — отдельный секретный ключ helper, не хранящийся в SQLite. Ключ должен иметь права только helper и сохраняться между обычными перезапусками. Потеря/ротация ключа при наличии незавершённых записей делает их сопоставление недоказуемым: такие записи становятся `unknown`, side effect не повторяется.
+Для connect fingerprint — `HMAC-SHA-256(K_v, canonicalBytes)`, где `K_v` — отдельный секретный ключ helper с номером версии `v`; сам ключ не хранится в SQLite. При первоначальном provisioning helper генерирует ключ криптографически стойким системным генератором. Ключевой файл хранится отдельно от SQLite в каталоге, доступном только helper, и сохраняется между обычными перезапусками.
+
+Автоматическая генерация допустима только при первичной установке, когда ledger ещё не существует и нет существующего install/reset marker. Создание keyring выполняется create-only/эксклюзивно, чтобы два процесса не перезаписали ключ друг друга. Если БД существует, а keyring отсутствует, повреждён или не содержит версию ключа, указанную в fingerprint записи, helper **не генерирует замену автоматически**. Он переходит в safe mode: connect/rollback side effects запрещены; допустимы только безопасное чтение/диагностика и read-only reconciliation. Side effects вновь разрешаются только после восстановления проверенного keyring и reconciliation всех незавершённых записей. Если ключ восстановить нельзя, требуется отдельно подтверждённый factory reset по процедуре ниже.
+
+Ротация — versioned keyring, не замена ключа на месте. Каждая запись fingerprint хранит `keyVersion`; helper использует текущую версию для новых записей и подходящую сохранённую версию для сравнения повторов. При ротации новый CSPRNG key добавляется как current, прежний остаётся доступен для проверки. Старую версию можно удалить только когда нет живых operation records, которым она нужна; unresolved записи могут удерживать старый ключ бессрочно. Ротация не пересчитывает и не инвалидирует существующие fingerprint. Keyring обновляется атомарной заменой файла с проверкой owner/mode и fsync по принятой политике durability. Потеря/повреждение файла переводит helper в описанный safe mode.
 
 Каноническая структура connect задаётся версией `connect-fingerprint-v1` и включает тип операции и поля в фиксированном порядке: `operationId` в lowercase, `ssid`, `password`. Канонизация не меняет строку SSID/password (не trim и не Unicode-normalize); поля уже прошли обычную валидацию credentials. Кодирование — UTF-8 JSON с фиксированным порядком полей и без пробелов либо эквивалентная однозначная length-prefixed кодировка. Версия и тип включаются в HMAC-вход, чтобы исключить межоперационные совпадения. Сравнение HMAC выполняется constant-time.
 
-В SQLite записывается только HMAC fingerprint, никогда пароль/PSK и никакая другая открытая копия секрета. Обычный несекретный хеш password запрещён: он допускает перебор слабых паролей. Fingerprint и ключ не включаются в HTTP/socket ответы или логи. Не включать в логи сырое тело запроса.
+В SQLite записываются только HMAC fingerprint и его несекретный `keyVersion`, никогда пароль/PSK и никакая другая открытая копия секрета. Обычный несекретный хеш password запрещён: он допускает перебор слабых паролей. Fingerprint и ключ не включаются в HTTP/socket ответы или логи. Не включать в логи сырое тело запроса.
 
 | Сценарий | Контракт |
 |---|---|
-| Новый operationId | Helper в транзакции проверяет глобальный lock устройства и сохраняет `accepted`; только после успешного commit разрешено продолжать к side effect. |
+| Новый operationId | Helper в одной транзакции проверяет глобальный lock устройства, создаёт operation record `accepted` и резервирует единственный connect slot. Только после commit разрешено получить claim на запуск. |
 | Тот же ID, тот же fingerprint | Вернуть текущую authoritative запись. `accepted/starting/in_progress/unknown` не создают новую операцию; `completed/failed` возвращают тот же терминальный результат. |
 | Тот же ID, другой fingerprint или тип операции | `409 idempotency_conflict`; исходная запись не меняется, side effect не вызывается. |
-| Два одинаковых запроса одновременно | Уникальность operationId и транзакционная admission сериализуют запросы. Победитель создаёт запись; второй после ожидания возвращает её. Допускается ровно один вызов adapter. |
+| Два одинаковых запроса одновременно | Уникальность operationId, сериализованная admission и compare-and-swap состояния сериализуют запросы. Победитель создаёт запись; второй после ожидания возвращает её. Только один worker может атомарно claim-нуть `accepted → starting`; допускается ровно один вызов adapter. |
 | HTTP ответ потерян | Повтор с прежним ID возвращает запись. `GET /operations/:operationId` даёт recovery независимо от того, дошёл ли ответ первому клиенту. |
 | Socket ответ потерян | API может послать новый socket requestId с прежним operationId. Helper возвращает запись, второй connect не запускается. |
 | Helper перезапущен | Состояние читается из ledger. Незавершённое состояние сверяется с backend; если исход не доказан, оно `unknown`, а команда не повторяется. |
 | Результат неоднозначен | Не запускать повторный side effect автоматически. Сохранить `unknown`, пока reconciliation не докажет терминальный результат или активную операцию. |
 
-Разные operationId при наличии активной connect операции не создают параллельный connect: вернуть `409 operation_in_progress` и безопасный `activeOperationId`. Состояния `accepted`, `starting`, `in_progress` и `unknown` удерживают единственный device-wide connect lock. Новая connect операция допускается после `failed`; после `completed` требуется завершение/сброс setup workflow, иначе `409 invalid_operation_state`. Переключение уже настроенного устройства на другую сеть не входит в этот контракт.
+Разные operationId при наличии активной connect операции не создают параллельный connect: вернуть `409 operation_in_progress` и безопасный `activeOperationId`. Состояния `accepted`, `starting`, `in_progress` и `unknown` удерживают единственный device-wide connect lock. `failed` освобождает slot только если `resourceChanges` доказывает, что rollback не требуется, либо rollback завершился; если требуется rollback или rollback `requested/in_progress/unknown`, slot удерживается до подтверждённого восстановления. Release slot выполняется в одной транзакции с переходом state. После `completed` требуется завершение/сброс setup workflow, иначе `409 invalid_operation_state`. Переключение уже настроенного устройства на другую сеть не входит в этот контракт.
 
 Ledger недоступен/не открылся/не может выполнить транзакцию — fail closed: не запускать новый side effect и вернуть `503 ledger_unavailable`. Ошибка ledger не считается отказом NetworkManager.
+
+### Атомарное резервирование и запуск
+
+Helper выполняет admission в `BEGIN IMMEDIATE` (или эквивалентной write transaction): проверяет operationId/fingerprint и строку единственного device connect slot; затем атомарно вставляет `accepted` и резервирует slot на этот operationId. Уникальные ограничения защищают operationId и slot. Если слот занят, транзакция не создаёт вторую connect запись и возвращает `operation_in_progress`. После commit один worker пытается выполнить условное обновление `accepted → starting` и получает право запуска только если изменил ровно одну строку. Переход `starting` фиксируется и commit-ится **до** adapter side effect. Ни один другой worker/process не вправе вызывать adapter для `starting`.
+
+Terminal `failed` освобождает slot в той же транзакции только когда journal доказывает, что rollback не требуется. Иначе slot остаётся зарезервированным до `rollback.completed`; terminal connect `completed` освобождает operation slot, но workflow guard всё равно запрещает новый setup connect до reset workflow.
+
+SQLite обеспечивает atomicity/изоляцию записей, уникальные constraints и durable commit в рамках настроенной durability policy. SQLite сам по себе не сериализует вызов внешнего adapter и не гарантирует exactly-once между commit и D-Bus. Helper обязан использовать транзакции, conditional state update, единый slot, не держать DB transaction открытой во время внешнего вызова и никогда не делать takeover/retry `starting` по истечении времени.
+
+Если процесс падает после commit `accepted`, но до commit `starting`, восстановление может claim-нуть `accepted` только если durable запись доказывает, что никакой worker не зафиксировал start claim. Если crash случился после commit `starting`, включая окно до фактического вызова adapter, helper после старта выполняет только reconciliation. Даже если adapter, вероятно, ещё не был вызван, повторный connect side effect запрещён: без доказательства безопасного отсутствия вызова состояние становится `unknown`.
 
 ## 3. Состояния connect операции
 
@@ -54,8 +68,8 @@ Ledger недоступен/не открылся/не может выполни
 
 | Состояние | Значение | Терминальное | Повтор того же operationId | Поведение после restart helper |
 |---|---|---:|---|---|
-| `accepted` | Запись и fingerprint зафиксированы; adapter side effect ещё не вызван | Нет | Вернуть `accepted`; процессировать только владельцу записи | Если из атомарного журнала доказано, что вызов не начинался, можно продолжить к `starting`; иначе `unknown` |
-| `starting` | Намерение вызвать adapter зафиксировано; вызов мог начаться | Нет | Вернуть текущее состояние, не начинать второй вызов | Всегда начать с reconciliation; если нельзя доказать исход, `unknown` |
+| `accepted` | Operation record и единственный connect slot атомарно зафиксированы; start claim не зафиксирован и adapter side effect не разрешён | Нет | Вернуть `accepted`; только один worker может получить start claim | Можно продолжить только при доказанном отсутствии start claim; иначе `unknown` |
+| `starting` | Единственный worker получил durable start claim; adapter вызов мог начаться | Нет | Вернуть текущее состояние, не начинать второй вызов | Всегда только reconciliation; недоказанный результат → `unknown`, side effect не повторять |
 | `in_progress` | Backend подтверждает запущенную операцию либо известен native operation handle | Нет | Вернуть `in_progress`; status polling допустим | Восстановить handle и продолжить только status/reconciliation; не вызывать begin заново |
 | `completed` | Backend подтвердил успешное подключение и обязательные критерии успеха (в текущем контракте — IPv4) | Да | Вернуть тот же результат | Оставить терминальной записью до retention cleanup |
 | `failed` | Backend подтвердил терминальную ошибку/неуспех | Да | Вернуть тот же код результата | Оставить запись до retention cleanup |
@@ -66,7 +80,7 @@ Ledger недоступен/не открылся/не может выполни
 ```mermaid
 stateDiagram-v2
     [*] --> accepted: ledger commit
-    accepted --> starting: зафиксировано намерение вызвать adapter
+    accepted --> starting: CAS claim и commit до вызова adapter
     accepted --> failed: подтверждённый отказ до side effect
     accepted --> unknown: невозможно доказать, выполнялся ли вызов
     starting --> in_progress: backend подтвердил запуск
@@ -85,26 +99,34 @@ stateDiagram-v2
 
 Из `completed`/`failed` переходов нет. Timeout polling меняет только результат конкретного ожидания клиента/трекера; он не переводит запись из `in_progress` в `failed`. Переход `unknown` → доказанное состояние возможен через reconciliation, но никогда через слепой повтор side effect.
 
-Обычный процессный restart, сохранение активной HTTP-сессии и состояние state machine API не являются источником истины для операции. API при старте/опросе синхронизируется с helper ledger. Если helper сам не может определить состояние, возвращает `unknown`. Текущая `SetupStateMachine` остаётся workflow-агрегатом; она не должна переопределять состояние отдельной записи.
+Обычный процессный restart, сохранение активной HTTP-сессии и состояние state machine API не являются источником истины для операции. API при старте/опросе синхронизируется с helper ledger. Если helper сам не может определить состояние, возвращает `unknown`. Текущая `SetupStateMachine` остаётся workflow-агрегатом; она не должна переопределять состояние отдельной записи. Поскольку после `starting` нет повторного claim, диаграмма не имеет перехода назад в `accepted/starting` и не допускает повторный connect side effect.
 
 ## 4. Rollback
 
 Rollback — отдельное действие над ресурсами исходного connect operationId; он не меняет `operationId` исходной операции и не считается автоматической частью повторного connect. В ledger rollback хранится внутри записи connect с состоянием и безопасным результатом. GET operation status возвращает и connect, и rollback state.
 
+До принятия решения adapter формирует `resourceChanges` — журнал изменений, связанных с исходным operationId. Он содержит только безопасные метаданные: opaque/stable resource ID (например, NetworkManager UUID), тип ресурса, был ли ресурс до операции, был ли создан специально этой операцией, какие поля/состояние были изменены, безопасный snapshot исходного состояния только если он не содержит секреты, какие изменения уже применены и доказательство текущего owner/use состояния. Пароль, PSK, секретный профиль целиком и любые secret поля не сохраняются.
+
+Для каждого изменения adapter должен указать: `resourceId`, `resourceType`, `existedBefore`, `createdForOperation`, `changedByOperation`, `applied`, `canRestore`, `currentlyInUse` и безопасную ссылку/описание исходного значения, если оно нужно для восстановления. `resourceChanges` фиксируется durable до/в ходе side effect по возможности; adapter уточняет его при status reconciliation. Он отличает временный ресурс, созданный текущей операцией, от существовавшего ранее и не приписывает чужие изменения этой операции. Поле `rollback.required` выдаётся только после достаточной reconciliation: `false` для доказанно пустого change set, `true` для доказанно непустого безопасно восстанавливаемого набора. Пока полнота/безопасность не доказана, поле отсутствует.
+
+Rollback не запускается просто потому, что connect завершился ошибкой. Для rollback требуется доказуемый непустой набор применённых изменений, принадлежащих исходной операции, и доказуемо безопасное целевое состояние. Пример: неправильный пароль без изменения профиля или AP — `resourceChanges` пуст, rollback не требуется, side effect не вызывается; созданный этой попыткой временный профиль после подтверждённого failed connect может быть удалён, если он не активен и не используется; профиль, существовавший до операции, либо ресурс, который активен/используется другим процессом, автоматически не удаляется и не переписывается. Если adapter не может доказать владельца, исходное состояние или отсутствие использования, автоматическое восстановление запрещено.
+
 | Состояние rollback | Значение/правило |
 |---|---|
-| `not_requested` | Запрос rollback не принят. Начальное состояние. |
+| `not_requested` | Rollback не запрошен. Начальное состояние; также возвращается с `required: false`, если доказано, что операция не внесла resource changes и rollback не нужен. |
 | `requested` | Намерение и уникальная admission rollback зафиксированы в ledger. |
 | `in_progress` | Adapter подтвердил начало rollback или имеет native handle. |
 | `completed` | Требуемое целевое восстановленное состояние подтверждено. Повторы возвращают это состояние. |
 | `failed` | Подтверждённая терминальная ошибка rollback. Повтор POST возвращает прежний результат; новый side effect без отдельного recovery решения не запускается. |
 | `unknown` | Исход rollback не доказан. Не повторять автоматически. |
 
-Переходы: `not_requested → requested → in_progress → completed|failed|unknown`; `requested → failed|unknown` также допустим, если вызов доказанно не начался либо исход admission неоднозначен. Из `unknown` допускается переход в `in_progress`, `completed` или `failed` только по reconciliation. `completed` и `failed` терминальны.
+Переходы: `not_requested → requested → in_progress → completed|failed|unknown`; `requested → failed|unknown` также допустим, если вызов доказанно не начался, безопасность изменения не доказана (`reason: safety_not_proven`) либо исход admission неоднозначен. Из `unknown` допускается переход в `in_progress`, `completed` или `failed` только по reconciliation. `completed` и `failed` терминальны. Для операции без resource changes перехода нет: запрос отвечает `200`, `rollback.state: not_requested`, `rollback.required: false`, `reason: no_resource_changes`; rollback side effect отсутствует. До окончания connect/reconciliation `required` отсутствует, а не утверждает false.
 
-Endpoint rollback принимает operationId исходного connect. Первая допустимая команда атомарно создаёт `requested`. Одновременный/повторный POST возвращает ту же rollback запись. Rollback допускается только если connect `failed` и helper имеет точный snapshot/идентификатор ресурсов, принадлежащих этой попытке. Connect `completed`, `unknown`, `accepted`, `starting` или `in_progress` даёт `409 invalid_operation_state`; из `unknown` требуется сначала reconciliation. Удалять/изменять чужой или уже используемый домашний профиль нельзя. Успешный rollback не делает исходный connect успешным.
+Endpoint rollback принимает operationId исходного connect. Первая допустимая команда атомарно создаёт `requested`. Одновременный/повторный POST возвращает ту же rollback запись. Rollback допускается только если connect `failed` и adapter доказывает полный и безопасно восстанавливаемый `resourceChanges` набор. Если изменений нет — возвращается `not_requested/required:false` без side effect. Если изменения есть, но безопасность не доказана, rollback переводится в `unknown` без side effect и повторов. Connect `completed`, `unknown`, `accepted`, `starting` или `in_progress` даёт `409 invalid_operation_state`; из `unknown` требуется сначала reconciliation. Удалять/изменять чужой или уже используемый домашний профиль нельзя. Успешный rollback не делает исходный connect успешным.
 
-Если helper перезапущен в `requested`/`in_progress`, сначала сверить целевое состояние. Не запускать повторный rollback до доказательства, что первое действие не произошло и повтор безопасен по контракту конкретного adapter. В текущем коде такого adapter контракта нет — реализация блокируется до его определения. Отдельный `rollbackId` для публичного API не нужен: повтор защищает уникальная пара (исходный operationId, rollback action); транспорт всё равно получает новый requestId.
+Если helper перезапущен в `requested`/`in_progress`, сначала сверить `resourceChanges` и целевое состояние. Не запускать повторный rollback до доказательства, что первое действие не произошло, изменения всё ещё принадлежат операции и повтор безопасен по контракту конкретного adapter. Если доказательства нет — `unknown`, без автоматического повтора. В текущем коде такого adapter контракта нет — фактический rollback не реализуется до его определения. Отдельный `rollbackId` для публичного API не нужен: повтор защищает уникальная пара (исходный operationId, rollback action); транспорт всё равно получает новый requestId.
+
+Внешний operation status показывает только безопасное резюме `resourceChanges` (например, количество изменённых ресурсов и `rollbackRequired`); внутренние snapshots/IDs не выдаются без UX/безопасностной необходимости. Любая выдаваемая метаинформация проходит secret-field validation. Сам rollback state остаётся доступен через status API даже если детали resource journal скрыты.
 
 ## 5. HTTP API
 
@@ -139,7 +161,7 @@ Header `Idempotency-Key: <operationId UUID v4>`. Body строго `{ "ssid": st
   "operationId": "9e6d3ff0-9077-4ea6-9a75-71a90154bf6c",
   "state": "completed",
   "ipv4Address": "192.0.2.20",
-  "rollback": { "state": "not_requested" }
+  "rollback": { "state": "not_requested", "required": false }
 }
 ```
 
@@ -188,7 +210,7 @@ Header `Idempotency-Key: <operationId UUID v4>`. Body строго `{ "ssid": st
 {
   "operationId": "9e6d3ff0-9077-4ea6-9a75-71a90154bf6c",
   "state": "failed",
-  "rollback": { "state": "requested" }
+  "rollback": { "state": "requested", "required": true }
 }
 ```
 
@@ -265,12 +287,20 @@ V2 envelope сохраняет текущую framing и response correlation, �
 
 ## 8. Retention и восстановление
 
-- Полные завершённые `completed`/`failed` записи хранятся 7 суток от `completedAt`, затем удаляются пакетно. При удалении полного результата остаётся бессрочный компактный tombstone с operationId и признаком истечения срока (без credentials и fingerprint). GET по истёкшему ID даёт `404 operation_unknown`, а POST повторного connect с ним также не создаёт side effect и возвращает `409 operation_unknown`. Клиент создаёт новый ID только для новой логической попытки после подтверждённого срока/нового workflow.
+- Полные завершённые `completed`/`failed` записи хранятся 7 суток от `completedAt`, затем заменяются бессрочным компактным tombstone. Обязательные поля tombstone: `operationId` и `expired: true`; допустимы только несекретные служебные поля формата/создания tombstone. Он не содержит SSID, пароль/PSK, resource snapshot, fingerprint или HMAC key. GET по истёкшему ID даёт `404 operation_unknown`, а POST повторного connect с ним также не создаёт side effect и возвращает `409 operation_unknown`. Клиент создаёт новый ID только для новой логической попытки после подтверждённого срока/нового workflow.
+- Tombstone — компактная таблица только с primary key `operationId` в 16-byte UUID BLOB и флагом `expired=1`, предпочтительно `WITHOUT ROWID`; отдельные индексы не нужны. Уникальный primary key не позволяет повторно принять истёкший ID. Любой запрос с tombstone ID (даже с иным payload) получает `operation_unknown`, потому что fingerprint удалён; side effect не запускается. TTL cleanup к tombstones не применяется: автоматическое удаление позволило бы старому retry выглядеть как новая операция и повторить side effect.
+- Неограниченный рост бессрочных tombstone нельзя одновременно исключить и сохранить бесконечную защиту от повторного использования всех operationId. Поэтому строка минимальна, вторичных индексов нет, а предел задаётся как `MAX_TOMBSTONES = 1_000_000` записей с capacity monitoring. При достижении лимита helper прекращает принимать новые уникальные операции с `ledger_unavailable` и `reason: capacity_reached`, но продолжает status/replay lookup и никогда не удаляет tombstones автоматически. Расширение лимита/архивация допускается только контролируемо с сохранением lookup гарантий.
 - `accepted`, `starting`, `in_progress`, `unknown` и незавершённый rollback автоматически не удаляются. Они удерживают connect lock, пока reconciliation не разрешит операцию или пока не выполнено отдельное операторское recovery решение.
-- При boot helper проверяет integrity/schema ledger до открытия mutation endpoint. Ошибка миграции, повреждение DB или недоступность HMAC key закрывает mutation path fail-closed. Read-only диагностика может оставаться доступной, если безопасна.
+- При boot helper проверяет integrity/schema ledger и versioned keyring до открытия mutation endpoint. Ключ генерируется автоматически только при подтверждённой первичной установке, когда ledger отсутствует. Существующая БД без ключа, повреждённый ключевой файл либо отсутствие требуемой `keyVersion` переводит helper в safe mode: no new connect/rollback side effect и no automatic key regeneration. Read-only status/reconciliation разрешены; после восстановления keyring helper должен reconcile все незавершённые записи до открытия mutations. Reconciliation не повторяет connect/rollback side effect.
 - Для `accepted` можно продолжить только если durable record доказывает, что adapter вызов не начинался. `starting` и `in_progress` всегда сверяются с backend. Нет достоверного ответа — `unknown`.
 - API restart не сбрасывает authoritative operation. На старте API получает текущую запись/active operation от helper; status endpoint перед ответом читает актуальное helper state. Недоступность helper не преобразует last-known in-progress/unknown в failed.
 - Закрытие HTTP или Unix socket не отменяет operation. Отмена не входит в контракт; если будет нужна, это отдельная операция с backend-specific guarantees.
+
+### Factory reset
+
+Factory reset — отдельная контролируемая процедура с явным подтверждением сброса устройства (не обычная cleanup задача, reboot или обслуживание БД). До удаления истории/reset ключей helper блокирует новые mutations, разрешает/reconcile все операции и rollback, не оставляет `accepted/starting/in_progress/unknown`, и проверяет, что сетевое состояние приведено к безопасному исходному состоянию. Если результат или состояние ресурсов неизвестны, reset не очищает данные и требует операторского восстановления.
+
+Только после проверки безопасного исходного состояния и отдельного подтверждения разрешается очистить ledger, tombstones и keyring как единый reset workflow. Процедура должна иметь durable reset phase marker и переживать crash fail-closed: пока reset не завершён, mutation path закрыт и ключ не генерируется заново. По завершении создаётся новый install epoch и новый CSPRNG key; это единственный предусмотренный случай удаления tombstones и создания новой key hierarchy. Очистка SQLite без подтверждения и безопасного network baseline запрещена.
 
 ## 9. Тестовые сценарии
 
@@ -281,23 +311,25 @@ V2 envelope сохраняет текущую framing и response correlation, �
 5. HTTP response loss после helper commit и socket response loss после side effect; повтор и GET восстанавливают прежнее состояние без повторного вызова adapter.
 6. Разрыв до socket send → `helper_unavailable/not_sent`; разрыв после send → `helper_unavailable/unknown`; никакая transport ошибка не пишет `failed`.
 7. Перезапуск helper на каждом cut point: перед adapter call, после durable `starting`, после side effect до result commit, после result commit. Reconciliation либо находит доказанное состояние, либо возвращает `unknown`, не replay-ит side effect.
-8. Status polling timeout оставляет state; поздний status terminal применяет ровно один допустимый переход. `Promise.race` timeout не означает cancellation underlying operation.
-9. Терминальные duplicates после API/helper restart возвращают сохранённый результат; никакой повторной state transition/rollback.
-10. Rollback: valid failed connect, duplicate/parallel POST, successful connect rejection, unknown connect rejection, missing operation, crash во время rollback и status recovery; side effect rollback ровно один.
-11. Ledger/HMAC: same canonical input gives same HMAC; changed field changes fingerprint; raw password absent in DB dump, WAL, logs, status and errors; key unavailable and DB unavailable block side effect.
-12. Retention: completed/failed deleted only after 7 days; pending/unknown never age out automatically; expired ID tombstone cannot silently start a new side effect.
-13. Protocol v1↔v2: exact rejection/`unsupported_version`; no fallback; strict fields and frame limit remain enforced.
-14. HTTP response codes/schema and socket error codes are consistent; credentials, fingerprint and key never appear in JSON output.
+8. Два helper worker/process одновременно пытаются claim-нуть один `accepted`; ровно один CAS меняет состояние на `starting` и вызывает adapter. Crash до claim позволяет безопасно продолжить; crash после durable `starting` никогда не вызывает второй begin.
+9. Status polling timeout оставляет state; поздний status terminal применяет ровно один допустимый переход. `Promise.race` timeout не означает cancellation underlying operation.
+10. Терминальные duplicates после API/helper restart возвращают сохранённый результат; никакой повторной state transition/rollback.
+11. Rollback без resource changes (wrong password) остаётся `not_requested/required:false` и не вызывает adapter; созданный временный профиль с доказанным ownership можно восстановить; активный/используемый чужой или недоказуемый ресурс приводит к запрету side effect и `unknown`.
+12. Rollback: valid failed connect, duplicate/parallel POST, successful connect rejection, unknown connect rejection, missing operation, crash во время rollback и status recovery; side effect rollback ровно один.
+13. Ledger/HMAC: same canonical input gives same HMAC; changed field changes fingerprint; raw password absent in DB dump, WAL, logs, status and errors. Missing/corrupt key with existing DB does not generate a key and blocks connect/rollback; restoring correct key permits reconciliation; versioned rotation retains old verification key until no live row depends on it.
+14. Tombstones: required operationId+expired marker, no SSID/password/fingerprint/key, no TTL deletion, quota blocks new admissions without deleting tombstones; confirmed factory reset clears history only after all operations reconcile and safe network baseline is proven.
+15. Protocol v1↔v2: exact rejection/`unsupported_version`; no fallback; strict fields and frame limit remain enforced.
+16. HTTP response codes/schema and socket error codes are consistent; credentials, fingerprint and key never appear in JSON output.
 
 ## 10. Решения для согласования
 
 Предложенный контракт выше однозначен для реализации как исходный вариант. Эти вопросы требуют продуктового подтверждения до включения реальных операций:
 
 1. Можно ли начинать новую connect после уже `completed` подключения? Здесь выбран fail-closed запрет до отдельного workflow reset; Stage 2 описывает первоначальную настройку, но не повторную смену сети.
-2. Допустима ли заявленная retention/пожизненная блокировка unresolved `unknown` без ручного recovery? Здесь unknown не удаляется и блокирует connect, потому что автоматическая очистка могла бы разрешить опасный повтор.
-3. Какие именно ресурсы и целевое состояние должен восстанавливать rollback на реальном NetworkManager, и как adapter докажет, что повтор действия безопасен? Текущий код не определяет это.
-4. Как provision/backup/rotate HMAC key и как восстановить систему после его потери? Ключ нужен для сравнения повторного payload без хранения пароля.
-5. При старом helper во время обновления нужен ли rolling/mixed-version deployment? Текущий контракт выбирает coordinated v2 upgrade с fail-closed отказом; capability negotiation пока не задан.
+2. Допустима ли пожизненная блокировка unresolved `unknown` без ручного recovery? Контракт фиксирует safe fail-closed поведение; recovery workflow должен быть спроектирован до production deployment.
+3. Какие конкретные NetworkManager объекты/поля составляют safe `resourceChanges` и исходный baseline? Модель владения и запрет недоказуемого rollback заданы; значения зависят от ещё не реализованного adapter.
+4. При старом helper во время обновления нужен ли rolling/mixed-version deployment? Текущий контракт выбирает coordinated v2 upgrade с fail-closed отказом; capability negotiation пока не задан.
+5. Как именно владелец подтверждает factory reset физически/операторски и какой процесс устанавливает новый install epoch? Без этого trigger reset implementation не включать.
 6. Требует ли UI/клиент явного отображения `unknown` и ручного recovery пути? API значение зафиксировано, UX/операторский инструмент пока не определён.
 
 ## Сверка с фактическим кодом и STAGE2_SPEC
@@ -321,7 +353,8 @@ V2 envelope сохраняет текущую framing и response correlation, �
 - Stage 2 spec задаёт socket v1 и ограниченную process-local requestId deduplication (разделы Stage 2.2.1). Wire v2 с обязательным operationId и coordinated upgrade — новая несовместимая версия; старый формат не должен приниматься молча.
 - `STAGE2_SPEC.md` разрешает постоянное состояние без секретов при необходимости в `/var/lib/miroli-device-setup`; SQLite helper ledger и HMAC fingerprint здесь согласуются с запретом хранения секретов, но путь/права/владелец helper требуют уточнения в packaging/systemd (systemd units фактически ещё нет).
 - В исходном ТЗ rollback допустим как gated функция, но его точная семантика безопасности не определена. Запрет rollback после completed/unknown и допуск только при подтверждённом failed — предложение этого контракта, а не существующее поведение.
+- Ожидание `STAGE2_SPEC.md` возвращать AP после неудачи должно выполняться через `resourceChanges`: если попытка реально изменила AP/профиль, recovery допустим только при доказанном ownership и безопасном исходном состоянии; если изменений не было, rollback лишний. Это требует конкретизации при проектировании будущего NetworkManager adapter, но не разрешает unconditional rollback.
+- `STAGE2_SPEC.md` пока не описывает lifecycle HMAC key, бессрочные tombstones, capacity quota или controlled factory reset. Эти правила дополняют исходный контракт ledger и сохраняют запрет на постоянное хранение паролей/PSK.
 
 Проверка выполнена по текущему коду и `STAGE2_SPEC.md`; никаких runtime файлов, зависимостей, SQLite/DB, systemd или настроек ОС не изменено.
-
 
