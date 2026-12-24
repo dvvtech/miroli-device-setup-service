@@ -302,6 +302,27 @@ export async function reconcileStartup({
   restoreOptions = {},
   logger = null,
 } = {}) {
+  // Strict device confirmation FIRST, before any profile mutation: without a
+  // wlan0 Wi-Fi device (deviceType 2) no active connection can be attributed
+  // to the expected interface, so reconciliation is ambiguous and fails
+  // closed — nothing is deleted, promoted or activated. There is no legacy
+  // skip for clients without getDevices(); test doubles must provide it.
+  if (typeof client.getDevices !== "function") {
+    throw new SetupApError("wifi_device_unavailable",
+      "Setup AP reconciliation requires a device list from NetworkManager",
+      { stage: "find-device" });
+  }
+  const devices = await client.getDevices();
+  const device = devices.find((d) => d.interfaceName === interfaceName && d.deviceType === 2);
+  if (!device?.path) {
+    throw new SetupApError("wifi_device_not_found",
+      `Required Wi-Fi device ${interfaceName} (deviceType 2) not found; refusing reconciliation`,
+      { stage: "find-device" });
+  }
+  const devicePath = device.path;
+  const onDevice = (a) => Array.isArray(a?.devices) && a.devices.includes(devicePath);
+  const workingOnDevice = (a) => isWorking(a) && onDevice(a);
+
   const paths = await client.listProfilePaths();
   const temps = [];
   for (const path of paths) {
@@ -312,18 +333,6 @@ export async function reconcileStartup({
   }
   const actives = await client.getActiveConnections();
   const tempPaths = new Set(temps.map((t) => t.path));
-
-  // Device-scoped facts: "working" must be on the expected Wi-Fi device.
-  // Clients without getDevices (minimal test doubles) keep the legacy
-  // behaviour (device check skipped); a present-but-unreadable device list
-  // propagates and fails closed in the caller.
-  let devicePath = null;
-  if (typeof client.getDevices === "function") {
-    const devices = await client.getDevices();
-    devicePath = devices.find((d) => d.interfaceName === interfaceName && d.deviceType === 2)?.path ?? null;
-  }
-  const onDevice = (a) => devicePath === null || (Array.isArray(a?.devices) && a.devices.includes(devicePath));
-  const workingOnDevice = (a) => isWorking(a) && onDevice(a);
 
   const activatedTemp = actives.find((a) => workingOnDevice(a) && tempPaths.has(a.connection));
   if (activatedTemp) {

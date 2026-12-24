@@ -121,7 +121,8 @@ export class NetworkManagerDbusAdapter {
   #retryBlocked = false;
   // Set only when the entry point requires startup reconciliation before the
   // socket opens: tryConnect stays connect_busy until reconcileStartupOnce()
-  // has confirmed a safe state (or latched retryBlocked on ambiguity).
+  // has confirmed a safe state (startup failure keeps it set; a successful
+  // explicit re-check clears only this startup block, never #retryBlocked).
   #startupBlocked = false;
   #startupReconciled = false;
   #inSetupSession = false;
@@ -354,7 +355,9 @@ export class NetworkManagerDbusAdapter {
   /**
    * Startup reconciliation after a Helper restart (F3), run by the entry
    * point BEFORE the Unix socket opens. Never throws: any failure to confirm
-   * a safe NetworkManager state latches #retryBlocked (fail-closed) and is
+   * a safe NetworkManager state sets the startup-only #startupBlocked
+   * (fail-closed, retryable by an explicit successful re-check; the ordinary
+   * F5/F6 #retryBlocked latch is separate and never touched here) and is
    * reported as recovery_failed via get-status; no destructive cleanup is
    * attempted beyond reconcileStartup's own verified-temp deletion, and no
    * artificial connectGeneration is created (generation stays 0, so a
@@ -373,18 +376,23 @@ export class NetworkManagerDbusAdapter {
    * already gone, and never deletes permanent/user profiles.
    */
   async reconcileStartupOnce() {
-    if (this.#startupReconciled && !this.#retryBlocked) {
-      // Already reconciled cleanly: re-running must stay a no-op for outcome
-      // and retry state (the facts were confirmed in this process).
+    // No-op guards (idempotent repeat): a clean successful reconciliation is
+    // never re-run, and an ordinary F5/F6 #retryBlocked latch (set by a real
+    // attempt's recovery_failed) is never cleared or overwritten by startup
+    // reconciliation. Only a *startup* failure (#startupBlocked, #retryBlocked
+    // untouched) may be retried by an explicit later call.
+    if ((this.#startupReconciled && !this.#startupBlocked) || this.#retryBlocked) {
       return { action: "already-reconciled" };
     }
     const failClosed = (error) => {
-      this.#logger?.warn?.("startup reconciliation failed closed; retry blocked",
+      this.#logger?.warn?.("startup reconciliation failed closed; retry blocked until a successful re-check",
         { code: error?.code, stage: error?.stage });
-      this.#retryBlocked = true;
+      // Startup-only block: deliberately NOT #retryBlocked, so a later
+      // successful re-check can release connect (F3-R2) without ever
+      // touching the ordinary attempt latch.
       this.#startupBlocked = true;
+      this.#startupReconciled = false;
       this.#lastConnectOutcome = "recovery_failed";
-      this.#startupReconciled = true;
       return { action: "reconciliation-failed", errorCode: error?.code ?? null };
     };
     try {
@@ -410,8 +418,9 @@ export class NetworkManagerDbusAdapter {
           this.#lastConnectOutcome = "connected";
         } else {
           // Promotion finished without the full contract (temp unverified /
-          // not deleted): fail closed, never claim connected.
-          this.#retryBlocked = true;
+          // not deleted): fail closed at startup level only (#startupBlocked
+          // stays set so an explicit re-check may retry promotion), never
+          // claim connected, and never set the ordinary #retryBlocked latch.
           this.#startupBlocked = true;
           this.#lastConnectOutcome = "recovery_failed";
         }
@@ -423,11 +432,14 @@ export class NetworkManagerDbusAdapter {
         this.#lastConnectOutcome = result.action === "ap-restored" && result.restored !== true
           ? "recovery_failed" : "failed";
         if (this.#lastConnectOutcome === "recovery_failed") {
-          this.#retryBlocked = true;
           this.#startupBlocked = true;
         }
+      } else if (result.action === "idle") {
+        // No outcome claimed by this successful check; clear only a previous
+        // *startup-failure* placeholder outcome (the no-op guard above keeps
+        // a confirmed ordinary outcome from ever reaching this branch).
+        this.#lastConnectOutcome = null;
       }
-      // "idle": no outcome claimed, retry stays allowed.
       this.#logger?.info?.("startup reconciliation complete", { action: result.action });
       return result;
     } catch (error) {

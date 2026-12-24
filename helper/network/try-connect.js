@@ -505,8 +505,25 @@ export class TryConnector {
       const tempNow = await this.#call(ctx, "delete-temp", () => this.#client.getProfileSettings(tempPath));
       let tempDeleted = false;
       if (isOwnTempProfile(tempNow, { expectedUuid: attemptUuid, expectedSsid: ssid })) {
+        // A deleteConnection call that does not throw is not proof of
+        // deletion: confirm by read-back list that this exact temp path is
+        // gone before reporting tempDeleted. A still-present profile or a
+        // failed read-back leaves tempDeleted=false (adapter: fail-closed
+        // recovery_failed, permanent profile kept) — never a blind second
+        // delete and never "connected" on an unverified cleanup. A throwing
+        // deleteConnection keeps the pre-existing propagation path above.
         await this.#call(ctx, "delete-temp", () => this.#client.deleteConnection(tempPath));
-        tempDeleted = true;
+        try {
+          const remaining = await this.#call(ctx, "delete-temp", () => this.#client.listProfilePaths());
+          if (!remaining.map(String).includes(String(tempPath))) {
+            tempDeleted = true;
+          } else {
+            this.#logger?.warn?.("tryConnect: temp profile still present after deletion; not confirmed deleted", { tempPath });
+          }
+        } catch (readbackError) {
+          this.#logger?.warn?.("tryConnect: could not confirm temp deletion by read-back; tempDeleted stays false",
+            { tempPath, code: readbackError?.code });
+        }
       } else {
         this.#logger?.warn?.("tryConnect: temp profile no longer matches attempt; not deleting", { tempPath });
       }

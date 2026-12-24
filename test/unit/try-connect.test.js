@@ -860,6 +860,66 @@ test("F6-K: ordinary confirmed recovery keeps the pre-existing plain failed outc
   await waitForAdapterIdle(adapter);
 });
 
+// --- F3-R3 temp deletion read-back confirmation -------------------------------
+
+test("F3-R3: temp gone from profile list after delete confirms tempDeleted=true", async () => {
+  const client = new FakeNmClient();
+  const connector = makeConnector(client);
+  const result = await connector.run({ ssid: "HomeNet", password: "pw-123456" });
+  assert.equal(result.outcome, "connected");
+  assert.equal(result.tempDeleted, true);
+  assert.ok(client.profiles.has(result.permanentPath), "permanent remains");
+  assert.ok([...client.profiles.values()].some((s) => s.connection.id.startsWith("miroli-permanent-")));
+  assert.ok(![...client.profiles.keys()].includes(
+    client.calls.find((c) => c.m === "add" && c.id.startsWith("miroli-setup-"))?.path));
+});
+
+test("F3-R3: delete without error but temp still present yields tempDeleted=false, permanent kept", async () => {
+  const client = new FakeNmClient();
+  const realDelete = client.deleteConnection.bind(client);
+  client.deleteConnection = async (path) => {
+    const id = String(client.profiles.get(path)?.connection?.id ?? "");
+    // Silent no-op for the step-7 temp delete (after promotion): the call
+    // succeeds but the profile remains in NetworkManager.
+    if (client.permanentCreated && id.startsWith("miroli-setup-")) { client.calls.push({ m: "delete", path }); return; }
+    return realDelete(path);
+  };
+  const connector = makeConnector(client);
+  const result = await connector.run({ ssid: "HomeNet", password: "pw-123456" });
+  assert.equal(result.outcome, "connected");
+  assert.equal(result.tempDeleted, false, "still-present temp is never reported deleted");
+  assert.ok(client.profiles.has(result.permanentPath), "permanent profile preserved");
+  assert.ok([...client.profiles.values()].some((s) => s.connection.id.startsWith("miroli-permanent-")));
+  assert.ok(client.profiles.has("/Settings/91"), "foreign lookalike untouched");
+  assert.ok(client.profiles.has("/Settings/1"), "home profile untouched");
+  assert.equal(client.mutations().filter((c) => c.m === "delete" && c.path === "/Settings/91").length, 0);
+});
+
+test("F3-R3: read-back error after delete never reports connected deletion; permanent kept, adapter recovery_failed", async () => {
+  const client = new FakeNmClient();
+  const realList = client.listProfilePaths.bind(client);
+  client.listProfilePaths = async () => {
+    // Preclean runs before any permanent exists; the step-7 read-back (after
+    // promotion) is the one that fails.
+    if (client.permanentCreated) throw new Error("list-readback-boom");
+    return realList();
+  };
+  let i = 0;
+  const uuids = ["r3-readback-attempt", "r3-readback-perm"];
+  const adapter = new NetworkManagerDbusAdapter({
+    client, enableTryConnect: true,
+    tryConnectOptions: { timeoutMs: 5000, pollIntervalMs: 1, uuidFactory: () => uuids[i++] },
+  });
+  assert.deepEqual(adapter.tryConnect(FOREGROUND), { accepted: true });
+  const result = await adapter.waitForCurrentAttempt();
+  assert.equal(result.outcome, "connected");
+  assert.equal(result.tempDeleted, false, "unconfirmed deletion is not tempDeleted");
+  assert.ok(client.profiles.has(result.permanentPath), "permanent profile preserved on read-back error");
+  const status = await adapter.getStatus();
+  assert.equal(status.connectOutcome, "recovery_failed", "adapter never reports plain connected");
+  assert.throws(() => adapter.tryConnect(FOREGROUND), { code: "connect_busy" });
+});
+
 test("wrapDbusSettings produces a{sa{sv}} Variants with correct signatures", () => {
   const settings = buildConnectionSettings({
     id: "miroli-setup-u1", uuid: "u1", ssid: "HomeNet", password: "pw-123456",
