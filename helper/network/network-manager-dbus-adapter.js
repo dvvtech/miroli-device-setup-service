@@ -1,6 +1,7 @@
 import {
   NmDbusClient, NmDbusUnavailableError,
 } from "./nm-dbus-client.js";
+import { TryConnector } from "./try-connect.js";
 
 const WIFI_DEVICE_TYPE = 2;
 const ACTIVATED = 2;
@@ -59,10 +60,44 @@ export function securityLabel({ wpaFlags = 0, rsnFlags = 0, flags = 0 } = {}) {
 export class NetworkManagerDbusAdapter {
   #client;
   #interfaceName;
+  #connector = null;
+  #currentAttempt = null;
 
-  constructor({ client = new NmDbusClient(), interfaceName = "wlan0" } = {}) {
+  constructor({ client = new NmDbusClient(), interfaceName = "wlan0", enableTryConnect = false, tryConnectOptions = {} } = {}) {
     this.#client = client;
     this.#interfaceName = interfaceName;
+    // Stage 3 code stays inert until explicitly enabled (gate 1B before real
+    // radio use); the wire protocol does not expose tryConnect yet.
+    if (enableTryConnect) {
+      this.#connector = new TryConnector({ client, ...tryConnectOptions });
+    }
+  }
+
+  /**
+   * Start a background connection attempt. Returns immediately once accepted;
+   * a second call while one runs fails with code "connect_busy" (stage 6 maps
+   * it to HTTP 409). Not reachable over the helper wire protocol yet.
+   */
+  tryConnect(credentials) {
+    if (!this.#connector) throw radioDisabled();
+    if (this.#currentAttempt) {
+      const error = new Error("A connection attempt is already in progress");
+      error.code = "connect_busy";
+      throw error;
+    }
+    const attempt = this.#connector.run({ ...credentials, interfaceName: this.#interfaceName });
+    this.#currentAttempt = attempt;
+    const clear = () => { if (this.#currentAttempt === attempt) this.#currentAttempt = null; };
+    attempt.then(clear, clear);
+    // Avoid an unhandled rejection for the fire-and-forget background run;
+    // callers/tests observe the outcome via waitForCurrentAttempt().
+    attempt.catch(() => {});
+    return { accepted: true };
+  }
+
+  /** Internal/testing hook: promise of the running attempt, or null. */
+  waitForCurrentAttempt() {
+    return this.#currentAttempt;
   }
 
   async #wifiDevice() {

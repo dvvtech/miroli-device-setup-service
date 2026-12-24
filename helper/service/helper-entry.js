@@ -14,9 +14,12 @@ const allowedUids = parseIdPolicy(process.env.MIROLI_HELPER_ALLOWED_UIDS, "MIROL
 const allowedGids = parseIdPolicy(process.env.MIROLI_HELPER_ALLOWED_GIDS, "MIROLI_HELPER_ALLOWED_GIDS");
 const stateDir = process.env.MIROLI_HELPER_STATE_DIR;
 if (!stateDir) throw new Error("MIROLI_HELPER_STATE_DIR is required");
-// Stage 2: dbus-next is read-only (status/scan of cached APs); mutations stay mock-gated in HelperService.
+// Stage 2: dbus-next starts read-only (status/scan of cached APs); mutations stay mock-gated in HelperService.
+// Stage 3: tryConnect exists in the adapter but is enabled only with
+// MIROLI_ENABLE_TRY_CONNECT=1 and is not exposed over the wire protocol yet;
+// real radio use additionally requires the separate gate-1B approval.
 const adapter = adapterMode === "dbus-next"
-  ? new NetworkManagerDbusAdapter()
+  ? new NetworkManagerDbusAdapter({ enableTryConnect: process.env.MIROLI_ENABLE_TRY_CONNECT === "1" })
   : createMockAdapter(scenario, Number(process.env.MIROLI_MOCK_DELAY_MS ?? 0));
 const ledger = openOperationLedger({
   stateDir,

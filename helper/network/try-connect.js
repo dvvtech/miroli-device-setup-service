@@ -1,0 +1,212 @@
+import { randomUUID } from "node:crypto";
+import { NmDbusUnavailableError } from "./nm-dbus-client.js";
+
+export const FLAG_TO_DISK = 0x1;
+export const FLAG_IN_MEMORY = 0x2;
+const TEMP_PREFIX = "miroli-setup-";
+const PERMANENT_PREFIX = "miroli-permanent-";
+const ACTIVATED = 2;
+const DEACTIVATED = 4;
+
+export class TryConnectError extends Error {
+  constructor(code, stage, message, details = {}) {
+    super(message);
+    this.name = "TryConnectError";
+    this.code = code;
+    this.stage = stage;
+    Object.assign(this, details);
+  }
+}
+
+function decodeSsid(value) {
+  if (value == null) return "";
+  if (typeof value === "string") return value;
+  if (Buffer.isBuffer(value) || value instanceof Uint8Array) return Buffer.from(value).toString("utf8");
+  if (Array.isArray(value)) return Buffer.from(value.map((n) => Number(n) & 0xff)).toString("utf8");
+  return "";
+}
+
+/**
+ * Triple check that a profile is a Miroli setup temp profile: id suffix equals
+ * connection.uuid, type is wireless; optionally exact attempt UUID and SSID.
+ */
+export function isOwnTempProfile(settings, { expectedUuid = null, expectedSsid = null } = {}) {
+  const con = settings?.connection;
+  if (!con || con.type !== "802-11-wireless") return false;
+  const id = String(con.id ?? "");
+  const uuid = String(con.uuid ?? "");
+  if (!id.startsWith(TEMP_PREFIX) || !uuid || id.slice(TEMP_PREFIX.length) !== uuid) return false;
+  if (expectedUuid && uuid !== expectedUuid) return false;
+  if (expectedSsid != null && decodeSsid(settings?.["802-11-wireless"]?.ssid) !== expectedSsid) return false;
+  return true;
+}
+
+export function buildConnectionSettings({ id, uuid, ssid, password, interfaceName, autoconnect }) {
+  return {
+    connection: {
+      id,
+      uuid,
+      type: "802-11-wireless",
+      autoconnect,
+      "interface-name": interfaceName,
+    },
+    "802-11-wireless": { ssid: Buffer.from(ssid, "utf8"), mode: "infrastructure" },
+    "802-11-wireless-security": { "key-mgmt": "wpa-psk", psk: password },
+    ipv4: { method: "auto" },
+    ipv6: { method: "auto" },
+  };
+}
+
+const defaultSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/**
+ * Stage-3 background connection attempt (approved 7-step promotion contract):
+ * (1) create IN_MEMORY temp  (2) activate temp by path  (3) wait Activated+IPv4
+ * (4) create separate TO_DISK permanent  (5) activate permanent by path
+ * (6) wait Activated+IPv4 for the permanent profile  (7) only then delete temp.
+ * On any failure the permanent candidate (if created) is deleted, but the temp
+ * profile is deliberately NOT deleted here — stage-4 AP recovery removes it as
+ * its first step. The password lives only in the D-Bus calls below (and in
+ * NetworkManager's own root-only keyfiles); it is never logged or returned.
+ */
+export class TryConnector {
+  #client;
+  #timeoutMs;
+  #pollIntervalMs;
+  #sleep;
+  #now;
+  #uuidFactory;
+  #logger;
+
+  constructor({
+    client,
+    timeoutMs = 30_000,
+    pollIntervalMs = 500,
+    sleep = defaultSleep,
+    now = () => Date.now(),
+    uuidFactory = randomUUID,
+    logger = null,
+  } = {}) {
+    if (!client) throw new TypeError("client is required");
+    this.#client = client;
+    this.#timeoutMs = timeoutMs;
+    this.#pollIntervalMs = pollIntervalMs;
+    this.#sleep = sleep;
+    this.#now = now;
+    this.#uuidFactory = uuidFactory;
+    this.#logger = logger;
+  }
+
+  async #waitActivated(activePath, { expectedUuid, expectedConnectionPath, stage, tempPath, permanentPath = null }) {
+    const deadline = this.#now() + this.#timeoutMs;
+    let lastState = null;
+    for (;;) {
+      const active = await this.#client.getActiveConnection(activePath);
+      lastState = active?.state ?? null;
+      const identityMatches = active?.uuid === expectedUuid && active?.connection === expectedConnectionPath;
+      if (identityMatches && lastState === ACTIVATED) {
+        const address = active.ipv4Addresses?.[0]?.address;
+        if (address) return { ipv4Address: address };
+        // Activated without IPv4 yet: keep waiting until the deadline.
+      } else if (identityMatches && lastState === DEACTIVATED) {
+        throw new TryConnectError("connection_failed", stage,
+          "Activation ended in deactivated state (for example a wrong password)",
+          { tempPath, permanentPath });
+      }
+      if (this.#now() >= deadline) {
+        const code = lastState === ACTIVATED ? "ipv4_not_obtained" : "activation_timeout";
+        throw new TryConnectError(code, stage, "Timed out waiting for Activated + IPv4",
+          { tempPath, permanentPath });
+      }
+      await this.#sleep(this.#pollIntervalMs);
+    }
+  }
+
+  async #deleteCandidateQuietly(path) {
+    if (!path) return;
+    try {
+      await this.#client.deleteConnection(path);
+    } catch (error) {
+      this.#logger?.warn?.("tryConnect: failed to delete permanent candidate", { path, code: error?.code });
+    }
+  }
+
+  async run({ ssid, password, interfaceName = "wlan0", attemptUuid = this.#uuidFactory() } = {}) {
+    if (!ssid || !password) {
+      throw new TryConnectError("invalid_request", "validate", "SSID and password are required");
+    }
+    // Pre-clean: remove leftover temp profiles from earlier attempts (triple check only).
+    for (const path of await this.#client.listProfilePaths()) {
+      const settings = await this.#client.getProfileSettings(path);
+      if (isOwnTempProfile(settings)) await this.#client.deleteConnection(path);
+    }
+
+    const devices = await this.#client.getDevices();
+    const device = devices.find((d) => d.interfaceName === interfaceName && d.deviceType === 2)
+      ?? devices.find((d) => d.interfaceName === interfaceName);
+    if (!device) throw new NmDbusUnavailableError(`Wi-Fi device ${interfaceName} not found`);
+
+    // (1) Temporary IN_MEMORY profile for this attempt.
+    const tempSettings = buildConnectionSettings({
+      id: `${TEMP_PREFIX}${attemptUuid}`, uuid: attemptUuid, ssid, password,
+      interfaceName, autoconnect: false,
+    });
+    const { path: tempPath } = await this.#client.addConnection2(tempSettings, FLAG_IN_MEMORY);
+
+    // Re-read and re-verify ownership before touching the radio.
+    const readback = await this.#client.getProfileSettings(tempPath);
+    if (!isOwnTempProfile(readback, { expectedUuid: attemptUuid, expectedSsid: ssid })) {
+      throw new TryConnectError("connection_failed", "verify-temp",
+        "Temporary profile readback did not match the attempt", { tempPath });
+    }
+
+    // (2)+(3) Activate temp by its object path; wait for Activated + IPv4.
+    const tempActivePath = await this.#client.activateConnection(tempPath, device.path);
+    const tempWait = await this.#waitActivated(tempActivePath, {
+      expectedUuid: attemptUuid, expectedConnectionPath: tempPath, stage: "activate-temp", tempPath,
+    });
+
+    // (4) Separate permanent TO_DISK profile with the same settings (new UUID).
+    const permanentUuid = this.#uuidFactory();
+    const permanentSettings = buildConnectionSettings({
+      id: `${PERMANENT_PREFIX}${permanentUuid}`, uuid: permanentUuid, ssid, password,
+      interfaceName, autoconnect: true,
+    });
+    let permanentPath = null;
+    try {
+      ({ path: permanentPath } = await this.#client.addConnection2(permanentSettings, FLAG_TO_DISK));
+      // (5)+(6) Activate permanent by its path; wait for ITS Activated + IPv4.
+      const permanentActivePath = await this.#client.activateConnection(permanentPath, device.path);
+      const permanentWait = await this.#waitActivated(permanentActivePath, {
+        expectedUuid: permanentUuid, expectedConnectionPath: permanentPath,
+        stage: "activate-permanent", tempPath, permanentPath,
+      });
+      // (7) Only now — permanent confirmed working — delete the temp profile,
+      // after re-verifying it still passes the triple check + exact attempt match.
+      const tempNow = await this.#client.getProfileSettings(tempPath);
+      let tempDeleted = false;
+      if (isOwnTempProfile(tempNow, { expectedUuid: attemptUuid, expectedSsid: ssid })) {
+        await this.#client.deleteConnection(tempPath);
+        tempDeleted = true;
+      } else {
+        this.#logger?.warn?.("tryConnect: temp profile no longer matches attempt; not deleting", { tempPath });
+      }
+      return {
+        outcome: "connected",
+        attemptUuid,
+        permanentUuid,
+        permanentPath,
+        ipv4Address: permanentWait.ipv4Address ?? tempWait.ipv4Address ?? null,
+        tempDeleted,
+      };
+    } catch (error) {
+      // Promotion failed: remove the permanent candidate, keep the temp for
+      // stage-4 AP recovery (never delete it here).
+      await this.#deleteCandidateQuietly(permanentPath);
+      if (error instanceof TryConnectError) throw error;
+      throw new TryConnectError(error?.code ?? "connection_failed",
+        permanentPath ? "activate-permanent" : "create-permanent",
+        "Promotion to a permanent profile failed", { tempPath, permanentPath, cause: error });
+    }
+  }
+}

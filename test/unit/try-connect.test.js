@@ -1,0 +1,228 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { Variant } from "dbus-next";
+import {
+  TryConnector, TryConnectError, buildConnectionSettings, isOwnTempProfile,
+  FLAG_IN_MEMORY, FLAG_TO_DISK,
+} from "../../helper/network/try-connect.js";
+import { NetworkManagerDbusAdapter } from "../../helper/network/network-manager-dbus-adapter.js";
+import { wrapDbusSettings } from "../../helper/network/nm-dbus-client.js";
+
+const OLD_UUID = "11111111-1111-4111-8111-111111111111";
+const FOREIGN_UUID_IN_ID = "22222222-2222-4222-8222-222222222222";
+const HOME_UUID = "33333333-3333-4333-8333-333333333333";
+
+function settingsFor({ id, uuid, ssid = "HomeNet", type = "802-11-wireless" }) {
+  return {
+    connection: { id, uuid, type, autoconnect: false },
+    "802-11-wireless": { ssid: Buffer.from(ssid, "utf8"), mode: "infrastructure" },
+    "802-11-wireless-security": { "key-mgmt": "wpa-psk" },
+  };
+}
+
+class FakeNmClient {
+  constructor({ tempBehavior = "ok", permanentBehavior = "ok", throwOnPermanentCreate = false, holdActivation = false } = {}) {
+    this.calls = [];
+    this.profiles = new Map([
+      ["/Settings/90", settingsFor({ id: `miroli-setup-${OLD_UUID}`, uuid: OLD_UUID, ssid: "OldNet" })],
+      // Lookalike: id suffix != connection.uuid, so the triple check must refuse it.
+      ["/Settings/91", settingsFor({ id: `miroli-setup-${FOREIGN_UUID_IN_ID}`, uuid: HOME_UUID, ssid: "HomeNet" })],
+      ["/Settings/1", { connection: { id: "netplan-home", uuid: HOME_UUID, type: "802-11-wireless" }, "802-11-wireless": { ssid: Buffer.from("HomeNet") } }],
+    ]);
+    this.tempBehavior = tempBehavior;
+    this.permanentBehavior = permanentBehavior;
+    this.throwOnPermanentCreate = throwOnPermanentCreate;
+    this.holdActivation = holdActivation;
+    this.releaseActivation = null;
+    this.nextPath = 100;
+    this.nextActive = 50;
+    this.actives = new Map();
+    this.pollCounts = new Map();
+  }
+  mutations() { return this.calls.filter((c) => ["add", "activate", "delete"].includes(c.m)); }
+  async listProfilePaths() { this.calls.push({ m: "list" }); return [...this.profiles.keys()]; }
+  async getProfileSettings(path) { this.calls.push({ m: "settings", path }); return this.profiles.get(path); }
+  async deleteConnection(path) { this.calls.push({ m: "delete", path }); this.profiles.delete(path); }
+  async getDevices() {
+    this.calls.push({ m: "devices" });
+    return [{ path: "/Devices/3", interfaceName: "wlan0", deviceType: 2, state: 100, mode: 2 }];
+  }
+  async addConnection2(settings, flags) {
+    const isPermanent = settings.connection.id.startsWith("miroli-permanent-");
+    if (isPermanent && this.throwOnPermanentCreate) throw new Error("create-permanent-boom");
+    const path = `/Settings/${this.nextPath++}`;
+    this.calls.push({ m: "add", path, flags, id: settings.connection.id, uuid: settings.connection.uuid, autoconnect: settings.connection.autoconnect });
+    this.profiles.set(path, settings);
+    return { path, result: {} };
+  }
+  async activateConnection(connPath) {
+    this.calls.push({ m: "activate", path: connPath });
+    this.activateCount = (this.activateCount ?? 0) + 1;
+    if (this.holdActivation && this.activateCount === 1) {
+      await new Promise((resolve) => { this.releaseActivation = resolve; });
+    }
+    const settings = this.profiles.get(connPath);
+    const isPermanent = settings.connection.id.startsWith("miroli-permanent-");
+    const path = `/ActiveConnection/${this.nextActive++}`;
+    this.actives.set(path, {
+      connection: connPath, uuid: settings.connection.uuid,
+      behavior: isPermanent ? this.permanentBehavior : this.tempBehavior,
+    });
+    return path;
+  }
+  async getActiveConnection(path) {
+    const rec = this.actives.get(path);
+    const n = (this.pollCounts.get(path) ?? 0) + 1;
+    this.pollCounts.set(path, n);
+    const base = { path, connection: rec.connection, uuid: rec.uuid, devices: ["/Devices/3"] };
+    if (rec.behavior === "wrong-password") return { ...base, state: 4, ipv4Addresses: [] };
+    if (rec.behavior === "no-ipv4") return { ...base, state: 2, ipv4Addresses: [] };
+    if (rec.behavior === "timeout") return { ...base, state: 1, ipv4Addresses: [] };
+    if (n < 2) return { ...base, state: 1, ipv4Addresses: [] };
+    return { ...base, state: 2, ipv4Addresses: [{ address: "192.168.1.50", prefix: 24 }] };
+  }
+}
+
+function makeConnector(client, uuids = ["attempt-uuid-1", "perm-uuid-1"]) {
+  let i = 0;
+  return new TryConnector({
+    client, timeoutMs: 60, pollIntervalMs: 1,
+    uuidFactory: () => uuids[i++] ?? `uuid-${i}`,
+  });
+}
+
+test("happy path: exact 7-step order, temp deleted only last, foreign profiles untouched", async () => {
+  const client = new FakeNmClient();
+  const result = await makeConnector(client).run({ ssid: "HomeNet", password: "secret-home-pw" });
+
+  assert.equal(result.outcome, "connected");
+  assert.equal(result.attemptUuid, "attempt-uuid-1");
+  assert.equal(result.permanentUuid, "perm-uuid-1");
+  assert.equal(result.ipv4Address, "192.168.1.50");
+  assert.equal(result.tempDeleted, true);
+
+  const muts = client.mutations();
+  assert.deepEqual(muts.map((c) => c.m), ["delete", "add", "activate", "add", "activate", "delete"]);
+  // Pre-clean deletes only the old temp; the lookalike and the real home profile survive.
+  assert.equal(muts[0].path, "/Settings/90");
+  const deletedPaths = muts.filter((c) => c.m === "delete").map((c) => c.path);
+  assert.ok(!deletedPaths.includes("/Settings/91"), "foreign lookalike must never be deleted");
+  assert.ok(!deletedPaths.includes("/Settings/1"), "existing home profile must never be deleted");
+  // Temp creation parameters.
+  assert.equal(muts[1].flags, FLAG_IN_MEMORY);
+  assert.equal(muts[1].id, "miroli-setup-attempt-uuid-1");
+  assert.equal(muts[1].autoconnect, false);
+  // Permanent creation: separate profile, new UUID, autoconnect on.
+  assert.equal(muts[3].flags, FLAG_TO_DISK);
+  assert.equal(muts[3].uuid, "perm-uuid-1");
+  assert.equal(muts[3].autoconnect, true);
+  // Temp deletion is the very last mutation, after permanent activation.
+  assert.equal(muts.at(-1).m, "delete");
+  assert.equal(deletedPaths.at(-1), muts[1].path, "last delete targets the temp profile created first");
+  assert.ok(client.profiles.has("/Settings/91"));
+  assert.ok(client.profiles.has("/Settings/1"));
+});
+
+test("wrong password: temp activation deactivates, no permanent created, temp kept for AP recovery", async () => {
+  const client = new FakeNmClient({ tempBehavior: "wrong-password" });
+  await assert.rejects(
+    makeConnector(client).run({ ssid: "HomeNet", password: "wrong-pw-123" }),
+    (e) => e instanceof TryConnectError && e.stage === "activate-temp" && e.code === "connection_failed",
+  );
+  const muts = client.mutations();
+  assert.equal(muts.filter((c) => c.m === "add").length, 1, "only the temp profile was created");
+  assert.deepEqual(muts.filter((c) => c.m === "delete").map((c) => c.path), ["/Settings/90"]);
+});
+
+test("no IPv4 after activation: ipv4_not_obtained, temp kept, no permanent", async () => {
+  const client = new FakeNmClient({ tempBehavior: "no-ipv4" });
+  await assert.rejects(
+    makeConnector(client).run({ ssid: "HomeNet", password: "secret-home-pw" }),
+    (e) => e.code === "ipv4_not_obtained" && e.stage === "activate-temp",
+  );
+  assert.equal(client.mutations().filter((c) => c.m === "add").length, 1);
+  assert.deepEqual(client.mutations().filter((c) => c.m === "delete").map((c) => c.path), ["/Settings/90"]);
+});
+
+test("activation timeout: activation_timeout, temp kept", async () => {
+  const client = new FakeNmClient({ tempBehavior: "timeout" });
+  await assert.rejects(
+    makeConnector(client).run({ ssid: "HomeNet", password: "secret-home-pw" }),
+    (e) => e.code === "activation_timeout",
+  );
+  assert.deepEqual(client.mutations().filter((c) => c.m === "delete").map((c) => c.path), ["/Settings/90"]);
+});
+
+test("permanent activation fails: candidate deleted, temp NOT deleted", async () => {
+  const client = new FakeNmClient({ permanentBehavior: "wrong-password" });
+  await assert.rejects(
+    makeConnector(client).run({ ssid: "HomeNet", password: "secret-home-pw" }),
+    (e) => e.stage === "activate-permanent" && Boolean(e.permanentPath) && Boolean(e.tempPath),
+  );
+  const deleted = client.mutations().filter((c) => c.m === "delete").map((c) => c.path);
+  assert.equal(deleted[0], "/Settings/90"); // pre-clean only
+  assert.equal(deleted.length, 2); // + permanent candidate cleanup
+  assert.notEqual(deleted[1], deleted[0]);
+  assert.ok(client.profiles.has(deleted[1]) === false, "candidate removed from NM");
+  // Temp profile still exists (stage-4 AP recovery will delete it first).
+  const remainingIds = [...client.profiles.values()].map((s) => s.connection.id);
+  assert.ok(remainingIds.includes("miroli-setup-attempt-uuid-1"), "temp kept for AP recovery");
+  assert.ok(!remainingIds.some((id) => id.startsWith("miroli-permanent-")), "candidate gone");
+});
+
+test("permanent creation throws: wrapped stage create-permanent, temp kept", async () => {
+  const client = new FakeNmClient({ throwOnPermanentCreate: true });
+  await assert.rejects(
+    makeConnector(client).run({ ssid: "HomeNet", password: "secret-home-pw" }),
+    (e) => e instanceof TryConnectError && e.stage === "create-permanent",
+  );
+  const remainingIds = [...client.profiles.values()].map((s) => s.connection.id);
+  assert.ok(remainingIds.includes("miroli-setup-attempt-uuid-1"));
+});
+
+test("isOwnTempProfile triple check incl. lookalike and SSID mismatch", () => {
+  const good = settingsFor({ id: `miroli-setup-${OLD_UUID}`, uuid: OLD_UUID });
+  assert.equal(isOwnTempProfile(good), true);
+  assert.equal(isOwnTempProfile(good, { expectedUuid: OLD_UUID, expectedSsid: "HomeNet" }), true);
+  assert.equal(isOwnTempProfile(settingsFor({ id: `miroli-setup-${OLD_UUID}`, uuid: HOME_UUID })), false);
+  assert.equal(isOwnTempProfile(settingsFor({ id: `x-${OLD_UUID}`, uuid: OLD_UUID })), false);
+  assert.equal(isOwnTempProfile({ ...good, connection: { ...good.connection, type: "802-3-ethernet" } }), false);
+  assert.equal(isOwnTempProfile(good, { expectedUuid: "other" }), false);
+  assert.equal(isOwnTempProfile(good, { expectedSsid: "OtherNet" }), false);
+});
+
+test("adapter tryConnect: disabled by default, mutex gives connect_busy, then completes", async () => {
+  const disabled = new NetworkManagerDbusAdapter({ client: new FakeNmClient() });
+  assert.throws(() => disabled.tryConnect({ ssid: "HomeNet", password: "pw" }), { code: "radio_mutations_disabled" });
+
+  const client = new FakeNmClient({ holdActivation: true });
+  let i = 0;
+  const uuids = ["attempt-uuid-9", "perm-uuid-9"];
+  const adapter = new NetworkManagerDbusAdapter({
+    client, enableTryConnect: true,
+    tryConnectOptions: { timeoutMs: 5000, pollIntervalMs: 1, uuidFactory: () => uuids[i++] },
+  });
+  assert.deepEqual(adapter.tryConnect({ ssid: "HomeNet", password: "pw-123456" }), { accepted: true });
+  assert.throws(() => adapter.tryConnect({ ssid: "HomeNet", password: "pw-123456" }), { code: "connect_busy" });
+  const done = adapter.waitForCurrentAttempt();
+  for (let n = 0; n < 1000 && !client.releaseActivation; n += 1) await new Promise((r) => setTimeout(r, 1));
+  assert.ok(client.releaseActivation, "first activation should be held by the fake");
+  client.releaseActivation();
+  const outcome = await done;
+  assert.equal(outcome.outcome, "connected");
+  assert.equal(adapter.waitForCurrentAttempt(), null);
+});
+
+test("wrapDbusSettings produces a{sa{sv}} Variants with correct signatures", () => {
+  const settings = buildConnectionSettings({
+    id: "miroli-setup-u1", uuid: "u1", ssid: "HomeNet", password: "pw-123456",
+    interfaceName: "wlan0", autoconnect: false,
+  });
+  const wrapped = wrapDbusSettings(settings, Variant);
+  assert.equal(wrapped.connection.id.signature, "s");
+  assert.equal(wrapped.connection.autoconnect.signature, "b");
+  assert.equal(wrapped.connection.autoconnect.value, false);
+  assert.equal(wrapped["802-11-wireless"].ssid.signature, "ay");
+  assert.equal(Buffer.from(wrapped["802-11-wireless"].ssid.value).toString(), "HomeNet");
+  assert.equal(wrapped["802-11-wireless-security"].psk.signature, "s");
+});

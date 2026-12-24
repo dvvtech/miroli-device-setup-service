@@ -44,11 +44,29 @@ export function unwrapDbusValue(value) {
   return value;
 }
 
+/** Wrap plain settings into the dbus-next `a{sa{sv}}` shape (leaf -> Variant). */
+export function wrapDbusSettings(settings, Variant) {
+  const wrapLeaf = (value) => {
+    if (Buffer.isBuffer(value) || value instanceof Uint8Array) return new Variant("ay", Buffer.from(value));
+    if (typeof value === "boolean") return new Variant("b", value);
+    if (typeof value === "number") return new Variant("u", value);
+    return new Variant("s", String(value));
+  };
+  const out = {};
+  for (const [section, values] of Object.entries(settings)) {
+    out[section] = {};
+    for (const [key, value] of Object.entries(values)) out[section][key] = wrapLeaf(value);
+  }
+  return out;
+}
+
 /**
- * Read-only NetworkManager client over the system bus (dbus-next).
- * Only read methods are called: GetDevices, ListConnections, GetSettings,
- * Properties.Get/GetAll, GetAccessPoints (cached list; never RequestScan).
- * Mutations belong to later migration stages and are not implemented here.
+ * NetworkManager client over the system bus (dbus-next).
+ * Reads: GetDevices, ListConnections, GetSettings, Properties.Get/GetAll,
+ * GetAccessPoints (cached list; never RequestScan).
+ * Stage-3 mutations (only via TryConnector): AddConnection2, Delete,
+ * ActivateConnection. Callers gate enablement; this client stays read-only
+ * unless those methods are invoked explicitly.
  */
 export class NmDbusClient {
   #busFactory;
@@ -150,33 +168,39 @@ export class NmDbusClient {
     });
   }
 
+  async #readActive(path) {
+    const all = await this.#getAll(path, IFACE_ACTIVE);
+    let ipv4Addresses = [];
+    if (all.Ip4Config && all.Ip4Config !== "/") {
+      const ip4 = await this.#getAll(all.Ip4Config, IFACE_IP4);
+      ipv4Addresses = (ip4.AddressData ?? []).map((entry) => ({
+        address: entry.address ?? null,
+        prefix: entry.prefix ?? null,
+      }));
+    }
+    return {
+      path: String(path),
+      connection: all.Connection ?? null,
+      uuid: all.Uuid ?? null,
+      id: all.Id ?? null,
+      state: all.State ?? null,
+      devices: all.Devices ?? [],
+      ipv4Addresses,
+    };
+  }
+
   async getActiveConnections() {
     return this.#guarded("active connection list", async () => {
-    const nmProps = await this.#interface(NM_PATH, PROPS);
-    const paths = unwrapDbusValue(await nmProps.Get(IFACE_NM, "ActiveConnections")) ?? [];
-    const actives = [];
-    for (const path of paths) {
-      const all = await this.#getAll(path, IFACE_ACTIVE);
-      let ipv4Addresses = [];
-      if (all.Ip4Config && all.Ip4Config !== "/") {
-        const ip4 = await this.#getAll(all.Ip4Config, IFACE_IP4);
-        ipv4Addresses = (ip4.AddressData ?? []).map((entry) => ({
-          address: entry.address ?? null,
-          prefix: entry.prefix ?? null,
-        }));
-      }
-      actives.push({
-        path: String(path),
-        connection: all.Connection ?? null,
-        uuid: all.Uuid ?? null,
-        id: all.Id ?? null,
-        state: all.State ?? null,
-        devices: all.Devices ?? [],
-        ipv4Addresses,
-      });
-    }
-    return actives;
+      const nmProps = await this.#interface(NM_PATH, PROPS);
+      const paths = unwrapDbusValue(await nmProps.Get(IFACE_NM, "ActiveConnections")) ?? [];
+      const actives = [];
+      for (const path of paths) actives.push(await this.#readActive(path));
+      return actives;
     });
+  }
+
+  async getActiveConnection(path) {
+    return this.#guarded("active connection read", async () => this.#readActive(path));
   }
 
   async getAccessPointPaths(devicePath) {
@@ -198,6 +222,33 @@ export class NmDbusClient {
       wpaFlags: all.WpaFlags ?? 0,
       rsnFlags: all.RsnFlags ?? 0,
     };
+    });
+  }
+
+  // --- stage-3 mutations (invoked only by TryConnector) --------------------
+
+  async addConnection2(settings, flags) {
+    return this.#guarded("profile creation", async () => {
+      const { Variant } = require("dbus-next");
+      const settingsIface = await this.#interface(SETTINGS_PATH, IFACE_SETTINGS);
+      const [path, result] = await settingsIface.AddConnection2(
+        wrapDbusSettings(settings, Variant), Number(flags) >>> 0, {},
+      );
+      return { path: String(path), result: unwrapDbusValue(result) ?? {} };
+    });
+  }
+
+  async deleteConnection(path) {
+    return this.#guarded("profile deletion", async () => {
+      const conn = await this.#interface(path, IFACE_CONN);
+      await conn.Delete();
+    });
+  }
+
+  async activateConnection(connectionPath, devicePath) {
+    return this.#guarded("connection activation", async () => {
+      const nm = await this.#interface(NM_PATH, IFACE_NM);
+      return String(await nm.ActivateConnection(String(connectionPath), String(devicePath), "/"));
     });
   }
 }
