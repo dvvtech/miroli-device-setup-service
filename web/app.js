@@ -52,6 +52,7 @@ function displayError(error) {
     network_not_found: "Сеть больше не видна. Обновите список и выберите её снова.",
     ipv4_not_obtained: "Зеркало подключилось к сети, но не получило IP-адрес. Проверьте роутер.",
     connection_failed: "Не удалось подключиться. Точка настройки восстановлена.",
+    connect_busy: "Подключение уже выполняется. Дождитесь его завершения и попробуйте снова.",
     radio_mutations_disabled: "Подключение к реальной Wi-Fi сети пока выключено в тестовом режиме.",
     session_required: "Сессия истекла. Обновите страницу.",
     invalid_session: "Не удалось начать защищённую сессию. Обновите страницу.",
@@ -121,8 +122,10 @@ connectButton.addEventListener("click", async () => {
       method: "POST",
       body: JSON.stringify({ ssid: networkSelect.value, password: passwordInput.value }),
     });
+    // 202 means the helper accepted the attempt; the password field is
+    // cleared only now, never on a failed submission (e.g. 409 busy).
     passwordInput.value = "";
-    showMessage(`Попытка началась (${result.operationId}).`, "success");
+    showMessage("Попытка подключения началась. Эта страница может отключиться; при неудаче переподключитесь к точке настройки и повторите попытку.", "success");
   } catch (error) {
     showMessage(displayError(error), "error");
   } finally {

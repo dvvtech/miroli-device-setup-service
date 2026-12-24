@@ -20,8 +20,6 @@ function spawnHelper(socketPath, scenario = "success", extraEnv = {}) {
     env: {
       ...process.env,
       MIROLI_HELPER_SOCKET: socketPath,
-      MIROLI_HELPER_STATE_DIR: path.join(path.dirname(socketPath), "state"),
-      MIROLI_INITIAL_PROVISIONING: "1",
       MIROLI_MOCK_SCENARIO: scenario,
       MIROLI_HELPER_ALLOWED_UIDS: String(process.getuid()),
       MIROLI_HELPER_ALLOWED_GIDS: String(process.getgid()),
@@ -104,10 +102,21 @@ test("main Node Unix server rejects a client with a different real UID", { skip:
   assert.equal(exitCode, 0, stderr);
 });
 
-test("helper returns normalized mock errors and never enables rollback by default", { skip: !onLinux }, async (t) => {
+test("helper returns normalized mock errors and accepts try-connect over the wire", { skip: !onLinux }, async (t) => {
   const { client } = await startHelper(t, "scan-error");
   await assert.rejects(client.scanWifi(), { code: "scan_failed" });
-  await assert.rejects(client.rollback("123e4567-e89b-42d3-a456-426614174000"), { code: "radio_mutations_disabled" });
+  assert.deepEqual(await client.tryConnect({ ssid: "Example-Home", password: "synthetic-test-secret" }), { accepted: true });
+});
+
+test("helper try-connect propagates connect_busy and releases the mutex", { skip: !onLinux }, async (t) => {
+  const { client } = await startHelper(t, "success", { MIROLI_MOCK_CONNECT_DELAY_MS: "120" });
+  assert.deepEqual(await client.tryConnect({ ssid: "Example-Home", password: "synthetic-test-secret" }), { accepted: true });
+  await assert.rejects(
+    client.tryConnect({ ssid: "Example-Home", password: "synthetic-test-secret" }),
+    { code: "connect_busy" },
+  );
+  await delay(180);
+  assert.deepEqual(await client.tryConnect({ ssid: "Example-Home", password: "synthetic-test-secret" }), { accepted: true });
 });
 
 test("malformed client is closed without affecting a healthy client", { skip: !onLinux }, async (t) => {
@@ -163,5 +172,5 @@ test("client maps absent socket to helper_unavailable", async (t) => {
   const directory = await mkdtemp(path.join(os.tmpdir(), "miroli-absent-"));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const client = new UnixSocketClient({ path: path.join(directory, "absent.sock"), connectAttempts: 1 });
-  await assert.rejects(client.request("get-status", {}, { deviceEpoch: "123e4567-e89b-42d3-a456-426614174000" }), { code: "helper_unavailable" });
+  await assert.rejects(client.request("get-status", {}, { deviceEpoch: null }), { code: "helper_unavailable" });
 });

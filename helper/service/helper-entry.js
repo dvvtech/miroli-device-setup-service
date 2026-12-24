@@ -1,6 +1,5 @@
 import { MockNetworkManagerAdapter, MOCK_SCENARIOS } from "../../src/network/mock-network-manager-adapter.js";
 import { NetworkManagerDbusAdapter } from "../network/network-manager-dbus-adapter.js";
-import { openOperationLedger } from "../ledger/operation-ledger.js";
 import { HelperService } from "./helper-service.js";
 import { UnixSocketServer } from "./unix-socket-server.js";
 
@@ -12,11 +11,11 @@ if (!["mock", "dbus-next"].includes(adapterMode)) throw new Error("Unsupported M
 if (adapterMode === "mock" && !MOCK_SCENARIOS.includes(scenario)) throw new Error("Unsupported mock scenario");
 const allowedUids = parseIdPolicy(process.env.MIROLI_HELPER_ALLOWED_UIDS, "MIROLI_HELPER_ALLOWED_UIDS");
 const allowedGids = parseIdPolicy(process.env.MIROLI_HELPER_ALLOWED_GIDS, "MIROLI_HELPER_ALLOWED_GIDS");
-const stateDir = process.env.MIROLI_HELPER_STATE_DIR;
-if (!stateDir) throw new Error("MIROLI_HELPER_STATE_DIR is required");
-// Stage 2: dbus-next starts read-only (status/scan of cached APs); mutations stay mock-gated in HelperService.
-// Stage 3: tryConnect exists in the adapter but is enabled only with
-// MIROLI_ENABLE_TRY_CONNECT=1 and is not exposed over the wire protocol yet;
+// No SQLite Operation Ledger and no helper state directory: connection
+// attempts live only in this process (background tryConnect) and in
+// NetworkManager's own profiles. Diagnostics go to stdout/stderr (journal).
+// Stage 3: tryConnect is exposed over the wire protocol, but for the real
+// D-Bus adapter it stays disabled unless MIROLI_ENABLE_TRY_CONNECT=1;
 // real radio use additionally requires the separate gate-1B approval.
 const tryConnectEnabled = process.env.MIROLI_ENABLE_TRY_CONNECT === "1";
 const adapter = adapterMode === "dbus-next"
@@ -30,26 +29,24 @@ const adapter = adapterMode === "dbus-next"
       },
       logger: console,
     })
-  : createMockAdapter(scenario, Number(process.env.MIROLI_MOCK_DELAY_MS ?? 0));
-const ledger = openOperationLedger({
-  stateDir,
-  adapter,
-  initialProvisioning: process.env.MIROLI_INITIAL_PROVISIONING === "1",
-});
-const service = new HelperService({
-  adapter,
-  ledger,
-  allowMockRollbackForTests: process.env.MIROLI_ALLOW_MOCK_ROLLBACK === "1",
-});
+  : createMockAdapter(
+      scenario,
+      Number(process.env.MIROLI_MOCK_DELAY_MS ?? 0),
+      Number(process.env.MIROLI_MOCK_CONNECT_DELAY_MS ?? 0),
+    );
+const service = new HelperService({ adapter, logger: console });
 // Startup reconciliation and NetworkManager-restart watching are deferred to
 // a separate task; only per-attempt AP recovery (inside the adapter) is wired.
 const server = await new UnixSocketServer({ path: socketPath, service, allowedUids, allowedGids }).listen();
-const shutdown = async () => { await server.close(); try { ledger.close(); } catch { /* already closed */ } process.exit(0); };
+const shutdown = async () => { await server.close(); process.exit(0); };
 process.once("SIGINT", shutdown);
 process.once("SIGTERM", shutdown);
 
-function createMockAdapter(selectedScenario, delayMs) {
-  const adapter = new MockNetworkManagerAdapter({ scenario: selectedScenario });
+function createMockAdapter(selectedScenario, delayMs, connectDelayMs = 0) {
+  const adapter = new MockNetworkManagerAdapter({
+    scenario: selectedScenario,
+    connectDelayMs: Number.isFinite(connectDelayMs) && connectDelayMs > 0 ? connectDelayMs : 0,
+  });
   if (Number.isFinite(delayMs) && delayMs > 0) {
     const getStatus = adapter.getStatus.bind(adapter);
     adapter.getStatus = async () => {

@@ -11,7 +11,8 @@ import {
 test("helper protocol serializes and parses allowlisted requests", () => {
   const frame = serializeHelperMessage({ version: 1, id: "scan-1", operation: "scan-wifi" });
   assert.deepEqual(parseHelperFrame(frame), { version: 1, id: "scan-1", operation: "scan-wifi", payload: {} });
-  assert.ok(allowedHelperOperations().includes("begin-connect"));
+  assert.ok(allowedHelperOperations().includes("try-connect"));
+  assert.equal(allowedHelperOperations().includes("begin-connect"), false);
 });
 
 test("helper protocol rejects unknown operations and unsupported fields", () => {
@@ -30,12 +31,12 @@ test("helper protocol validates credential requests without exposing them in res
   const request = parseHelperFrame(serializeHelperMessage({
     version: 1,
     id: "connect-1",
-    operation: "begin-connect",
+    operation: "try-connect",
     payload: { ssid: "Example-Home", password },
   }));
   assert.equal(request.payload.password, password);
   assert.throws(() => serializeHelperResponse({ id: "connect-1", result: { password } }), { code: "secret_in_response" });
-  const safe = serializeHelperResponse({ id: "connect-1", result: { operationId: "op-1", state: "connecting" } });
+  const safe = serializeHelperResponse({ id: "connect-1", result: { accepted: true } });
   assert.equal(safe.toString("utf8").includes(password), false);
 });
 

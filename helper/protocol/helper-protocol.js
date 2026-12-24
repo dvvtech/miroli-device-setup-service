@@ -9,9 +9,7 @@ const ALLOWED_OPERATIONS = new Set([
   "get-status",
   "scan-wifi",
   "ensure-setup-profile",
-  "begin-connect",
-  "operation-status",
-  "rollback",
+  "try-connect",
 ]);
 
 const SAFE_ERROR_CODES = new Set([
@@ -22,6 +20,7 @@ const SAFE_ERROR_CODES = new Set([
   "wrong_password",
   "ipv4_not_obtained",
   "connection_failed",
+  "connect_busy",
   "operation_not_found",
   "operation_in_progress",
   "radio_mutations_disabled",
@@ -100,9 +99,7 @@ function validatePayload(operation, payload) {
     "get-status": [],
     "scan-wifi": [],
     "ensure-setup-profile": ["ssid", "security"],
-    "begin-connect": ["ssid", "password"],
-    "operation-status": ["operationId"],
-    rollback: ["operationId"],
+    "try-connect": ["ssid", "password"],
   }[operation];
 
   if (Object.keys(payload).some((key) => !allowedFields.includes(key))) {
@@ -115,12 +112,8 @@ function validatePayload(operation, payload) {
       if (!["WPA2", "WPA3"].includes(payload.security)) {
         throw new Error("unsupported security mode");
       }
-    } else if (operation === "begin-connect") {
+    } else if (operation === "try-connect") {
       validateWifiCredentials(payload);
-    } else if (operation === "operation-status" || operation === "rollback") {
-      if (typeof payload.operationId !== "string" || !/^[a-zA-Z0-9-]{1,64}$/u.test(payload.operationId)) {
-        throw new Error("invalid operation id");
-      }
     }
   } catch {
     throw new HelperProtocolError("invalid_request", "Helper payload validation failed");
@@ -180,8 +173,10 @@ export function parseHelperRequest(payload) {
   }
   if (raw.operation === "get-identity") {
     if (raw.deviceEpoch !== null) throw new HelperProtocolError("invalid_device_epoch", "get-identity requires a null deviceEpoch");
-  } else if (!UUID_RE.test(raw.deviceEpoch ?? "")) {
-    throw new HelperProtocolError("invalid_device_epoch", "deviceEpoch must be a UUID");
+  } else if (raw.deviceEpoch !== null && !UUID_RE.test(raw.deviceEpoch ?? "")) {
+    // No durable device epoch exists without the ledger; null is the norm,
+    // a UUID is still accepted for wire compatibility but never verified.
+    throw new HelperProtocolError("invalid_device_epoch", "deviceEpoch must be a UUID or null");
   }
   if (!raw.payload || typeof raw.payload !== "object" || Array.isArray(raw.payload)) {
     throw new HelperProtocolError("invalid_request", "Helper payload must be an object");
@@ -202,9 +197,7 @@ function validateV2Payload(operation, payload) {
     "get-status": [],
     "scan-wifi": [],
     "ensure-setup-profile": ["ssid", "security"],
-    "begin-connect": ["operationId", "ssid", "password"],
-    "operation-status": ["operationId"],
-    rollback: ["operationId"],
+    "try-connect": ["ssid", "password"],
   }[operation];
   if (!allowedFields || Object.keys(payload).some((key) => !allowedFields.includes(key))) {
     throw new HelperProtocolError("invalid_request", "Helper payload contains unsupported fields");
@@ -213,11 +206,8 @@ function validateV2Payload(operation, payload) {
     if (operation === "ensure-setup-profile") {
       validateSsid(payload.ssid);
       if (!["WPA2", "WPA3"].includes(payload.security)) throw new Error("unsupported security mode");
-    } else if (operation === "begin-connect") {
+    } else if (operation === "try-connect") {
       validateWifiCredentials({ ssid: payload.ssid, password: payload.password });
-      if (!UUID_V4_RE.test(payload.operationId ?? "")) throw new Error("invalid operation id");
-    } else if (operation === "operation-status" || operation === "rollback") {
-      if (!UUID_V4_RE.test(payload.operationId ?? "")) throw new Error("invalid operation id");
     }
   } catch {
     throw new HelperProtocolError("invalid_request", "Helper payload validation failed");

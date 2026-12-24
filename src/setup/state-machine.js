@@ -3,9 +3,12 @@ const TRANSITIONS = Object.freeze({
   SETUP_STARTING: new Set(["SETUP_READY", "RECOVERY", "NORMAL"]),
   SETUP_READY: new Set(["CONNECT_REQUESTED", "NORMAL", "RECOVERY"]),
   CONNECT_REQUESTED: new Set(["CONNECTING", "SETUP_READY", "RECOVERY"]),
-  CONNECTING: new Set(["CONNECTED", "RECOVERY"]),
-  CONNECTED: new Set(["NORMAL", "SETUP_STARTING"]),
-  RECOVERY: new Set(["SETUP_STARTING", "SETUP_READY", "NORMAL"]),
+  // CONNECTING/CONNECTED/RECOVERY may start a fresh attempt: the helper
+  // owns the in-flight attempt and reports busy until it settles, so the
+  // API state machine must not wedge after a background attempt ends.
+  CONNECTING: new Set(["CONNECTED", "RECOVERY", "CONNECT_REQUESTED"]),
+  CONNECTED: new Set(["NORMAL", "SETUP_STARTING", "CONNECT_REQUESTED"]),
+  RECOVERY: new Set(["SETUP_STARTING", "SETUP_READY", "NORMAL", "CONNECT_REQUESTED"]),
 });
 
 export class SetupStateTransitionError extends Error {

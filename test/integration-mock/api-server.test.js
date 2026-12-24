@@ -6,8 +6,9 @@ import { NetworkManagerAdapter } from "../../src/network/network-manager-adapter
 import { SetupSessionManager } from "../../src/setup/session-manager.js";
 import { SetupStateMachine } from "../../src/setup/state-machine.js";
 import { SetupServerConfigurationError } from "../../src/server/api-server.js";
+import { RequestRateLimiter } from "../../src/server/request-rate-limiter.js";
 
-async function createRunningServer({ listenerGate = true, setupMode = true, initialState, radioGate = false, allowMockConnectForTests = false, allowMockRollbackForTests = false, operationTrackerOptions = {}, adapter = new MockNetworkManagerAdapter(), logger = null } = {}) {
+async function createRunningServer({ listenerGate = true, setupMode = true, initialState, radioGate = false, allowMockConnectForTests = false, adapter = new MockNetworkManagerAdapter(), logger = null, rateLimiter = undefined } = {}) {
   const stateMachine = new SetupStateMachine({ initialState: initialState ?? (setupMode ? "SETUP_READY" : "NORMAL") });
   const instance = createSetupServer({
     adapter,
@@ -17,8 +18,7 @@ async function createRunningServer({ listenerGate = true, setupMode = true, init
     setupMode,
     radioGate,
     allowMockConnectForTests,
-    allowMockRollbackForTests,
-    operationTrackerOptions,
+    ...(rateLimiter ? { rateLimiter } : {}),
     host: "192.168.4.1",
     loopbackTestHost: "127.0.0.1",
     allowedHosts: ["127.0.0.1", "localhost"],
@@ -41,6 +41,14 @@ async function authenticate(baseUrl) {
   return { token: bootstrap.token, cookie, sessionResponse };
 }
 
+function postConnect(baseUrl, cookie, body) {
+  return fetch(`${baseUrl}/api/v1/wifi/connect`, {
+    method: "POST",
+    headers: { cookie, "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+}
+
 test("listener stays closed without explicit gate and setup mode", async () => {
   const instance = createSetupServer({
     adapter: new MockNetworkManagerAdapter(),
@@ -49,19 +57,6 @@ test("listener stays closed without explicit gate and setup mode", async () => {
   });
   await assert.rejects(instance.startListener(), { code: "listener_gate_closed" });
   assert.equal(instance.listening, false);
-});
-
-test("mock rollback permission rejects non-mock adapters", () => {
-  assert.throws(() => createSetupServer({
-    adapter: new NetworkManagerAdapter(),
-    sessions: new SetupSessionManager(),
-    stateMachine: new SetupStateMachine(),
-    allowMockRollbackForTests: true,
-  }), (error) => {
-    assert.ok(error instanceof SetupServerConfigurationError);
-    assert.equal(error.code, "invalid_server_configuration");
-    return true;
-  });
 });
 
 test("mock connect permission rejects non-mock adapters", () => {
@@ -121,7 +116,6 @@ test("repeated bootstrap GET rotates the token; retry after a lost session respo
     body: JSON.stringify({ token: second.token }),
   });
   assert.equal(firstSessionPost.status, 201);
-  // Simulate that the client lost the POST response and its session cookie.
   const repeatedPost = await fetch(`${baseUrl}/api/v1/session`, {
     method: "POST",
     headers: { "content-type": "application/json" },
@@ -161,11 +155,7 @@ test("connect stays behind the disabled radio gate and leaks no test password", 
   const { cookie } = await authenticate(baseUrl);
   const password = "synthetic-test-secret";
 
-  const response = await fetch(`${baseUrl}/api/v1/wifi/connect`, {
-    method: "POST",
-    headers: { cookie, "content-type": "application/json" },
-    body: JSON.stringify({ ssid: "Example-Home", password }),
-  });
+  const response = await postConnect(baseUrl, cookie, { ssid: "Example-Home", password });
   assert.equal(response.status, 423);
   const body = await response.text();
   assert.match(body, /radio_mutations_disabled/u);
@@ -173,135 +163,117 @@ test("connect stays behind the disabled radio gate and leaks no test password", 
   assert.equal(logs.join(" ").includes(password), false);
 });
 
-test("POST connect starts tracking independently and completes successfully with IPv4", async (t) => {
-  const adapter = new MockNetworkManagerAdapter({ scenario: "success" });
-  const { instance, stateMachine, baseUrl } = await createRunningServer({
-    adapter,
-    allowMockConnectForTests: true,
-    operationTrackerOptions: { pollIntervalMs: 5, timeoutMs: 500, maxPolls: 20 },
-  });
+test("POST connect returns 202 Accepted immediately without an operation id", async (t) => {
+  const adapter = new MockNetworkManagerAdapter({ scenario: "success", connectDelayMs: 60 });
+  const { instance, stateMachine, baseUrl } = await createRunningServer({ adapter, allowMockConnectForTests: true });
   t.after(() => instance.stopListener());
   const { cookie } = await authenticate(baseUrl);
+  const password = "synthetic-test-secret";
 
-  const response = await fetch(`${baseUrl}/api/v1/wifi/connect`, {
-    method: "POST",
-    headers: { cookie, "content-type": "application/json" },
-    body: JSON.stringify({ ssid: "Example-Home", password: "synthetic-test-secret" }),
-  });
+  const response = await postConnect(baseUrl, cookie, { ssid: "Example-Home", password });
   assert.equal(response.status, 202);
+  const bodyText = await response.text();
+  assert.deepEqual(JSON.parse(bodyText), { accepted: true });
+  assert.equal(bodyText.includes(password), false);
   assert.equal(stateMachine.state, "CONNECTING");
-  const { operationId } = await response.json();
+  assert.equal(adapter.tryConnectCount, 1);
 
-  await adapter.completeOperation(operationId);
-  await adapter.completeOperation(operationId);
-  const result = await instance.waitForOperationTracking(operationId);
-  assert.equal(result.state, "connected");
-  assert.match(result.ipv4Address, /^192\.0\.2\./u);
-  assert.equal(stateMachine.state, "CONNECTED");
-
-  const readsAfterCompletion = adapter.operationStatusReadCount;
-  const repeatedNotification = await instance.processOperationCompletion(operationId);
-  assert.equal(repeatedNotification.alreadyProcessed, true);
-  assert.equal(adapter.operationStatusReadCount, readsAfterCompletion);
-  assert.equal(stateMachine.state, "CONNECTED");
+  const outcome = await adapter.waitForCurrentAttempt();
+  assert.equal(outcome.outcome, "connected");
+  assert.equal(adapter.waitForCurrentAttempt(), null, "mutex released after completion");
 });
 
-test("mock connection failures and missing IPv4 enter RECOVERY", async (t) => {
-  for (const [scenario, expectedError] of [
-    ["wrong-password", "wrong_password"],
-    ["network-unavailable", "network_not_found"],
-    ["ipv4-missing", "ipv4_not_obtained"],
+test("second connect while one runs returns 409 and starts no extra attempt", async (t) => {
+  const adapter = new MockNetworkManagerAdapter({ scenario: "success", connectDelayMs: 80 });
+  const { instance, baseUrl } = await createRunningServer({ adapter, allowMockConnectForTests: true });
+  t.after(() => instance.stopListener());
+  const { cookie } = await authenticate(baseUrl);
+
+  const first = await postConnect(baseUrl, cookie, { ssid: "Example-Home", password: "synthetic-test-secret" });
+  assert.equal(first.status, 202);
+  const second = await postConnect(baseUrl, cookie, { ssid: "Example-Home", password: "synthetic-test-secret" });
+  assert.equal(second.status, 409);
+  assert.deepEqual(await second.json(), { error: "connect_busy" });
+  assert.equal(adapter.tryConnectCount, 1, "busy attempt must not reach the adapter again");
+
+  await adapter.waitForCurrentAttempt();
+  const third = await postConnect(baseUrl, cookie, { ssid: "Example-Home", password: "synthetic-test-secret" });
+  assert.equal(third.status, 202, "a new attempt is possible after the previous one settles");
+  assert.equal(adapter.tryConnectCount, 2);
+  await adapter.waitForCurrentAttempt();
+});
+
+test("invalid credentials return 400 and never reach the adapter", async (t) => {
+  const adapter = new MockNetworkManagerAdapter();
+  const rateLimiter = new RequestRateLimiter({
+    limits: {
+      bootstrap: { count: 60, windowMs: 60_000 },
+      session: { count: 60, windowMs: 60_000 },
+      scan: { count: 60, windowMs: 60_000 },
+      connect: { count: 60, windowMs: 60_000 },
+      operation: { count: 60, windowMs: 60_000 },
+      rollback: { count: 60, windowMs: 60_000 },
+    },
+  });
+  const { instance, baseUrl } = await createRunningServer({ adapter, allowMockConnectForTests: true, rateLimiter });
+  t.after(() => instance.stopListener());
+  const { cookie } = await authenticate(baseUrl);
+
+  for (const body of [
+    { ssid: "Example-Home", password: "short" },
+    { ssid: "", password: "synthetic-test-secret" },
+    { ssid: "Example-Home" },
+    { password: "synthetic-test-secret" },
+    { ssid: "Example-Home", password: "synthetic-test-secret", extra: true },
   ]) {
-    const adapter = new MockNetworkManagerAdapter({ scenario });
-    const { instance, stateMachine, baseUrl } = await createRunningServer({
-      adapter,
-      allowMockConnectForTests: true,
-      operationTrackerOptions: { pollIntervalMs: 5, timeoutMs: 500, maxPolls: 20 },
-    });
-    const { cookie } = await authenticate(baseUrl);
-    const response = await fetch(`${baseUrl}/api/v1/wifi/connect`, {
-      method: "POST",
-      headers: { cookie, "content-type": "application/json" },
-      body: JSON.stringify({ ssid: "Example-Home", password: "synthetic-test-secret" }),
-    });
-    assert.equal(response.status, 202, scenario);
-    const { operationId } = await response.json();
-    await adapter.completeOperation(operationId);
-    const result = await instance.waitForOperationTracking(operationId);
-    assert.equal(result.error, expectedError, scenario);
-    assert.equal(stateMachine.state, "RECOVERY", scenario);
-    assert.equal(adapter.rollbackCount, 0, scenario);
-    await instance.stopListener();
+    const response = await postConnect(baseUrl, cookie, body);
+    assert.equal(response.status, 400, JSON.stringify(Object.keys(body)));
+    assert.equal((await response.text()).includes("synthetic-test-secret"), false);
   }
+  assert.equal(adapter.tryConnectCount, 0);
 });
 
-test("GET operation status does not run the completion handler", async (t) => {
-  const adapter = new MockNetworkManagerAdapter({ scenario: "success" });
-  const { instance, stateMachine, baseUrl } = await createRunningServer({
-    adapter,
-    allowMockConnectForTests: true,
-    operationTrackerOptions: { pollIntervalMs: 25, timeoutMs: 500, maxPolls: 20 },
-  });
+test("unavailable helper returns 503 without leaking credentials", async (t) => {
+  const adapter = new MockNetworkManagerAdapter();
+  adapter.tryConnect = () => {
+    throw Object.assign(new Error("Helper is unavailable"), { code: "helper_unavailable" });
+  };
+  const { instance, baseUrl } = await createRunningServer({ adapter, allowMockConnectForTests: true });
   t.after(() => instance.stopListener());
   const { cookie } = await authenticate(baseUrl);
-  const connect = await fetch(`${baseUrl}/api/v1/wifi/connect`, {
-    method: "POST",
-    headers: { cookie, "content-type": "application/json" },
-    body: JSON.stringify({ ssid: "Example-Home", password: "synthetic-test-secret" }),
-  });
-  const { operationId } = await connect.json();
-  assert.equal(stateMachine.state, "CONNECTING");
+  const password = "synthetic-test-secret";
 
-  const status = await fetch(`${baseUrl}/api/v1/operations/${operationId}`, { headers: { cookie } });
-  assert.equal((await status.json()).state, "connecting");
-  assert.equal(stateMachine.state, "CONNECTING");
-  assert.equal(adapter.rollbackCount, 0);
-
-  await adapter.completeOperation(operationId);
-  assert.equal((await instance.waitForOperationTracking(operationId)).state, "connected");
+  const response = await postConnect(baseUrl, cookie, { ssid: "Example-Home", password });
+  assert.equal(response.status, 503);
+  const body = await response.text();
+  assert.equal(JSON.parse(body).error, "helper_unavailable");
+  assert.equal(body.includes(password), false);
 });
 
-test("bounded operation tracking times out into RECOVERY", async (t) => {
-  const adapter = new MockNetworkManagerAdapter({ scenario: "success" });
-  const { instance, stateMachine, baseUrl } = await createRunningServer({
-    adapter,
-    allowMockConnectForTests: true,
-    operationTrackerOptions: { pollIntervalMs: 5, timeoutMs: 200, statusCallTimeoutMs: 25, maxPolls: 3 },
-  });
-  t.after(() => instance.stopListener());
-  const { cookie } = await authenticate(baseUrl);
-  const response = await fetch(`${baseUrl}/api/v1/wifi/connect`, {
-    method: "POST",
-    headers: { cookie, "content-type": "application/json" },
-    body: JSON.stringify({ ssid: "Example-Home", password: "synthetic-test-secret" }),
-  });
-  const { operationId } = await response.json();
-  const result = await instance.waitForOperationTracking(operationId);
-  assert.equal(result.error, "operation_timeout");
-  assert.equal(stateMachine.state, "RECOVERY");
-  assert.equal(adapter.operationStatusReadCount, 3);
-
-  const status = await fetch(`${baseUrl}/api/v1/operations/${operationId}`, { headers: { cookie } });
-  assert.equal(status.status, 200);
-  const publicStatus = await status.json();
-  assert.equal(publicStatus.error, "operation_timeout");
-  assert.equal(publicStatus.state, "failed");
-  assert.equal(stateMachine.state, "RECOVERY");
-});
-
-test("NetworkManager error while starting a mock connection enters RECOVERY", async (t) => {
+test("NetworkManager unavailability at acceptance returns 503", async (t) => {
   const adapter = new MockNetworkManagerAdapter({ scenario: "network-manager-unavailable" });
   const { instance, stateMachine, baseUrl } = await createRunningServer({ adapter, allowMockConnectForTests: true });
   t.after(() => instance.stopListener());
   const { cookie } = await authenticate(baseUrl);
-  const response = await fetch(`${baseUrl}/api/v1/wifi/connect`, {
-    method: "POST",
-    headers: { cookie, "content-type": "application/json" },
-    body: JSON.stringify({ ssid: "Example-Home", password: "synthetic-test-secret" }),
-  });
+
+  const response = await postConnect(baseUrl, cookie, { ssid: "Example-Home", password: "synthetic-test-secret" });
   assert.equal(response.status, 503);
   assert.equal((await response.json()).error, "network_manager_unavailable");
   assert.equal(stateMachine.state, "RECOVERY");
+});
+
+test("there is no operation polling or rollback endpoint", async (t) => {
+  const { instance, baseUrl } = await createRunningServer({ allowMockConnectForTests: true });
+  t.after(() => instance.stopListener());
+  const { cookie } = await authenticate(baseUrl);
+
+  const status = await fetch(`${baseUrl}/api/v1/operations/some-operation`, { headers: { cookie } });
+  assert.equal(status.status, 404);
+  const rollback = await fetch(`${baseUrl}/api/v1/operations/some-operation/rollback`, {
+    method: "POST",
+    headers: { cookie },
+  });
+  assert.equal(rollback.status, 404);
 });
 
 test("listener stops when setup mode is disabled", async (t) => {
@@ -309,49 +281,4 @@ test("listener stops when setup mode is disabled", async (t) => {
   t.after(() => instance.stopListener());
   instance.setSetupMode(false);
   await assert.rejects(fetch(`${baseUrl}/`));
-});
-
-test("GET operation status never triggers rollback, even for a failed operation", async (t) => {
-  const adapter = new MockNetworkManagerAdapter({ scenario: "wrong-password" });
-  const { operationId } = await adapter.beginConnect({ ssid: "Example-Home", password: "synthetic-test-secret" });
-  await adapter.completeOperation(operationId);
-  const { instance, stateMachine, baseUrl } = await createRunningServer({ adapter, initialState: "CONNECTING" });
-  t.after(() => instance.stopListener());
-  const { cookie } = await authenticate(baseUrl);
-
-  for (let poll = 0; poll < 2; poll += 1) {
-    const response = await fetch(`${baseUrl}/api/v1/operations/${operationId}`, { headers: { cookie } });
-    assert.equal(response.status, 200);
-    const operation = await response.json();
-    assert.equal(operation.state, "failed");
-    assert.equal(operation.error, "wrong_password");
-  }
-  assert.equal(adapter.rollbackCount, 0);
-  assert.equal(stateMachine.state, "CONNECTING");
-});
-
-test("rollback is a separate POST behind a closed live gate and explicit mock-test gate", async (t) => {
-  const adapter = new MockNetworkManagerAdapter({ scenario: "connect-error-rollback" });
-  const { operationId } = await adapter.beginConnect({ ssid: "Example-Home", password: "synthetic-test-secret" });
-  const closed = await createRunningServer({ adapter });
-  t.after(() => closed.instance.stopListener());
-  const { cookie } = await authenticate(closed.baseUrl);
-
-  const denied = await fetch(`${closed.baseUrl}/api/v1/operations/${operationId}/rollback`, {
-    method: "POST",
-    headers: { cookie },
-  });
-  assert.equal(denied.status, 423);
-  assert.equal(adapter.rollbackCount, 0);
-
-  await closed.instance.stopListener();
-  const mockEnabled = await createRunningServer({ adapter, allowMockRollbackForTests: true });
-  t.after(() => mockEnabled.instance.stopListener());
-  const mockSession = await authenticate(mockEnabled.baseUrl);
-  const allowed = await fetch(`${mockEnabled.baseUrl}/api/v1/operations/${operationId}/rollback`, {
-    method: "POST",
-    headers: { cookie: mockSession.cookie },
-  });
-  assert.equal(allowed.status, 202);
-  assert.equal(adapter.rollbackCount, 1);
 });

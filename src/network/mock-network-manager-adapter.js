@@ -22,13 +22,63 @@ export class MockNetworkManagerAdapter extends NetworkManagerAdapter {
   #operations = new Map();
   #rollbackCount = 0;
   #operationStatusReadCount = 0;
+  #currentAttempt = null;
+  #connectDelayMs;
+  #tryConnectCount = 0;
 
-  constructor({ scenario = "success" } = {}) {
+  constructor({ scenario = "success", connectDelayMs = 0 } = {}) {
     super();
     if (!MOCK_SCENARIOS.includes(scenario)) {
       throw new TypeError("Unknown mock scenario");
     }
     this.#scenario = scenario;
+    this.#connectDelayMs = connectDelayMs;
+  }
+
+  get tryConnectCount() {
+    return this.#tryConnectCount;
+  }
+
+  /** Internal/testing hook: promise of the running background attempt, or null. */
+  waitForCurrentAttempt() {
+    return this.#currentAttempt;
+  }
+
+  /**
+   * Background attempt with the same contract as the D-Bus adapter:
+   * returns {accepted:true} immediately, a concurrent call fails with
+   * "connect_busy", and the mutex is released when the attempt settles.
+   * The outcome follows the configured scenario.
+   */
+  tryConnect() {
+    if (this.#scenario === "network-manager-unavailable") {
+      throw new MockNetworkError("network_manager_unavailable");
+    }
+    if (this.#currentAttempt) {
+      const error = new Error("A connection attempt is already in progress");
+      error.code = "connect_busy";
+      throw error;
+    }
+    this.#tryConnectCount += 1;
+    const scenario = this.#scenario;
+    const delayMs = this.#connectDelayMs;
+    const attempt = (async () => {
+      if (delayMs > 0) await new Promise((resolve) => setTimeout(resolve, delayMs));
+      const failureByScenario = {
+        "scan-error": "network_manager_unavailable",
+        "wrong-password": "wrong_password",
+        "network-unavailable": "network_not_found",
+        "connect-error-rollback": "connection_failed",
+      };
+      if (failureByScenario[scenario]) throw new MockNetworkError(failureByScenario[scenario]);
+      if (scenario === "ipv4-missing") throw new MockNetworkError("ipv4_not_obtained");
+      return { outcome: "connected", ipv4Address: "192.0.2.25" };
+    })();
+    this.#currentAttempt = attempt;
+    const clear = () => { if (this.#currentAttempt === attempt) this.#currentAttempt = null; };
+    attempt.then(clear, clear);
+    attempt.catch(() => {});
+    return { accepted: true };
   }
 
   setScenario(scenario) {

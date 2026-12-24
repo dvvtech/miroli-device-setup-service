@@ -79,7 +79,7 @@ export class NetworkManagerDbusAdapter {
     this.#setupAp = setupAp;
     this.#logger = logger;
     // Stage 3/4 code stays inert until explicitly enabled (gate 1B before real
-    // radio use); the wire protocol does not expose tryConnect yet.
+    // radio use); when enabled, tryConnect is exposed over the wire protocol.
     if (enableTryConnect) {
       this.#connector = new TryConnector({ client, logger, ...tryConnectOptions });
     }
@@ -128,8 +128,8 @@ export class NetworkManagerDbusAdapter {
 
   /**
    * Start a background connection attempt. Returns immediately once accepted;
-   * a second call while one runs fails with code "connect_busy" (stage 6 maps
-   * it to HTTP 409). Not reachable over the helper wire protocol yet.
+   * a second call while one runs fails with code "connect_busy" (the HTTP API
+   * maps it to 409). Exposed over the helper wire protocol as "try-connect".
    */
   tryConnect(credentials) {
     if (!this.#connector) throw radioDisabled();

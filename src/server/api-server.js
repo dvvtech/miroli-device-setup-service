@@ -3,8 +3,6 @@ import { readFile } from "node:fs/promises";
 import { HelperProtocolError } from "../../helper/protocol/helper-protocol.js";
 import { MockNetworkError, MockNetworkManagerAdapter } from "../network/mock-network-manager-adapter.js";
 import { SetupStateTransitionError } from "../setup/state-machine.js";
-import { OperationCompletionHandler } from "../setup/operation-completion-handler.js";
-import { OperationTracker } from "../setup/operation-tracker.js";
 import { validateWifiCredentials } from "../setup/wifi-credentials.js";
 import { ListenerBindingPolicy } from "./listener-binding.js";
 import { RequestRateLimiter } from "./request-rate-limiter.js";
@@ -22,6 +20,7 @@ const SAFE_ERRORS = new Set([
   "wrong_password",
   "ipv4_not_obtained",
   "connection_failed",
+  "connect_busy",
   "operation_not_found",
   "operation_in_progress",
   "helper_unavailable",
@@ -42,7 +41,6 @@ export function createSetupServer({
   setupMode = false,
   radioGate = false,
   allowMockConnectForTests = false,
-  allowMockRollbackForTests = false,
   host = "192.168.4.1",
   port = 80,
   loopbackTestHost = null,
@@ -50,20 +48,17 @@ export function createSetupServer({
   now = () => Date.now(),
   logger = null,
   rateLimiter = new RequestRateLimiter({ now }),
-  operationTrackerOptions = {},
 } = {}) {
   if (!adapter || !sessions || !stateMachine) {
     throw new TypeError("adapter, sessions and stateMachine are required");
   }
-  if ((allowMockConnectForTests || allowMockRollbackForTests) && !(adapter instanceof MockNetworkManagerAdapter)) {
+  if (allowMockConnectForTests && !(adapter instanceof MockNetworkManagerAdapter)) {
     throw new SetupServerConfigurationError("Mock mutation permissions require MockNetworkManagerAdapter");
   }
 
   let gate = listenerGate;
   let setupEnabled = setupMode;
   const bindingPolicy = new ListenerBindingPolicy({ apAddress: host, loopbackTestHost });
-  const completionHandler = new OperationCompletionHandler({ adapter, stateMachine });
-  const operationTracker = new OperationTracker({ ...operationTrackerOptions, adapter, completionHandler, now });
   const server = createServer((request, response) => {
     void handleRequest(request, response).catch(() => {
       request.resume();
@@ -181,50 +176,25 @@ export function createSetupServer({
       }
 
       try {
-        stateMachine.transition("CONNECT_REQUESTED");
-        const operation = await adapter.beginConnect(credentials);
-        stateMachine.transition("CONNECTING");
-        void operationTracker.start(operation.operationId).catch(() => {});
-        sendJson(response, 202, { operationId: operation.operationId, state: "connecting" });
+        // The helper accepts the attempt and continues it in the background;
+        // this request never waits for the connection outcome and there is
+        // no operation id or polling endpoint to observe it afterwards.
+        await adapter.tryConnect(credentials);
+        transitionIfAllowed(stateMachine, "CONNECT_REQUESTED");
+        transitionIfAllowed(stateMachine, "CONNECTING");
+        sendJson(response, 202, { accepted: true });
       } catch (error) {
-        transitionIfAllowed(stateMachine, "RECOVERY");
-        sendSafeError(response, 503, normalizeError(error));
+        const code = normalizeError(error);
+        if (code === "connect_busy") {
+          sendJson(response, 409, { error: "connect_busy" });
+        } else if (code === "radio_mutations_disabled") {
+          sendJson(response, 423, { error: "radio_mutations_disabled" });
+        } else {
+          transitionIfAllowed(stateMachine, "RECOVERY");
+          sendSafeError(response, 503, code);
+        }
       } finally {
         credentials = null;
-      }
-      return;
-    }
-
-    const operationMatch = url.pathname.match(/^\/api\/v1\/operations\/([a-zA-Z0-9-]{1,64})$/u);
-    if (operationMatch && request.method === "GET") {
-      if (!rateLimiter.allow("operation", request.socket.remoteAddress)) {
-        return sendJson(response, 429, { error: "rate_limited" });
-      }
-      try {
-        const operation = operationTracker.getCompletedResult(operationMatch[1])
-          ?? await adapter.getOperationStatus(operationMatch[1]);
-        sendJson(response, 200, safeOperation(operation));
-      } catch (error) {
-        sendSafeError(response, 404, normalizeError(error));
-      }
-      return;
-    }
-
-    const rollbackMatch = url.pathname.match(/^\/api\/v1\/operations\/([a-zA-Z0-9-]{1,64})\/rollback$/u);
-    if (rollbackMatch && request.method === "POST") {
-      if (!rateLimiter.allow("rollback", request.socket.remoteAddress)) {
-        return sendJson(response, 429, { error: "rate_limited" });
-      }
-      if (!radioGate && !allowMockRollbackForTests) {
-        request.resume();
-        sendJson(response, 423, { error: "radio_mutations_disabled" });
-        return;
-      }
-      try {
-        const result = await adapter.rollback(rollbackMatch[1]);
-        sendJson(response, 202, { operationId: rollbackMatch[1], rollback: result.restored ? "complete" : "requested" });
-      } catch (error) {
-        sendSafeError(response, 503, normalizeError(error));
       }
       return;
     }
@@ -249,12 +219,6 @@ export function createSetupServer({
     server,
     get listening() {
       return server.listening;
-    },
-    processOperationCompletion(operationId) {
-      return completionHandler.process(operationId);
-    },
-    waitForOperationTracking(operationId) {
-      return operationTracker.waitFor(operationId);
     },
     setSetupMode(value) {
       setupEnabled = Boolean(value);
@@ -384,15 +348,6 @@ function safeNetwork(network) {
     ssid,
     signal: Number.isFinite(network?.signal) ? Math.max(0, Math.min(100, network.signal)) : 0,
     security: ["Open", "WEP", "WPA1-PSK", "WPA2", "WPA2-PSK", "WPA3", "WPA3-SAE", "WPA2/WPA3", "WPA-Enterprise"].includes(network?.security) ? network.security : "Unknown",
-  };
-}
-
-function safeOperation(operation) {
-  return {
-    operationId: operation.id ?? operation.operationId,
-    state: operation.state,
-    ...(operation.ipv4Address ? { ipv4Address: operation.ipv4Address } : {}),
-    ...(operation.error ? { error: SAFE_ERRORS.has(operation.error) ? operation.error : "operation_failed" } : {}),
   };
 }
 

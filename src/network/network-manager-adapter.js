@@ -11,6 +11,10 @@ export class NetworkManagerAdapter {
     throw new Error("ensureSetupProfile() is not implemented");
   }
 
+  async tryConnect() {
+    throw new Error("tryConnect() is not implemented");
+  }
+
   async beginConnect() {
     throw new Error("beginConnect() is not implemented");
   }

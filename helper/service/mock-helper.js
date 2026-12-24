@@ -25,14 +25,8 @@ export class MockHelper {
         case "ensure-setup-profile":
           result = await this.adapter.ensureSetupProfile(request.payload);
           break;
-        case "begin-connect":
-          result = await this.adapter.beginConnect(request.payload);
-          break;
-        case "operation-status":
-          result = await this.adapter.getOperationStatus(request.payload.operationId);
-          break;
-        case "rollback":
-          result = await this.adapter.rollback(request.payload.operationId);
+        case "try-connect":
+          result = await this.adapter.tryConnect(request.payload);
           break;
         default:
           return serializeHelperResponse({ id: request.id, error: "unknown_operation" });
