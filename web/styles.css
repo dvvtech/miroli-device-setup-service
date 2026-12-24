@@ -77,6 +77,9 @@ button:disabled { cursor: not-allowed; opacity: .55; }
 .message { min-height: 1.5em; margin: 13px 0 0; font-size: .92rem; line-height: 1.45; }
 .message[data-kind="error"] { color: #a32132; }
 .message[data-kind="success"] { color: #17683a; }
+.message[data-kind="ambiguous"] { color: #7a4a00; }
+.open-app-link { display: flex; align-items: center; justify-content: center; text-decoration: none; }
+.open-app-link[hidden] { display: none; }
 .handoff { margin: 14px 0 0; padding: 12px 13px; border-radius: 11px; background: #f2f6fb; color: #465769; font-size: .84rem; line-height: 1.5; }
 footer { margin: 17px 0 0; color: var(--muted); text-align: center; font-size: .8rem; }
 

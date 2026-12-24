@@ -5,10 +5,14 @@ const refreshButton = document.querySelector("#refresh");
 const togglePasswordButton = document.querySelector("#toggle-password");
 const connectButton = document.querySelector("#connect");
 const messageElement = document.querySelector("#message");
+const openAppLink = document.querySelector("#open-app");
 
 let sessionReady = false;
 let busy = false;
 let connectWatchActive = false;
+// Terminal latch for the ambiguous outcome: once set, the watcher is done
+// for good and no further connect POST may be started from this page.
+let connectOutcomeUnknown = false;
 let selectedNetworkSsid = "";
 let selectedNetworkSecurity = "";
 let networkItems = [];
@@ -51,9 +55,9 @@ function selectNetwork(ssid, security = "") {
     item.dataset.selected = selected ? "true" : "false";
     item.setAttribute("aria-pressed", String(selected));
   }
-  // While a connection attempt is being watched the UI stays locked; only
-  // the watcher releases busy (on AP recovery) before navigating away.
-  setBusy(connectWatchActive);
+  // While a connection attempt is being watched (or ended ambiguously) the
+  // UI stays locked; only the watcher releases busy, on AP recovery.
+  setBusy(connectWatchActive || connectOutcomeUnknown);
 }
 
 async function api(path, options = {}) {
@@ -95,13 +99,20 @@ function displayError(error) {
 }
 
 // After a 202 the attempt runs in the background: the Setup AP goes down
-// while the radio switches, comes back only if the attempt failed and AP
-// recovery restored it, and stays down on success. The watcher tells the
-// two apart purely by whether /api/v1/status answers again. Budgets mirror
-// the production helper defaults (helper-entry passes no overrides):
-// TryConnector overall attempt 30s, then AP recovery 3 x 10s waits + 2 x 1s
-// pauses = 32s; plus a small margin. A reachable status at/after the
-// deadline means the device is still in setup (failure), never a success.
+// while the radio switches and comes back only if the attempt failed and
+// AP recovery restored it. Three outcomes are distinguished by the
+// watcher, using only the existing GET /api/v1/status:
+//  1. status answers again after a real outage -> AP recovery (failure,
+//     retry allowed, UI unlocked);
+//  2. status payload state is CONNECTED -> the only reliable positive
+//     success signal the API exposes; navigate to the main application;
+//  3. status stays unreachable past the deadline -> ambiguous: endpoint
+//     unavailability alone never proves success, so there is no automatic
+//     redirect, only a manual "Открыть Miroli" link.
+// Budgets mirror the production helper defaults (helper-entry passes no
+// overrides): TryConnector overall attempt 30s, then AP recovery
+// 3 x 10s waits + 2 x 1s pauses = 32s; plus a small margin. A reachable
+// status at/after the deadline means the device is still in setup.
 const MAIN_APP_URL = "https://app.miroli.tech/";
 const CONNECT_ATTEMPT_TIMEOUT_MS = 30_000;
 const CONNECT_RECOVERY_BUDGET_MS = 32_000;
@@ -115,16 +126,16 @@ const CONNECT_OUTAGE_PROBES = 2;
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-async function probeStatusReachable() {
+// Returns the status payload, or null when the endpoint does not answer.
+async function probeStatus() {
   const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
   const timer = controller
     ? setTimeout(() => controller.abort(), CONNECT_STATUS_REQUEST_TIMEOUT_MS)
     : null;
   try {
-    await api("/api/v1/status", controller ? { signal: controller.signal } : {});
-    return true;
+    return await api("/api/v1/status", controller ? { signal: controller.signal } : {});
   } catch {
-    return false;
+    return null;
   } finally {
     if (timer !== null) clearTimeout(timer);
   }
@@ -136,7 +147,15 @@ function finishConnectionFailure() {
   setBusy(false);
 }
 
+function finishConnectionAmbiguous() {
+  connectOutcomeUnknown = true;
+  showMessage("Не удалось определить результат подключения. Возможно, зеркало уже подключилось к Wi-Fi. Попробуйте открыть приложение управления", "ambiguous");
+  if (openAppLink) openAppLink.hidden = false;
+  // busy stays latched: no repeat connect POST from this state.
+}
+
 async function watchConnectionOutcome() {
+  if (connectWatchActive || connectOutcomeUnknown) return;
   connectWatchActive = true;
   const deadline = Date.now() + CONNECT_WATCH_DEADLINE_MS;
   let consecutiveFailures = 0;
@@ -145,9 +164,14 @@ async function watchConnectionOutcome() {
     for (;;) {
       const remaining = deadline - Date.now();
       await sleep(remaining > 0 ? Math.min(CONNECT_STATUS_POLL_MS, remaining) : 0);
-      const reachable = await probeStatusReachable();
+      const payload = await probeStatus();
       const now = Date.now();
-      if (reachable) {
+      if (payload?.state === "CONNECTED") {
+        // Confirmed success reported by the existing API: hand off.
+        window.location.assign(MAIN_APP_URL);
+        return;
+      }
+      if (payload !== null) {
         // Reachable again after a real outage: AP recovery restored setup.
         // Reachable at the deadline without any outage: still in setup.
         if (sawOutage || now >= deadline) {
@@ -160,10 +184,11 @@ async function watchConnectionOutcome() {
       consecutiveFailures += 1;
       if (consecutiveFailures >= CONNECT_OUTAGE_PROBES) sawOutage = true;
       if (now >= deadline) {
-        // Sustained unavailability past every recovery budget: the device
-        // left the Setup AP for good. A lone failed probe at the boundary
-        // (the previous probe answered) never redirects.
-        if (sawOutage) window.location.assign(MAIN_APP_URL);
+        // Sustained unavailability past every recovery budget proves only
+        // that the Setup AP is gone, not that the connection succeeded:
+        // ambiguous outcome, no automatic redirect. A lone failed probe at
+        // the boundary (the previous probe answered) is a plain failure.
+        if (sawOutage) finishConnectionAmbiguous();
         else finishConnectionFailure();
         return;
       }
@@ -252,9 +277,20 @@ async function startSession() {
   }
 }
 
+if (openAppLink) {
+  openAppLink.href = MAIN_APP_URL;
+  openAppLink.textContent = "Открыть Miroli";
+  openAppLink.hidden = true;
+  // Manual handoff only: navigation happens on the user's click.
+  openAppLink.addEventListener?.("click", (event) => {
+    event?.preventDefault?.();
+    window.location.assign(MAIN_APP_URL);
+  });
+}
+
 refreshButton.addEventListener("click", refreshNetworks);
 // Selecting a network is handled by selectNetwork() in the click handler above.
-passwordInput.addEventListener("input", () => setBusy(connectWatchActive));
+passwordInput.addEventListener("input", () => setBusy(connectWatchActive || connectOutcomeUnknown));
 togglePasswordButton.addEventListener("click", () => {
   const show = passwordInput.type === "password";
   passwordInput.type = show ? "text" : "password";
@@ -263,7 +299,8 @@ togglePasswordButton.addEventListener("click", () => {
 });
 
 connectButton.addEventListener("click", async () => {
-  if (!sessionReady || busy || connectWatchActive) return;
+  if (!sessionReady || busy || connectWatchActive || connectOutcomeUnknown) return;
+  if (openAppLink) openAppLink.hidden = true;
   setBusy(true);
   showMessage("Подключаемся к сети…");
   try {
@@ -275,8 +312,8 @@ connectButton.addEventListener("click", async () => {
     });
     // 202 means only that the helper accepted the attempt. Keep the UI
     // locked and watch /api/v1/status: AP recovery makes it reachable
-    // again (failure, retry possible), success keeps it unreachable past
-    // the recovery deadline (then leave for the main application).
+    // again (failure, retry possible); sustained unavailability past the
+    // recovery deadline is ambiguous and only offers a manual link.
     passwordInput.value = "";
     showMessage("Подключаемся к сети…");
     void watchConnectionOutcome();

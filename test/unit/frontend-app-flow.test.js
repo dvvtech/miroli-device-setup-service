@@ -324,7 +324,7 @@ test("app.js hides Miroli-Setup- networks case-insensitively and keeps ordinary 
   assert.equal(items[0].attributes["aria-pressed"], "true");
 });
 
-// --- Post-202 connection watcher: redirect to the main application ----------
+// --- Post-202 connection watcher: failure / confirmed success / ambiguous ---
 
 const MAIN_APP_URL = "https://app.miroli.tech/";
 
@@ -359,7 +359,7 @@ function createFakeClock() {
   };
 }
 
-async function loadAppForConnect({ statusReachable = () => true } = {}) {
+async function loadAppForConnect({ statusReachable = () => true, statusState = () => "CONNECTING" } = {}) {
   const source = await readFile(new URL("../../web/app.js", import.meta.url), "utf8");
   const clock = createFakeClock();
   const elements = new Map();
@@ -370,7 +370,7 @@ async function loadAppForConnect({ statusReachable = () => true } = {}) {
   const calls = [];
   const redirects = [];
   const reply = (status, payload) => ({ ok: status >= 200 && status < 300, status, json: async () => payload });
-  const state = { statusReachable };
+  const state = { statusReachable, statusState };
   let connectPosted = false;
   const fetch = async (path, options = {}) => {
     calls.push({ path, method: options.method ?? "GET" });
@@ -381,7 +381,7 @@ async function loadAppForConnect({ statusReachable = () => true } = {}) {
       // to probes after the connect POST.
       const reachable = !connectPosted || state.statusReachable(clock.now());
       return reachable
-        ? reply(200, { setupMode: true, state: "CONNECTING" })
+        ? reply(200, { setupMode: true, state: state.statusState(clock.now()) })
         : reply(500, { error: "operation_failed" });
     }
     if (path === "/api/v1/wifi/networks") {
@@ -466,6 +466,7 @@ test("app.js: status reachable again after an outage shows failure and allows re
   assert.match(app.byId("message").textContent, /Не удалось подключиться/u);
   assert.equal(app.byId("status").textContent, "Зеркало готово к настройке");
   assert.equal(app.byId("connect").disabled, false);
+  assert.equal(app.byId("open-app").hidden, true, "manual main-app link stays hidden on confirmed recovery");
 
   // The watcher has stopped: no more polling, and a retry may POST again.
   const statusCallsAfterRecovery = app.count("GET", "/api/v1/status");
@@ -501,24 +502,60 @@ test("app.js: a single status timeout neither redirects nor ends the watch", asy
   assert.equal(app.byId("connect").disabled, false);
 });
 
-test("app.js: sustained unavailability past the recovery deadline redirects to the main app exactly once", async () => {
+test("app.js: sustained unavailability past the 72s deadline is ambiguous — no auto redirect, manual link only", async () => {
   const app = await loadAppForConnect({ statusReachable: () => false });
   await startOpenConnect(app);
   assert.deepEqual(app.redirects, []);
+  assert.equal(app.byId("open-app").hidden, true);
 
   await app.clock.advance(WATCH_DEADLINE_MS - POLL_MS);
   assert.deepEqual(app.redirects, [], "no redirect before the maximum recovery deadline");
+  assert.equal(app.byId("message").textContent, "Подключаемся к сети…");
 
+  await app.clock.advance(POLL_MS);
+  // Endpoint unavailability alone is not confirmed success: no redirect.
+  assert.deepEqual(app.redirects, []);
+  assert.equal(
+    app.byId("message").textContent,
+    "Не удалось определить результат подключения. Возможно, зеркало уже подключилось к Wi-Fi. Попробуйте открыть приложение управления",
+  );
+  assert.equal(app.byId("message").dataset.kind, "ambiguous");
+  const link = app.byId("open-app");
+  assert.equal(link.hidden, false);
+  assert.equal(link.href, MAIN_APP_URL);
+  assert.equal(link.textContent, "Открыть Miroli");
+
+  // Watcher has finished for good: no more polling, no restart, no repeat
+  // POST connect, however the (stubbed) UI is poked or time passes.
+  const statusCalls = app.count("GET", "/api/v1/status");
+  app.byId("connect").listeners.click();
+  app.byId("network").children[0].listeners.click();
+  app.byId("password").listeners.input();
+  await app.clock.advance(600_000);
+  assert.equal(app.count("GET", "/api/v1/status"), statusCalls);
+  assert.ok(statusCalls <= WATCH_DEADLINE_MS / POLL_MS + 2, `bounded polls, got ${statusCalls}`);
+  assert.equal(app.count("POST", "/api/v1/wifi/connect"), 1);
+  assert.deepEqual(app.redirects, [], "still no automatic redirect");
+  assert.equal(app.byId("connect").disabled, true);
+
+  // Navigation happens only now, on the user's click, to the exact URL.
+  link.listeners.click({ preventDefault() {} });
+  assert.deepEqual(app.redirects, [MAIN_APP_URL]);
+});
+
+test("app.js: confirmed CONNECTED state from the existing status API navigates to the main app", async () => {
+  const app = await loadAppForConnect({ statusReachable: () => true });
+  await startOpenConnect(app);
+  assert.deepEqual(app.redirects, []);
+
+  app.state.statusState = () => "CONNECTED";
   await app.clock.advance(POLL_MS);
   assert.deepEqual(app.redirects, [MAIN_APP_URL]);
 
-  // Bounded: the watcher stopped after redirecting, however long time passes.
   const statusCalls = app.count("GET", "/api/v1/status");
-  await app.clock.advance(600_000);
+  await app.clock.advance(10 * POLL_MS);
   assert.equal(app.count("GET", "/api/v1/status"), statusCalls);
   assert.deepEqual(app.redirects, [MAIN_APP_URL]);
-  assert.equal(app.count("POST", "/api/v1/wifi/connect"), 1);
-  assert.ok(statusCalls <= WATCH_DEADLINE_MS / POLL_MS + 2, `bounded polls, got ${statusCalls}`);
 });
 
 test("app.js: status still reachable at the deadline is a failure, not a redirect", async () => {
@@ -553,12 +590,19 @@ test("app.js: a lone failed probe exactly at the deadline does not redirect", as
   assert.equal(app.byId("connect").disabled, false);
 });
 
-test("app.js: redirect target is exactly the main application HTTPS URL", async () => {
+test("app.js: main application URL is exactly the HTTPS target, in JS and in the static link", async () => {
   const app = await loadAppForConnect({ statusReachable: () => false });
+  const html = await readFile(new URL("../../web/index.html", import.meta.url), "utf8");
   assert.match(app.source, /const MAIN_APP_URL = "https:\/\/app\.miroli\.tech\/";/u);
   assert.match(app.source, /window\.location\.assign\(MAIN_APP_URL\)/u);
   assert.equal(MAIN_APP_URL, "https://app.miroli.tech/");
+  assert.match(html, /id="open-app"[^>]*href="https:\/\/app\.miroli\.tech\/"[^>]*>Открыть Miroli<\/a>/u);
+
+  // Ambiguous outcome: the static link is revealed, navigation waits for
+  // the click, and then goes to the exact URL exactly once.
   await startOpenConnect(app);
   await app.clock.advance(WATCH_DEADLINE_MS + POLL_MS);
+  assert.deepEqual(app.redirects, []);
+  app.byId("open-app").listeners.click({ preventDefault() {} });
   assert.deepEqual(app.redirects, ["https://app.miroli.tech/"]);
 });
