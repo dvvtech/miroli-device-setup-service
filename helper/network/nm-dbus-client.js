@@ -77,6 +77,7 @@ export class NmDbusClient {
       try {
         this.#proxies.set(key, await this.#getBus().getProxyObject(NM, key));
       } catch (error) {
+        if (error instanceof NmDbusUnavailableError) throw error;
         throw new NmDbusUnavailableError("NetworkManager object is unavailable", { cause: error });
       }
     }
@@ -87,41 +88,54 @@ export class NmDbusClient {
     return (await this.#proxy(path)).getInterface(iface);
   }
 
-  async #getAll(path, iface) {
+  /** Run one public read; normalize any D-Bus/NM failure, preserving the cause. */
+  async #guarded(label, operation) {
     try {
-      const props = await this.#interface(path, PROPS);
-      return unwrapDbusValue(await props.GetAll(iface));
+      return await operation();
     } catch (error) {
       if (error instanceof NmDbusUnavailableError) throw error;
-      throw new NmDbusUnavailableError("NetworkManager properties are unavailable", { cause: error });
+      throw new NmDbusUnavailableError(`NetworkManager ${label} is unavailable`, { cause: error });
     }
   }
 
+  async #getAll(path, iface) {
+    return this.#guarded("properties", async () => {
+      const props = await this.#interface(path, PROPS);
+      return unwrapDbusValue(await props.GetAll(iface));
+    });
+  }
+
   async getVersion() {
-    const props = await this.#interface(NM_PATH, PROPS);
-    return unwrapDbusValue(await props.Get(IFACE_NM, "Version"));
+    return this.#guarded("version read", async () => {
+      const props = await this.#interface(NM_PATH, PROPS);
+      return unwrapDbusValue(await props.Get(IFACE_NM, "Version"));
+    });
   }
 
   async listProfilePaths() {
-    const settings = await this.#interface(SETTINGS_PATH, IFACE_SETTINGS);
-    return (await settings.ListConnections()).map(String);
+    return this.#guarded("profile list", async () => {
+      const settings = await this.#interface(SETTINGS_PATH, IFACE_SETTINGS);
+      return (await settings.ListConnections()).map(String);
+    });
   }
 
   async getProfileSettings(path) {
-    const conn = await this.#interface(path, IFACE_CONN);
-    return unwrapDbusValue(await conn.GetSettings());
+    return this.#guarded("profile settings read", async () => {
+      const conn = await this.#interface(path, IFACE_CONN);
+      return unwrapDbusValue(await conn.GetSettings());
+    });
   }
 
   async getDevices() {
+    return this.#guarded("device list", async () => {
     const nm = await this.#interface(NM_PATH, IFACE_NM);
     const paths = (await nm.GetDevices()).map(String);
     const devices = [];
     for (const path of paths) {
       const all = await this.#getAll(path, IFACE_DEVICE);
-      let wireless = null;
-      if (all.DeviceType === 2) {
-        try { wireless = await this.#getAll(path, IFACE_WIRELESS); } catch { wireless = null; }
-      }
+      // A Wi-Fi device whose wireless properties cannot be read is an error,
+      // not a partial success: propagate #getAll's normalized failure.
+      const wireless = all.DeviceType === 2 ? await this.#getAll(path, IFACE_WIRELESS) : null;
       devices.push({
         path,
         interfaceName: all.Interface ?? null,
@@ -133,9 +147,11 @@ export class NmDbusClient {
       });
     }
     return devices;
+    });
   }
 
   async getActiveConnections() {
+    return this.#guarded("active connection list", async () => {
     const nmProps = await this.#interface(NM_PATH, PROPS);
     const paths = unwrapDbusValue(await nmProps.Get(IFACE_NM, "ActiveConnections")) ?? [];
     const actives = [];
@@ -160,14 +176,18 @@ export class NmDbusClient {
       });
     }
     return actives;
+    });
   }
 
   async getAccessPointPaths(devicePath) {
-    const wireless = await this.#interface(devicePath, IFACE_WIRELESS);
-    return (await wireless.GetAccessPoints()).map(String);
+    return this.#guarded("access point list", async () => {
+      const wireless = await this.#interface(devicePath, IFACE_WIRELESS);
+      return (await wireless.GetAccessPoints()).map(String);
+    });
   }
 
   async getAccessPointProps(path) {
+    return this.#guarded("access point properties", async () => {
     const all = await this.#getAll(path, IFACE_AP);
     return {
       ssidBytes: all.Ssid ?? null,
@@ -178,5 +198,6 @@ export class NmDbusClient {
       wpaFlags: all.WpaFlags ?? 0,
       rsnFlags: all.RsnFlags ?? 0,
     };
+    });
   }
 }

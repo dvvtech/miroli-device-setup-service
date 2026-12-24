@@ -383,7 +383,7 @@ function safeNetwork(network) {
   return {
     ssid,
     signal: Number.isFinite(network?.signal) ? Math.max(0, Math.min(100, network.signal)) : 0,
-    security: ["Open", "WPA2", "WPA3", "WPA2/WPA3"].includes(network?.security) ? network.security : "Unknown",
+    security: ["Open", "WEP", "WPA1-PSK", "WPA2", "WPA2-PSK", "WPA3", "WPA3-SAE", "WPA2/WPA3", "WPA-Enterprise"].includes(network?.security) ? network.security : "Unknown",
   };
 }
 

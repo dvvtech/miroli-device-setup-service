@@ -20,11 +20,29 @@ function decodeSsid(value) {
   return bytes ? bytes.toString("utf8") : "";
 }
 
-/** Approximate security label from Wpa/Rsn flags (refined with real scans in stage 1B). */
-export function securityLabel({ wpaFlags = 0, rsnFlags = 0 } = {}) {
-  if (!wpaFlags && !rsnFlags) return "Open";
-  if (rsnFlags & 0x100) return "WPA2/WPA3";
-  return "WPA2";
+// NM80211ApSecurityFlags key-management bits (cipher bits are ignored here:
+// they never determine the authentication type on their own).
+const KEY_MGMT_PSK = 0x100;
+const KEY_MGMT_802_1X = 0x200;
+const KEY_MGMT_SAE = 0x400;
+// NM80211ApFlags.
+const AP_FLAG_PRIVACY = 0x1;
+
+/**
+ * Classify an AP from WpaFlags/RsnFlags key-management bits plus the Privacy
+ * flag. WPA and RSN bits are considered together; WEP is Privacy with no
+ * WPA/RSN key management. Labels are the UI strings (see api-server allowlist).
+ */
+export function securityLabel({ wpaFlags = 0, rsnFlags = 0, flags = 0 } = {}) {
+  const wpa = Number(wpaFlags) || 0;
+  const rsn = Number(rsnFlags) || 0;
+  if ((wpa | rsn) & KEY_MGMT_802_1X) return "WPA-Enterprise";
+  if (rsn & KEY_MGMT_SAE && rsn & KEY_MGMT_PSK) return "WPA2/WPA3";
+  if ((wpa | rsn) & KEY_MGMT_SAE) return "WPA3-SAE";
+  if (rsn & KEY_MGMT_PSK) return "WPA2-PSK";
+  if (wpa & KEY_MGMT_PSK) return "WPA1-PSK";
+  if (Number(flags) & AP_FLAG_PRIVACY) return "WEP";
+  return "Open";
 }
 
 /**
