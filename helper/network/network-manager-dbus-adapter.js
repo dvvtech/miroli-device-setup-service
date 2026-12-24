@@ -1,0 +1,89 @@
+import {
+  NmDbusClient, NmDbusUnavailableError,
+} from "./nm-dbus-client.js";
+
+const WIFI_DEVICE_TYPE = 2;
+const ACTIVATED = 2;
+
+function radioDisabled() {
+  const error = new Error("Radio mutations are not enabled in the read-only D-Bus adapter");
+  error.code = "radio_mutations_disabled";
+  return error;
+}
+
+function decodeSsid(value) {
+  if (value == null) return "";
+  if (typeof value === "string") return value;
+  const bytes = Buffer.isBuffer(value) || value instanceof Uint8Array
+    ? Buffer.from(value)
+    : Array.isArray(value) ? Buffer.from(value.map((n) => Number(n) & 0xff)) : null;
+  return bytes ? bytes.toString("utf8") : "";
+}
+
+/** Approximate security label from Wpa/Rsn flags (refined with real scans in stage 1B). */
+export function securityLabel({ wpaFlags = 0, rsnFlags = 0 } = {}) {
+  if (!wpaFlags && !rsnFlags) return "Open";
+  if (rsnFlags & 0x100) return "WPA2/WPA3";
+  return "WPA2";
+}
+
+/**
+ * Read-only NetworkManager adapter for the helper (stage 2).
+ * getStatus/scanWifi only; every mutation is rejected here and, in the helper
+ * service, again by the mock-only mutation gate.
+ */
+export class NetworkManagerDbusAdapter {
+  #client;
+  #interfaceName;
+
+  constructor({ client = new NmDbusClient(), interfaceName = "wlan0" } = {}) {
+    this.#client = client;
+    this.#interfaceName = interfaceName;
+  }
+
+  async #wifiDevice() {
+    const devices = await this.#client.getDevices();
+    const device = devices.find(
+      (d) => d.interfaceName === this.#interfaceName && d.deviceType === WIFI_DEVICE_TYPE,
+    ) ?? devices.find((d) => d.interfaceName === this.#interfaceName);
+    if (!device) throw new NmDbusUnavailableError(`Wi-Fi device ${this.#interfaceName} not found`);
+    return device;
+  }
+
+  async getStatus() {
+    const device = await this.#wifiDevice();
+    const actives = await this.#client.getActiveConnections();
+    const active = actives.find((a) => (a.devices ?? []).includes(device.path)) ?? null;
+    const activated = active?.state === ACTIVATED ? active : null;
+    return {
+      available: true,
+      wifiState: device.mode === 3 ? "ap" : "managed",
+      interface: device.interfaceName,
+      activeConnection: activated?.uuid ?? null,
+      ipv4Address: activated?.ipv4Addresses?.[0]?.address ?? null,
+      deviceState: device.state,
+    };
+  }
+
+  async scanWifi() {
+    const device = await this.#wifiDevice();
+    const paths = await this.#client.getAccessPointPaths(device.path);
+    const networks = [];
+    for (const path of paths) {
+      const ap = await this.#client.getAccessPointProps(path);
+      const ssid = decodeSsid(ap.ssidBytes);
+      if (!ssid || /[\u0000-\u001f\u007f]/u.test(ssid)) continue;
+      networks.push({
+        ssid,
+        signal: Number.isFinite(ap.strength) ? Math.max(0, Math.min(100, ap.strength)) : 0,
+        security: securityLabel(ap),
+      });
+    }
+    return networks;
+  }
+
+  async ensureSetupProfile() { throw radioDisabled(); }
+  async beginConnect() { throw radioDisabled(); }
+  async getOperationStatus() { throw radioDisabled(); }
+  async rollback() { throw radioDisabled(); }
+}

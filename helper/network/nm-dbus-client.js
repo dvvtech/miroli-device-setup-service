@@ -1,0 +1,182 @@
+import { createRequire } from "node:module";
+
+const require = createRequire(import.meta.url);
+const NM = "org.freedesktop.NetworkManager";
+const NM_PATH = "/org/freedesktop/NetworkManager";
+const SETTINGS_PATH = `${NM_PATH}/Settings`;
+const PROPS = "org.freedesktop.DBus.Properties";
+const IFACE_NM = NM;
+const IFACE_SETTINGS = `${NM}.Settings`;
+const IFACE_CONN = `${NM}.Settings.Connection`;
+const IFACE_DEVICE = `${NM}.Device`;
+const IFACE_WIRELESS = `${NM}.Device.Wireless`;
+const IFACE_ACTIVE = `${NM}.Connection.Active`;
+const IFACE_IP4 = `${NM}.IP4Config`;
+const IFACE_AP = `${NM}.AccessPoint`;
+const SECRET_KEYS = /^(psk|password|passphrase|secret|wep-key\d|leap-password)$/i;
+
+export class NmDbusUnavailableError extends Error {
+  constructor(message, options) {
+    super(message, options);
+    this.name = "NmDbusUnavailableError";
+    this.code = "network_manager_unavailable";
+  }
+}
+
+/** Unwrap dbus-next Variant values to plain JS; secret-named keys are dropped to a marker. */
+export function unwrapDbusValue(value) {
+  if (value && typeof value === "object" && "signature" in value && "value" in value) {
+    return unwrapDbusValue(value.value);
+  }
+  if (Array.isArray(value)) return value.map(unwrapDbusValue);
+  if (Buffer.isBuffer(value) || value instanceof Uint8Array) return Buffer.from(value);
+  if (typeof value === "bigint") {
+    return value <= BigInt(Number.MAX_SAFE_INTEGER) && value >= BigInt(Number.MIN_SAFE_INTEGER)
+      ? Number(value) : value.toString();
+  }
+  if (value && typeof value === "object") {
+    const out = {};
+    for (const [key, entry] of Object.entries(value)) {
+      out[key] = SECRET_KEYS.test(key) ? "<redacted>" : unwrapDbusValue(entry);
+    }
+    return out;
+  }
+  return value;
+}
+
+/**
+ * Read-only NetworkManager client over the system bus (dbus-next).
+ * Only read methods are called: GetDevices, ListConnections, GetSettings,
+ * Properties.Get/GetAll, GetAccessPoints (cached list; never RequestScan).
+ * Mutations belong to later migration stages and are not implemented here.
+ */
+export class NmDbusClient {
+  #busFactory;
+  #bus = null;
+  #proxies = new Map();
+
+  constructor({ busFactory = null } = {}) {
+    this.#busFactory = busFactory;
+  }
+
+  #getBus() {
+    if (!this.#bus) {
+      try {
+        const factory = this.#busFactory ?? (() => require("dbus-next").systemBus());
+        this.#bus = factory();
+      } catch (error) {
+        throw new NmDbusUnavailableError("NetworkManager D-Bus bus is unavailable", { cause: error });
+      }
+    }
+    return this.#bus;
+  }
+
+  async #proxy(path) {
+    const key = String(path);
+    if (!this.#proxies.has(key)) {
+      try {
+        this.#proxies.set(key, await this.#getBus().getProxyObject(NM, key));
+      } catch (error) {
+        throw new NmDbusUnavailableError("NetworkManager object is unavailable", { cause: error });
+      }
+    }
+    return this.#proxies.get(key);
+  }
+
+  async #interface(path, iface) {
+    return (await this.#proxy(path)).getInterface(iface);
+  }
+
+  async #getAll(path, iface) {
+    try {
+      const props = await this.#interface(path, PROPS);
+      return unwrapDbusValue(await props.GetAll(iface));
+    } catch (error) {
+      if (error instanceof NmDbusUnavailableError) throw error;
+      throw new NmDbusUnavailableError("NetworkManager properties are unavailable", { cause: error });
+    }
+  }
+
+  async getVersion() {
+    const props = await this.#interface(NM_PATH, PROPS);
+    return unwrapDbusValue(await props.Get(IFACE_NM, "Version"));
+  }
+
+  async listProfilePaths() {
+    const settings = await this.#interface(SETTINGS_PATH, IFACE_SETTINGS);
+    return (await settings.ListConnections()).map(String);
+  }
+
+  async getProfileSettings(path) {
+    const conn = await this.#interface(path, IFACE_CONN);
+    return unwrapDbusValue(await conn.GetSettings());
+  }
+
+  async getDevices() {
+    const nm = await this.#interface(NM_PATH, IFACE_NM);
+    const paths = (await nm.GetDevices()).map(String);
+    const devices = [];
+    for (const path of paths) {
+      const all = await this.#getAll(path, IFACE_DEVICE);
+      let wireless = null;
+      if (all.DeviceType === 2) {
+        try { wireless = await this.#getAll(path, IFACE_WIRELESS); } catch { wireless = null; }
+      }
+      devices.push({
+        path,
+        interfaceName: all.Interface ?? null,
+        deviceType: all.DeviceType ?? null,
+        state: all.State ?? null,
+        activeConnection: all.ActiveConnection ?? null,
+        ip4Config: all.Ip4Config ?? null,
+        mode: wireless?.Mode ?? null,
+      });
+    }
+    return devices;
+  }
+
+  async getActiveConnections() {
+    const nmProps = await this.#interface(NM_PATH, PROPS);
+    const paths = unwrapDbusValue(await nmProps.Get(IFACE_NM, "ActiveConnections")) ?? [];
+    const actives = [];
+    for (const path of paths) {
+      const all = await this.#getAll(path, IFACE_ACTIVE);
+      let ipv4Addresses = [];
+      if (all.Ip4Config && all.Ip4Config !== "/") {
+        const ip4 = await this.#getAll(all.Ip4Config, IFACE_IP4);
+        ipv4Addresses = (ip4.AddressData ?? []).map((entry) => ({
+          address: entry.address ?? null,
+          prefix: entry.prefix ?? null,
+        }));
+      }
+      actives.push({
+        path: String(path),
+        connection: all.Connection ?? null,
+        uuid: all.Uuid ?? null,
+        id: all.Id ?? null,
+        state: all.State ?? null,
+        devices: all.Devices ?? [],
+        ipv4Addresses,
+      });
+    }
+    return actives;
+  }
+
+  async getAccessPointPaths(devicePath) {
+    const wireless = await this.#interface(devicePath, IFACE_WIRELESS);
+    return (await wireless.GetAccessPoints()).map(String);
+  }
+
+  async getAccessPointProps(path) {
+    const all = await this.#getAll(path, IFACE_AP);
+    return {
+      ssidBytes: all.Ssid ?? null,
+      frequency: all.Frequency ?? null,
+      hwAddress: all.HwAddress ?? null,
+      strength: all.Strength ?? null,
+      flags: all.Flags ?? 0,
+      wpaFlags: all.WpaFlags ?? 0,
+      rsnFlags: all.RsnFlags ?? 0,
+    };
+  }
+}

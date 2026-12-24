@@ -1,17 +1,23 @@
 import { MockNetworkManagerAdapter, MOCK_SCENARIOS } from "../../src/network/mock-network-manager-adapter.js";
+import { NetworkManagerDbusAdapter } from "../network/network-manager-dbus-adapter.js";
 import { openOperationLedger } from "../ledger/operation-ledger.js";
 import { HelperService } from "./helper-service.js";
 import { UnixSocketServer } from "./unix-socket-server.js";
 
 const socketPath = process.env.MIROLI_HELPER_SOCKET;
+const adapterMode = process.env.MIROLI_NM_ADAPTER ?? "mock";
 const scenario = process.env.MIROLI_MOCK_SCENARIO ?? "success";
 if (!socketPath) throw new Error("MIROLI_HELPER_SOCKET is required");
-if (!MOCK_SCENARIOS.includes(scenario)) throw new Error("Unsupported mock scenario");
+if (!["mock", "dbus-next"].includes(adapterMode)) throw new Error("Unsupported MIROLI_NM_ADAPTER");
+if (adapterMode === "mock" && !MOCK_SCENARIOS.includes(scenario)) throw new Error("Unsupported mock scenario");
 const allowedUids = parseIdPolicy(process.env.MIROLI_HELPER_ALLOWED_UIDS, "MIROLI_HELPER_ALLOWED_UIDS");
 const allowedGids = parseIdPolicy(process.env.MIROLI_HELPER_ALLOWED_GIDS, "MIROLI_HELPER_ALLOWED_GIDS");
 const stateDir = process.env.MIROLI_HELPER_STATE_DIR;
 if (!stateDir) throw new Error("MIROLI_HELPER_STATE_DIR is required");
-const adapter = createMockAdapter(scenario, Number(process.env.MIROLI_MOCK_DELAY_MS ?? 0));
+// Stage 2: dbus-next is read-only (status/scan of cached APs); mutations stay mock-gated in HelperService.
+const adapter = adapterMode === "dbus-next"
+  ? new NetworkManagerDbusAdapter()
+  : createMockAdapter(scenario, Number(process.env.MIROLI_MOCK_DELAY_MS ?? 0));
 const ledger = openOperationLedger({
   stateDir,
   adapter,
