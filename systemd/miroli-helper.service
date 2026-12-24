@@ -1,0 +1,23 @@
+[Unit]
+Description=Miroli privileged NetworkManager helper (Unix socket)
+After=network.target dbus.service
+Requires=dbus.service
+
+[Service]
+Type=simple
+User=root
+Group=miroli-helper
+WorkingDirectory=/opt/miroli/device-setup-service
+EnvironmentFile=/etc/miroli/helper.env
+Environment=MIROLI_HELPER_SOCKET=/run/miroli/helper.sock
+Environment=MIROLI_NM_ADAPTER=dbus-next
+# Stage 1: tryConnect stays disabled (read-only get-status/scan only).
+# MIROLI_ENABLE_TRY_CONNECT is deliberately not set here.
+ExecStart=/usr/bin/node /opt/miroli/device-setup-service/helper/service/helper-entry.js
+RuntimeDirectory=miroli
+RuntimeDirectoryMode=0750
+UMask=0007
+# The helper only creates/serves its Unix socket; it never activates the
+# Setup AP itself. No [Install] section: this unit is never enabled.
+Restart=no
+TimeoutStopSec=10

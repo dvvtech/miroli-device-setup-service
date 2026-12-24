@@ -1,0 +1,25 @@
+[Unit]
+Description=Miroli Setup web/API (unprivileged, via helper socket)
+After=miroli-helper.service
+Wants=miroli-helper.service
+
+[Service]
+Type=simple
+User=miroli-web
+Group=miroli-helper
+WorkingDirectory=/opt/miroli/device-setup-service
+EnvironmentFile=/etc/miroli/web.env
+Environment=MIROLI_HELPER_SOCKET=/run/miroli/helper.sock
+ExecStart=/usr/bin/node /opt/miroli/device-setup-service/src/server/production-main.js
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadOnlyPaths=/opt/miroli/device-setup-service
+# Production-main defaults: host 192.168.4.1 (never 0.0.0.0), port 80,
+# listener/setup/radio gates off unless the env file sets them to "1".
+# The listener cannot bind before 192.168.4.1 exists (Setup AP inactive).
+# No [Install] section: this unit is never enabled in Stage 1.
+Restart=no
+TimeoutStopSec=10
