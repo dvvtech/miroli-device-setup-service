@@ -1,4 +1,5 @@
 import { MockNetworkManagerAdapter, MOCK_SCENARIOS } from "../../src/network/mock-network-manager-adapter.js";
+import { openOperationLedger } from "../ledger/operation-ledger.js";
 import { HelperService } from "./helper-service.js";
 import { UnixSocketServer } from "./unix-socket-server.js";
 
@@ -8,12 +9,21 @@ if (!socketPath) throw new Error("MIROLI_HELPER_SOCKET is required");
 if (!MOCK_SCENARIOS.includes(scenario)) throw new Error("Unsupported mock scenario");
 const allowedUids = parseIdPolicy(process.env.MIROLI_HELPER_ALLOWED_UIDS, "MIROLI_HELPER_ALLOWED_UIDS");
 const allowedGids = parseIdPolicy(process.env.MIROLI_HELPER_ALLOWED_GIDS, "MIROLI_HELPER_ALLOWED_GIDS");
+const stateDir = process.env.MIROLI_HELPER_STATE_DIR;
+if (!stateDir) throw new Error("MIROLI_HELPER_STATE_DIR is required");
+const adapter = createMockAdapter(scenario, Number(process.env.MIROLI_MOCK_DELAY_MS ?? 0));
+const ledger = openOperationLedger({
+  stateDir,
+  adapter,
+  initialProvisioning: process.env.MIROLI_INITIAL_PROVISIONING === "1",
+});
 const service = new HelperService({
-  adapter: createMockAdapter(scenario, Number(process.env.MIROLI_MOCK_DELAY_MS ?? 0)),
+  adapter,
+  ledger,
   allowMockRollbackForTests: process.env.MIROLI_ALLOW_MOCK_ROLLBACK === "1",
 });
 const server = await new UnixSocketServer({ path: socketPath, service, allowedUids, allowedGids }).listen();
-const shutdown = async () => { await server.close(); process.exit(0); };
+const shutdown = async () => { await server.close(); try { ledger.close(); } catch { /* already closed */ } process.exit(0); };
 process.once("SIGINT", shutdown);
 process.once("SIGTERM", shutdown);
 

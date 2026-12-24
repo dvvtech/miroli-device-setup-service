@@ -20,6 +20,8 @@ function spawnHelper(socketPath, scenario = "success", extraEnv = {}) {
     env: {
       ...process.env,
       MIROLI_HELPER_SOCKET: socketPath,
+      MIROLI_HELPER_STATE_DIR: path.join(path.dirname(socketPath), "state"),
+      MIROLI_INITIAL_PROVISIONING: "1",
       MIROLI_MOCK_SCENARIO: scenario,
       MIROLI_HELPER_ALLOWED_UIDS: String(process.getuid()),
       MIROLI_HELPER_ALLOWED_GIDS: String(process.getgid()),
@@ -161,5 +163,5 @@ test("client maps absent socket to helper_unavailable", async (t) => {
   const directory = await mkdtemp(path.join(os.tmpdir(), "miroli-absent-"));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const client = new UnixSocketClient({ path: path.join(directory, "absent.sock"), connectAttempts: 1 });
-  await assert.rejects(client.request("get-status"), { code: "helper_unavailable" });
+  await assert.rejects(client.request("get-status", {}, { deviceEpoch: "123e4567-e89b-42d3-a456-426614174000" }), { code: "helper_unavailable" });
 });

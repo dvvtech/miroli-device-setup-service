@@ -1,9 +1,11 @@
 import { validateWifiCredentials, validateSsid } from "../../src/setup/wifi-credentials.js";
 
 export const HELPER_PROTOCOL_VERSION = 1;
+export const HELPER_PROTOCOL_V2 = 2;
 export const MAX_HELPER_FRAME_BYTES = 16 * 1024;
 
 const ALLOWED_OPERATIONS = new Set([
+  "get-identity",
   "get-status",
   "scan-wifi",
   "ensure-setup-profile",
@@ -25,6 +27,22 @@ const SAFE_ERROR_CODES = new Set([
   "radio_mutations_disabled",
   "helper_unavailable",
   "unknown_operation",
+  "idempotency_conflict",
+  "operation_unknown",
+  "invalid_operation_state",
+  "invalid_device_epoch",
+  "device_epoch_mismatch",
+  "identity_unavailable",
+  "ledger_unavailable",
+  "operation_outcome_unknown",
+  "operation_timeout",
+  "unsupported_version",
+  "invalid_response",
+  "reset_confirmation_required",
+  "reset_confirmation_invalid",
+  "reset_confirmation_expired",
+  "reset_confirmation_cooldown",
+  "reset_recovery_required",
 ]);
 
 export class HelperProtocolError extends Error {
@@ -78,6 +96,7 @@ export function parseHelperFrame(frame) {
 
 function validatePayload(operation, payload) {
   const allowedFields = {
+    "get-identity": [],
     "get-status": [],
     "scan-wifi": [],
     "ensure-setup-profile": ["ssid", "security"],
@@ -127,8 +146,14 @@ export function serializeHelperMessage(message) {
   return frame;
 }
 
-// Stage 2.2.1 wire format. Legacy helpers above remain available to the existing
-// in-process mock tests; socket traffic uses requestId exclusively.
+// Stage 2.2.3.2 wire format v2 (contract §6). Legacy helpers above remain
+// available to the existing in-process mock tests; socket traffic is v2 only,
+// with no fallback to v1. Envelope: {version:2, requestId, deviceEpoch,
+// operation, payload}; get-identity is the only operation that may carry
+// deviceEpoch: null.
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu;
+const UUID_V4_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu;
+
 export function parseHelperRequest(payload) {
   const buffer = Buffer.isBuffer(payload) ? payload : Buffer.from(String(payload), "utf8");
   if (buffer.length === 0) throw new HelperProtocolError("invalid_request", "Helper request is empty");
@@ -138,31 +163,85 @@ export function parseHelperRequest(payload) {
   catch { throw new HelperProtocolError("invalid_request", "Helper request is not valid UTF-8"); }
   let raw;
   try { raw = JSON.parse(text); } catch { throw new HelperProtocolError("invalid_json", "Helper frame is not valid JSON"); }
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)
-      || Object.keys(raw).sort().join(",") !== "operation,payload,requestId,version") {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
     throw new HelperProtocolError("invalid_request", "Helper request has an invalid structure");
   }
-  const parsed = parseHelperFrame(Buffer.from(JSON.stringify({ version: raw.version, id: raw.requestId, operation: raw.operation, payload: raw.payload }), "utf8"));
-  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu.test(parsed.id)) {
+  if (raw.version !== HELPER_PROTOCOL_V2) {
+    throw new HelperProtocolError("unsupported_version", "Helper protocol version is not supported");
+  }
+  if (Object.keys(raw).sort().join(",") !== "deviceEpoch,operation,payload,requestId,version") {
+    throw new HelperProtocolError("invalid_request", "Helper request has an invalid structure");
+  }
+  if (!UUID_RE.test(raw.requestId ?? "")) {
     throw new HelperProtocolError("invalid_request", "Helper request id must be a UUID");
   }
-  return { version: parsed.version, requestId: parsed.id, operation: parsed.operation, payload: parsed.payload };
+  if (!ALLOWED_OPERATIONS.has(raw.operation) && raw.operation !== "get-identity") {
+    throw new HelperProtocolError("unknown_operation", "Helper operation is not allowed");
+  }
+  if (raw.operation === "get-identity") {
+    if (raw.deviceEpoch !== null) throw new HelperProtocolError("invalid_device_epoch", "get-identity requires a null deviceEpoch");
+  } else if (!UUID_RE.test(raw.deviceEpoch ?? "")) {
+    throw new HelperProtocolError("invalid_device_epoch", "deviceEpoch must be a UUID");
+  }
+  if (!raw.payload || typeof raw.payload !== "object" || Array.isArray(raw.payload)) {
+    throw new HelperProtocolError("invalid_request", "Helper payload must be an object");
+  }
+  validateV2Payload(raw.operation, raw.payload);
+  return {
+    version: HELPER_PROTOCOL_V2,
+    requestId: raw.requestId.toLowerCase(),
+    deviceEpoch: raw.deviceEpoch ? String(raw.deviceEpoch).toLowerCase() : null,
+    operation: raw.operation,
+    payload: raw.payload,
+  };
 }
 
-export function encodeHelperRequest({ requestId, operation, payload = {} }) {
-  const json = Buffer.from(JSON.stringify({ version: HELPER_PROTOCOL_VERSION, requestId, operation, payload }), "utf8");
+function validateV2Payload(operation, payload) {
+  const allowedFields = {
+    "get-identity": [],
+    "get-status": [],
+    "scan-wifi": [],
+    "ensure-setup-profile": ["ssid", "security"],
+    "begin-connect": ["operationId", "ssid", "password"],
+    "operation-status": ["operationId"],
+    rollback: ["operationId"],
+  }[operation];
+  if (!allowedFields || Object.keys(payload).some((key) => !allowedFields.includes(key))) {
+    throw new HelperProtocolError("invalid_request", "Helper payload contains unsupported fields");
+  }
+  try {
+    if (operation === "ensure-setup-profile") {
+      validateSsid(payload.ssid);
+      if (!["WPA2", "WPA3"].includes(payload.security)) throw new Error("unsupported security mode");
+    } else if (operation === "begin-connect") {
+      validateWifiCredentials({ ssid: payload.ssid, password: payload.password });
+      if (!UUID_V4_RE.test(payload.operationId ?? "")) throw new Error("invalid operation id");
+    } else if (operation === "operation-status" || operation === "rollback") {
+      if (!UUID_V4_RE.test(payload.operationId ?? "")) throw new Error("invalid operation id");
+    }
+  } catch {
+    throw new HelperProtocolError("invalid_request", "Helper payload validation failed");
+  }
+}
+
+export function encodeHelperRequest({ requestId, deviceEpoch = null, operation, payload = {} }) {
+  const json = Buffer.from(JSON.stringify({ version: HELPER_PROTOCOL_V2, requestId, deviceEpoch, operation, payload }), "utf8");
   parseHelperRequest(json);
   return json;
 }
 
-export function encodeHelperResponse({ requestId, result, error }) {
-  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu.test(requestId ?? "")) {
+export function encodeHelperResponse({ requestId, deviceEpoch = null, result, error }) {
+  if (!UUID_RE.test(requestId ?? "")) {
     throw new HelperProtocolError("invalid_response", "Helper response id is invalid");
   }
+  if (deviceEpoch !== null && !UUID_RE.test(deviceEpoch ?? "")) {
+    throw new HelperProtocolError("invalid_response", "Helper response deviceEpoch is invalid");
+  }
   if (!error) assertResponseHasNoSecretFields(result);
+  const requestIdOut = String(requestId).toLowerCase();
   const response = error
-    ? { version: HELPER_PROTOCOL_VERSION, requestId, ok: false, error: { code: SAFE_ERROR_CODES.has(error) ? error : "operation_failed" } }
-    : { version: HELPER_PROTOCOL_VERSION, requestId, ok: true, result: result ?? null };
+    ? { version: HELPER_PROTOCOL_V2, requestId: requestIdOut, deviceEpoch: deviceEpoch ? String(deviceEpoch).toLowerCase() : null, ok: false, error: { code: SAFE_ERROR_CODES.has(error) ? error : "operation_failed" } }
+    : { version: HELPER_PROTOCOL_V2, requestId: requestIdOut, deviceEpoch: deviceEpoch ? String(deviceEpoch).toLowerCase() : null, ok: true, result: result ?? null };
   return Buffer.from(JSON.stringify(response), "utf8");
 }
 
@@ -171,10 +250,13 @@ export function parseHelperResponse(payload, expectedRequestId) {
   try { response = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(payload)); }
   catch { throw new HelperProtocolError("invalid_response", "Helper response is malformed"); }
   if (!response || typeof response !== "object" || Array.isArray(response)
-      || response.version !== HELPER_PROTOCOL_VERSION || response.requestId !== expectedRequestId
+      || response.version !== HELPER_PROTOCOL_V2 || response.requestId !== expectedRequestId
       || typeof response.ok !== "boolean") throw new HelperProtocolError("invalid_response", "Helper response structure is invalid");
-  const expected = response.ok ? ["ok", "requestId", "result", "version"] : ["error", "ok", "requestId", "version"];
+  const expected = response.ok ? ["deviceEpoch", "ok", "requestId", "result", "version"] : ["deviceEpoch", "error", "ok", "requestId", "version"];
   if (Object.keys(response).sort().join(",") !== expected.sort().join(",")) throw new HelperProtocolError("invalid_response", "Helper response contains unsupported fields");
+  if (response.deviceEpoch !== null && !UUID_RE.test(response.deviceEpoch ?? "")) {
+    throw new HelperProtocolError("invalid_response", "Helper response deviceEpoch is invalid");
+  }
   if (response.ok) {
     assertResponseHasNoSecretFields(response.result);
     return response.result;

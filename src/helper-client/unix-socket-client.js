@@ -13,9 +13,9 @@ export class UnixSocketClient {
     this.connectAttempts = connectAttempts;
   }
 
-  async request(operation, payload = {}) {
+  async request(operation, payload = {}, { deviceEpoch = null } = {}) {
     const requestId = randomUUID();
-    const frame = encodeFrame(encodeHelperRequest({ requestId, operation, payload }));
+    const frame = encodeFrame(encodeHelperRequest({ requestId, deviceEpoch, operation, payload }));
     let lastError;
     for (let attempt = 0; attempt < this.connectAttempts; attempt += 1) {
       try { return await this.#exchange(frame, requestId); }
