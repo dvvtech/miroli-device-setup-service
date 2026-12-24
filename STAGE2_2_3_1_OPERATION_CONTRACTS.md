@@ -8,6 +8,17 @@
 
 ## 1. Идентификаторы
 
+### `deviceEpoch`
+
+- Случайный UUID v4, создаётся криптографически стойким генератором при первоначальном provisioning, а затем только внутри подтверждённого Factory Reset.
+- Хранится в защищённом helper state directory в отдельном identity manifest и дублируется в metadata SQLite ledger и reset journal. Он не секрет, но его целостность важна. Все значения должны совпадать.
+- Остаётся неизменным при reboot, обновлении ПО и HMAC key rotation. Factory Reset генерирует новый epoch; прежний больше не принимается.
+- Клиент получает epoch из `GET /api/v1/status` (поле `deviceEpoch`) после установления session и повторно после ошибки `device_epoch_mismatch`. Клиент держит его для текущей setup session и отправляет при каждой operation-scoped HTTP команде. Не получать новый epoch автоматически в середине повторной отправки старой операции.
+- Helper сравнивает переданное значение с текущим до admission, lookup, lock reservation и любого side effect. Отсутствующий, malformed или устаревший epoch отклоняется. Epoch, который ещё не установлен, также не принимается.
+- Область уникальности логической операции — `(deviceEpoch, operationId)`. `deviceEpoch` не заменяет operationId; `requestId` по-прежнему только transport correlation.
+
+UUID валидация и нормализация совпадают с operationId/requestId. Внутренне UUID хранится как 16-byte value; внешнее представление — lowercase canonical UUID.
+
 ### `operationId`
 
 - UUID v4, создаётся клиентом до первой отправки логической connect-команды.
@@ -15,6 +26,7 @@
 - API передаёт его в helper. Helper использует его как ключ записи операции и возвращает его в каждом статусе/результате.
 - Рекомендуемое wire/API представление — стандартная строка UUID `xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx`, где `y` — `8`, `9`, `a` или `b`. При валидации разрешить hex в любом регистре, затем нормализовать UUID в lowercase перед lookup/fingerprint; не принимать пробелы, braces, URN и частичные UUID.
 - Один operationId означает одну операцию одного типа с одним набором входных параметров. После удаления полного результата helper хранит бессрочный минимальный tombstone с operationId; этот ID никогда не становится новым разрешением на side effect. Изменённые параметры требуют нового ID.
+- После Factory Reset клиент обязан получить новый deviceEpoch и создать новый operationId для новой логической попытки. Старый клиентский retry с прежним epoch отклоняется; сервер не переписывает epoch запроса и не превращает старый operationId в новую операцию.
 
 ### `requestId`
 
@@ -33,7 +45,7 @@ Transport replay cache может оставаться коротким и ог�
 
 Ротация — versioned keyring, не замена ключа на месте. Каждая запись fingerprint хранит `keyVersion`; helper использует текущую версию для новых записей и подходящую сохранённую версию для сравнения повторов. При ротации новый CSPRNG key добавляется как current, прежний остаётся доступен для проверки. Старую версию можно удалить только когда нет живых operation records, которым она нужна; unresolved записи могут удерживать старый ключ бессрочно. Ротация не пересчитывает и не инвалидирует существующие fingerprint. Keyring обновляется атомарной заменой файла с проверкой owner/mode и fsync по принятой политике durability. Потеря/повреждение файла переводит helper в описанный safe mode.
 
-Каноническая структура connect задаётся версией `connect-fingerprint-v1` и включает тип операции и поля в фиксированном порядке: `operationId` в lowercase, `ssid`, `password`. Канонизация не меняет строку SSID/password (не trim и не Unicode-normalize); поля уже прошли обычную валидацию credentials. Кодирование — UTF-8 JSON с фиксированным порядком полей и без пробелов либо эквивалентная однозначная length-prefixed кодировка. Версия и тип включаются в HMAC-вход, чтобы исключить межоперационные совпадения. Сравнение HMAC выполняется constant-time.
+Каноническая структура connect задаётся версией `connect-fingerprint-v2` и включает тип операции и поля в фиксированном порядке: `deviceEpoch` в lowercase, `operationId` в lowercase, `ssid`, `password`. Канонизация не меняет строку SSID/password (не trim и не Unicode-normalize); поля уже прошли обычную валидацию credentials. Кодирование — UTF-8 JSON с фиксированным порядком полей и без пробелов либо эквивалентная однозначная length-prefixed кодировка. Версия и тип включаются в HMAC-вход, чтобы исключить межоперационные совпадения. Сравнение HMAC выполняется constant-time.
 
 В SQLite записываются только HMAC fingerprint и его несекретный `keyVersion`, никогда пароль/PSK и никакая другая открытая копия секрета. Обычный несекретный хеш password запрещён: он допускает перебор слабых паролей. Fingerprint и ключ не включаются в HTTP/socket ответы или логи. Не включать в логи сырое тело запроса.
 
@@ -132,9 +144,11 @@ Endpoint rollback принимает operationId исходного connect. П�
 
 Все operation endpoints требуют действительную session cookie, существующие Host/Origin проверки и rate limit. JSON body остаётся ограниченным. Пароль принимается только на connect и никогда не возвращается. HTTP endpoint URI остаётся `/api/v1`; это версия HTTP API, отдельная от helper wire protocol.
 
+Все operation-scoped HTTP запросы, включая connect, operation GET и rollback POST, несут `X-Miroli-Device-Epoch: <canonical UUID>`. Сверка helper выполняется до operationId lookup/admission. `GET /api/v1/status` — bootstrap read без epoch header: он возвращает текущий epoch и reset phase; это не mutation и не принимает/запускает старую операцию. После `device_epoch_mismatch` клиент может обновить epoch через этот GET, но должен попросить владельца начать новую логическую операцию с новым operationId; автоматический retry старого connect под новым epoch запрещён.
+
 ### `POST /api/v1/wifi/connect`
 
-Header `Idempotency-Key: <operationId UUID v4>`. Body строго `{ "ssid": string, "password": string }`.
+Headers `X-Miroli-Device-Epoch: <deviceEpoch UUID v4>` и `Idempotency-Key: <operationId UUID v4>`. Body строго `{ "ssid": string, "password": string }`.
 
 - Новая принятая операция: `202 Accepted`, `state: accepted` (либо актуальный более поздний state, если helper успел перейти дальше).
 - Повтор с тем же payload: если незавершённая/unknown — `202`; если completed/failed — `200`. ID/state/result всегда совпадают с ledger.
@@ -143,11 +157,13 @@ Header `Idempotency-Key: <operationId UUID v4>`. Body строго `{ "ssid": st
 - После completed connect, пока workflow не сброшен: `409 invalid_operation_state`.
 - Ledger недоступен до admission: `503 ledger_unavailable`; helper/transport недоступен до подтверждения отправки: `503 helper_unavailable` с `outcome: "not_sent"`. Если запрос мог быть отправлен/принят, `503 helper_unavailable` с `outcome: "unknown"` и тем же operationId. Клиенту предписано сделать GET/retry того же ID, не создавать новый ID.
 - Невалидный/missing ID: `400 invalid_request`; тело/credentials невалидны: `400 invalid_ssid|invalid_password|invalid_request`; закрытый radio gate: `423 radio_mutations_disabled`.
+- Невалидный/missing epoch: `400 invalid_device_epoch`; другой/устаревший epoch: `409 device_epoch_mismatch` до ledger admission. Helper не переписывает epoch запроса.
 
 Принятие:
 
 ```json
 {
+  "deviceEpoch": "9e6d3ff0-9077-4ea6-9a75-71a90154bf6c",
   "operationId": "9e6d3ff0-9077-4ea6-9a75-71a90154bf6c",
   "state": "accepted",
   "rollback": { "state": "not_requested" }
@@ -158,6 +174,7 @@ Header `Idempotency-Key: <operationId UUID v4>`. Body строго `{ "ssid": st
 
 ```json
 {
+  "deviceEpoch": "9e6d3ff0-9077-4ea6-9a75-71a90154bf6c",
   "operationId": "9e6d3ff0-9077-4ea6-9a75-71a90154bf6c",
   "state": "completed",
   "ipv4Address": "192.0.2.20",
@@ -187,10 +204,11 @@ Header `Idempotency-Key: <operationId UUID v4>`. Body строго `{ "ssid": st
 
 ### `GET /api/v1/operations/:operationId`
 
-`200` для любой существующей записи, включая state `unknown`, с актуальными connect и rollback состояниями. Не запускает connect и не вызывает rollback. Несуществующий или недоступный по истёкшему retention ID даёт `404 operation_unknown`; этот error означает «запись не найдена», а не состояние операции unknown.
+Требует `X-Miroli-Device-Epoch`. `200` для любой существующей записи текущего epoch, включая state `unknown`, с актуальными connect и rollback состояниями. Не запускает connect и не вызывает rollback. Несуществующий или недоступный по истёкшему retention ID даёт `404 operation_unknown`; этот error означает «запись не найдена», а не состояние операции unknown. Если epoch старый — `409 device_epoch_mismatch`, не lookup другой epoch.
 
 ```json
 {
+  "deviceEpoch": "9e6d3ff0-9077-4ea6-9a75-71a90154bf6c",
   "operationId": "9e6d3ff0-9077-4ea6-9a75-71a90154bf6c",
   "state": "unknown",
   "error": "operation_outcome_unknown",
@@ -204,7 +222,7 @@ Header `Idempotency-Key: <operationId UUID v4>`. Body строго `{ "ssid": st
 
 ### `POST /api/v1/operations/:operationId/rollback`
 
-Без body. Первая разрешённая команда: `202` с `requested`/`in_progress`. Повтор: `202`, пока активен, `200` при completed/failed/unknown; ни один повтор не запускает второй side effect. Несуществующий ID — `404 operation_unknown`; connect не в разрешённом состоянии — `409 invalid_operation_state`; ledger unavailable — `503 ledger_unavailable`; helper transport error — `503 helper_unavailable` с `outcome` по факту отправки. Rollback неизвестного результата не начинается.
+Требует `X-Miroli-Device-Epoch`. Без body. Первая разрешённая команда: `202` с `requested`/`in_progress`. Повтор: `202`, пока активен, `200` при completed/failed/unknown; ни один повтор не запускает второй side effect. Несуществующий ID — `404 operation_unknown`; connect не в разрешённом состоянии — `409 invalid_operation_state`; ledger unavailable — `503 ledger_unavailable`; helper transport error — `503 helper_unavailable` с `outcome` по факту отправки. Rollback неизвестного результата не начинается.
 
 ```json
 {
@@ -214,11 +232,34 @@ Header `Idempotency-Key: <operationId UUID v4>`. Body строго `{ "ssid": st
 }
 ```
 
+### Factory Reset endpoints
+
+`GET /api/v1/status` возвращает `{ "deviceEpoch": "<current UUID>", "factoryReset": { "state": "not_requested" } }` при обычной работе. При активном reset в ответе есть текущее reset state/resetId; до reset `completed` current epoch остаётся oldEpoch, а target при наличии возвращается отдельно. Epoch нужен клиенту для operation headers; он не является секретом.
+
+`POST /api/v1/device/factory-reset` требует заголовки `X-Miroli-Device-Epoch: <current epoch>` и `Idempotency-Key: <resetId UUID v4>`, body ровно `{ "confirm": true }`. Запрос с отсутствующим подтверждением отклоняется. Начальный ответ `202 { "resetId": ..., "state": "requested", "deviceEpoch": <old epoch> }`. Такой же `(epoch, resetId)` возвращает текущую фазу; другой resetId пока reset активен — `409 operation_in_progress`. После завершения старый epoch отклоняется, и повторный POST не начинает новый reset.
+
+`GET /api/v1/device/factory-reset/:resetId` read-only и требует `X-Miroli-Device-Epoch` current epoch. Он возвращает фазу reset, если resetId совпадает с текущей/последней записью reset journal, включая `completed` после epoch switch. При потере POST ответа клиент сначала получает текущий epoch через `GET /api/v1/status`, затем запрашивает reset status. Во время незавершённого reset можно повторить POST только с прежними resetId и исходным epoch; это возвращает фазу. Клиент не генерирует новый resetId автоматически.
+
+Пример active/completed status:
+
+```json
+{
+  "resetId": "b26d4328-f8a9-4c5d-884e-4a05aaef1200",
+  "state": "network_baseline_verified",
+  "deviceEpoch": "9e6d3ff0-9077-4ea6-9a75-71a90154bf6c",
+  "mutationsBlocked": true
+}
+```
+
+Ошибки: отсутствующий/невалидный epoch — `400 invalid_device_epoch`; другой epoch — `409 device_epoch_mismatch`; identity/ledger/keyring disagreement — `503 identity_unavailable`; неполное подтверждение — `400 reset_confirmation_required`; reset в `failed_recovery_required` — `503 reset_recovery_required`. Никакая ошибка не снимает reset barrier.
+
 ## 6. Unix Socket Protocol
 
 Текущий протокол строго принимает v1 request shape `{version, requestId, operation, payload}` и отклоняет незнакомые поля. V1 `begin-connect` не принимает operationId и helper result не задаёт ledger state. Поэтому для описанного контракта требуется **wire protocol version 2**. Не принимать новый формат как v1 и не пытаться молча угадывать формат по наличию поля.
 
-V2 envelope сохраняет текущую framing и response correlation, но `version: 2`. Для production перехода API/helper должны выпускаться согласованной парой: старый helper ответит `unsupported_version` на v2, старый API не будет отправлять operationId v2 helper. Никакого fallback на v1 `begin-connect` после v2 ошибки/timeout: это могло бы запустить неидемпотентную команду. Если временная mixed-version работа станет обязательной, потребуется отдельный handshake/capability protocol и отдельное решение; сейчас не поддерживать её.
+V2 envelope сохраняет текущую framing и response correlation, но требует ровно `{version, requestId, deviceEpoch, operation, payload}`. Ответ содержит current helper `deviceEpoch` (или null при identity corruption) и transport requestId. Для всех helper requests, включая operation-status и rollback, epoch обязателен и helper сверяет его с current identity до dispatch. Единственное исключение — read-only операция `get-identity`, у которой `deviceEpoch: null`; она нужна API при старте и клиенту для получения текущей identity, не создаёт side effect и не принимает operationId. Добавляются allowlisted `factory-reset` и `reset-status`; обе требуют текущий epoch, resetId остаётся логическим reset key.
+
+Для production перехода API/helper должны выпускаться согласованной парой: старый helper ответит `unsupported_version` на v2, старый API не будет отправлять v2 helper запросы. Никакого fallback на v1 `begin-connect` после v2 ошибки/timeout: это могло бы запустить неидемпотентную команду. Если временная mixed-version работа станет обязательной, потребуется отдельный handshake/capability protocol и отдельное решение; сейчас не поддерживать её.
 
 `begin-connect` payload v2:
 
@@ -226,6 +267,7 @@ V2 envelope сохраняет текущую framing и response correlation, �
 {
   "version": 2,
   "requestId": "f8db364c-7185-4f34-9915-31a86232f720",
+  "deviceEpoch": "9e6d3ff0-9077-4ea6-9a75-71a90154bf6c",
   "operation": "begin-connect",
   "payload": {
     "operationId": "9e6d3ff0-9077-4ea6-9a75-71a90154bf6c",
@@ -243,6 +285,7 @@ V2 envelope сохраняет текущую framing и response correlation, �
 {
   "version": 2,
   "requestId": "f8db364c-7185-4f34-9915-31a86232f720",
+  "deviceEpoch": "9e6d3ff0-9077-4ea6-9a75-71a90154bf6c",
   "ok": true,
   "result": {
     "operationId": "9e6d3ff0-9077-4ea6-9a75-71a90154bf6c",
@@ -252,7 +295,9 @@ V2 envelope сохраняет текущую framing и response correlation, �
 }
 ```
 
-Другой requestId с тем же operationId и payload возвращает тот же operation object. Другой payload для этого operationId возвращает `error.code: idempotency_conflict`. Ошибка status transport не меняет ledger state. Rollback state возвращается через `operation-status`; отдельная команда `rollback-status` не нужна.
+Другой requestId с тем же `(deviceEpoch, operationId)` и payload возвращает тот же operation object. Другой payload для этого tuple возвращает `error.code: idempotency_conflict`. `operation-status` и `rollback` также требуют current epoch в envelope. Устаревший epoch отклоняется `device_epoch_mismatch` до lookup. Ошибка status transport не меняет ledger state. Rollback state возвращается через `operation-status`; отдельная команда `rollback-status` не нужна.
+
+`get-identity` request использует тот же строгий envelope, но передаёт `deviceEpoch: null`; он возвращает current epoch и reset phase. `factory-reset` передаёт resetId/confirm в payload и старый current epoch в envelope; `reset-status` — resetId и текущий epoch. После reset старый epoch не принимается ни одной из этих команд.
 
 ## 7. Каталог ошибок
 
@@ -261,6 +306,9 @@ V2 envelope сохраняет текущую framing и response correlation, �
 | Категория | Код | Значение и HTTP mapping |
 |---|---|---|
 | Ввод | `invalid_request` | Невалидный JSON, ID, заголовок или форма запроса; HTTP 400 |
+| Identity | `invalid_device_epoch` | Epoch отсутствует/не является canonical UUID; HTTP 400, до ledger lookup |
+| Identity | `device_epoch_mismatch` | Epoch не равен текущему (включая старый после Factory Reset); HTTP 409, admission и side effect отсутствуют |
+| Identity | `identity_unavailable` | Epoch manifest, DB metadata, keyring и reset journal отсутствуют/повреждены/не согласованы; HTTP 503 и safe mode |
 | Ввод | `invalid_ssid` | Некорректный SSID; HTTP 400 |
 | Ввод | `invalid_password` | Некорректный пароль; HTTP 400 |
 | Идемпотентность | `idempotency_conflict` | Тот же operationId связан с иным canonical fingerprint/type; HTTP 409 |
@@ -278,6 +326,8 @@ V2 envelope сохраняет текущую framing и response correlation, �
 | Состояние | `operation_outcome_unknown` | Status marker в поле `error` для state `unknown`; не является ошибкой подключения или terminal failure и не означает state `failed` |
 | Transport | `operation_timeout` | Timeout ожидания конкретного ответа/poll. Сам по себе не изменяет operation state; API 504 допустим только для локального ожидания, с operationId и указанием повторить GET |
 | Хранилище | `ledger_unavailable` | Не удалось надёжно читать/записывать ledger; HTTP 503, side effect admission закрыта |
+| Reset | `reset_confirmation_required` | Factory Reset не содержит явного подтверждения; HTTP 400, barrier не снимается |
+| Reset | `reset_recovery_required` | Reset перешёл в `failed_recovery_required`; HTTP 503, mutations закрыты |
 | Конфигурация/gate | `radio_mutations_disabled` | Mutation выключена gate; HTTP 423 |
 | Протокол | `unsupported_version` | Версия wire protocol не поддерживается; соединение не переходит на v1 автоматически |
 | Протокол | `invalid_response` | Некорректный/несопоставленный ответ helper; исход уже отправленной команды считается неопределённым |
@@ -287,39 +337,104 @@ V2 envelope сохраняет текущую framing и response correlation, �
 
 ## 8. Retention и восстановление
 
-- Полные завершённые `completed`/`failed` записи хранятся 7 суток от `completedAt`, затем заменяются бессрочным компактным tombstone. Обязательные поля tombstone: `operationId` и `expired: true`; допустимы только несекретные служебные поля формата/создания tombstone. Он не содержит SSID, пароль/PSK, resource snapshot, fingerprint или HMAC key. GET по истёкшему ID даёт `404 operation_unknown`, а POST повторного connect с ним также не создаёт side effect и возвращает `409 operation_unknown`. Клиент создаёт новый ID только для новой логической попытки после подтверждённого срока/нового workflow.
-- Tombstone — компактная таблица только с primary key `operationId` в 16-byte UUID BLOB и флагом `expired=1`, предпочтительно `WITHOUT ROWID`; отдельные индексы не нужны. Уникальный primary key не позволяет повторно принять истёкший ID. Любой запрос с tombstone ID (даже с иным payload) получает `operation_unknown`, потому что fingerprint удалён; side effect не запускается. TTL cleanup к tombstones не применяется: автоматическое удаление позволило бы старому retry выглядеть как новая операция и повторить side effect.
+- Device identity хранится в helper-owned state directory в трёх согласуемых местах: identity manifest (`deviceEpoch`), keyring manifest (тот же epoch + key versions/secrets) и SQLite metadata (`deviceEpoch`, schema version, reset state). Текущий `deviceEpoch` также находится в durable reset journal. В operation records ключ — `(deviceEpoch, operationId)`; tombstone также scoped по этой паре. При reset `not_requested/completed` текущие epoch в manifest/keyring/DB/journal должны совпадать. Во время активного reset допустимые old/target значения определяются текущей фазой и durable journal; любые иные значения считаются несогласованностью. Отсутствующий/повреждённый epoch вне разрешённого reset шага, повреждённый reset marker или невозможность определить фазу означает `identity_unavailable`/safe mode. Helper не генерирует epoch автоматически и не допускает mutations.
+- Полные завершённые `completed`/`failed` записи хранятся 7 суток от `completedAt`, затем заменяются бессрочным компактным tombstone. Обязательные поля tombstone: `deviceEpoch`, `operationId` и `expired: true`; допустимы только несекретные служебные поля формата/создания tombstone. Он не содержит SSID, пароль/PSK, resource snapshot, fingerprint или HMAC key. GET по истёкшему ID даёт `404 operation_unknown`, а POST повторного connect с ним также не создаёт side effect и возвращает `409 operation_unknown`. Клиент создаёт новый ID только для новой логической попытки после подтверждённого срока/нового workflow.
+- Tombstone — компактная таблица с composite primary key `(deviceEpoch, operationId)` как два 16-byte UUID BLOB и флагом `expired=1`, предпочтительно `WITHOUT ROWID`; отдельные индексы не нужны. Уникальный primary key не позволяет повторно принять истёкший tuple. Любой запрос с tombstone tuple (даже с иным payload) получает `operation_unknown`, потому что fingerprint удалён; side effect не запускается. TTL cleanup к tombstones не применяется: автоматическое удаление позволило бы старому retry выглядеть как новая операция и повторить side effect. Factory Reset контролируемо удаляет старые tombstones только после безопасного сброса baseline; старые epoch после этого всё равно отвергаются.
 - Неограниченный рост бессрочных tombstone нельзя одновременно исключить и сохранить бесконечную защиту от повторного использования всех operationId. Поэтому строка минимальна, вторичных индексов нет, а предел задаётся как `MAX_TOMBSTONES = 1_000_000` записей с capacity monitoring. При достижении лимита helper прекращает принимать новые уникальные операции с `ledger_unavailable` и `reason: capacity_reached`, но продолжает status/replay lookup и никогда не удаляет tombstones автоматически. Расширение лимита/архивация допускается только контролируемо с сохранением lookup гарантий.
 - `accepted`, `starting`, `in_progress`, `unknown` и незавершённый rollback автоматически не удаляются. Они удерживают connect lock, пока reconciliation не разрешит операцию или пока не выполнено отдельное операторское recovery решение.
-- При boot helper проверяет integrity/schema ledger и versioned keyring до открытия mutation endpoint. Ключ генерируется автоматически только при подтверждённой первичной установке, когда ledger отсутствует. Существующая БД без ключа, повреждённый ключевой файл либо отсутствие требуемой `keyVersion` переводит helper в safe mode: no new connect/rollback side effect и no automatic key regeneration. Read-only status/reconciliation разрешены; после восстановления keyring helper должен reconcile все незавершённые записи до открытия mutations. Reconciliation не повторяет connect/rollback side effect.
+- При boot helper проверяет integrity/schema ledger, epoch manifest, keyring и reset journal до открытия mutation endpoint. Initial provisioning создаёт epoch/keyring только как явный provisioning workflow, не как реакцию на missing files при обычном старте. Существующая БД без ключа/epoch, повреждённый keyring/epoch либо отсутствие требуемой `keyVersion` переводит helper в safe mode: no connect/rollback side effect и no automatic identity regeneration. Read-only status/reconciliation разрешены; после восстановления keyring helper должен reconcile все незавершённые записи до открытия mutations. Reconciliation не повторяет connect/rollback side effect. HMAC key rotation не меняет `deviceEpoch`.
 - Для `accepted` можно продолжить только если durable record доказывает, что adapter вызов не начинался. `starting` и `in_progress` всегда сверяются с backend. Нет достоверного ответа — `unknown`.
 - API restart не сбрасывает authoritative operation. На старте API получает текущую запись/active operation от helper; status endpoint перед ответом читает актуальное helper state. Недоступность helper не преобразует last-known in-progress/unknown в failed.
 - Закрытие HTTP или Unix socket не отменяет operation. Отмена не входит в контракт; если будет нужна, это отдельная операция с backend-specific guarantees.
+- Потеря клиентом HTTP response не отменяет reset. Клиент проверяет актуальный epoch и reset status, используя тот же resetId; если старый epoch уже сменился, старый POST отвергается, а read-only reset status запрашивается с новым current epoch.
 
 ### Factory reset
 
-Factory reset — отдельная контролируемая процедура с явным подтверждением сброса устройства (не обычная cleanup задача, reboot или обслуживание БД). До удаления истории/reset ключей helper блокирует новые mutations, разрешает/reconcile все операции и rollback, не оставляет `accepted/starting/in_progress/unknown`, и проверяет, что сетевое состояние приведено к безопасному исходному состоянию. Если результат или состояние ресурсов неизвестны, reset не очищает данные и требует операторского восстановления.
+Factory reset — отдельная контролируемая процедура, запускаемая только после явного подтверждения владельца/оператора. SQLite и файловую систему нельзя объединить общей транзакцией, поэтому reset не является одной атомарной очисткой. Для него существует durable reset journal (отдельный защищённый файл, атомарно заменяемый и fsync-нутый) и reset state в ledger. На каждом старте helper проверяет оба источника; расхождение блокирует mutations и требует продолжить reset recovery либо перейти в `failed_recovery_required`.
 
-Только после проверки безопасного исходного состояния и отдельного подтверждения разрешается очистить ledger, tombstones и keyring как единый reset workflow. Процедура должна иметь durable reset phase marker и переживать crash fail-closed: пока reset не завершён, mutation path закрыт и ключ не генерируется заново. По завершении создаётся новый install epoch и новый CSPRNG key; это единственный предусмотренный случай удаления tombstones и создания новой key hierarchy. Очистка SQLite без подтверждения и безопасного network baseline запрещена.
+Reset state machine:
+
+| Состояние | Значение и разрешённые действия |
+|---|---|
+| `not_requested` | Нет reset intent; обычные проверки epoch/ledger/keyring обязательны. |
+| `requested` | Явное подтверждение и resetId проверены; DB reset barrier записан durable. Все mutations уже закрыты. Можно создать/восстановить reset journal. |
+| `preparing` | Ledger и journal согласованы; helper выполняет read-only reconciliation всех connect/rollback и проверяет `resourceChanges`. Никакие новые сетевые side effects не допускаются. |
+| `network_baseline_verified` | Reconciliation доказала, что незавершённых/unknown операций нет, ресурсы безопасны, сеть приведена к согласованному исходному состоянию. До этого состояния ledger, tombstones, epoch и keyring не очищаются/не заменяются. |
+| `ledger_reset` | После durable journal transition в эту фазу SQLite transaction очистила operation records и tombstones, но сохранила reset control metadata/barrier. В journal зафиксированы oldEpoch, resetId, целевой newEpoch и target keyVersion. |
+| `new_identity_created` | Epoch file, keyring и metadata epoch пустого ledger созданы/проверены и совпадают с target значениями. Все mutations всё ещё закрыты. |
+| `completed` | Финальная проверка целостности успешна; journal и ledger указывают на один новый epoch, ключевой файл валиден, operation/tombstone tables пусты. Только теперь можно открыть mutation path. |
+| `failed_recovery_required` | Несогласованность, повреждение или невозможность доказать safe baseline. Mutations закрыты; автоматическая очистка и обычный provisioning запрещены до операторского recovery. |
+
+Переходы reset state:
+
+```mermaid
+stateDiagram-v2
+    [*] --> not_requested
+    not_requested --> requested: explicit confirmation + DB fence
+    completed --> requested: new explicit resetId and confirmation
+    requested --> preparing: journal durable
+    preparing --> network_baseline_verified: all operations/resources reconciled
+    preparing --> failed_recovery_required: unknown resource or reconciliation failure
+    network_baseline_verified --> ledger_reset: durable phase marker, then DB cleanup
+    network_baseline_verified --> failed_recovery_required: baseline drift or missing proof
+    ledger_reset --> new_identity_created: epoch/keyring/ledger metadata match
+    ledger_reset --> failed_recovery_required: identity cannot be safely reconciled
+    new_identity_created --> completed: final cross-store validation
+    new_identity_created --> failed_recovery_required: validation failure
+    failed_recovery_required --> preparing: explicit operator recovery, same resetId
+```
+
+No transition from `failed_recovery_required` opens mutations directly. `completed → requested` starts a new reset with new resetId under the current epoch; prior resetId is never reused. While phase is not `completed`, `GET /api/v1/status` reports the old epoch as current (from durable journal), plus target epoch separately if allocated. Only after completed does it report the new epoch as current.
+
+Последовательность и durability barrier:
+
+1. Под одной cross-process admission lock helper проверяет текущий `deviceEpoch`, resetId и явное подтверждение. В SQLite transaction выставляет reset barrier/state `requested` и блокирует все новые mutations. Только после commit создаёт/обновляет внешний journal. Если процесс остановился между этими шагами, DB barrier остаётся доказательством и helper восстанавливает journal; mutations не открываются.
+2. Записать `preparing`, reconcile все операции и rollback. Любой `unknown` или недоказуемый resource state переводит reset в `failed_recovery_required`. После доказательства безопасного исходного состояния записать `network_baseline_verified`.
+3. До удаления данных записать в journal `ledger_reset`, целевой `newEpoch` и `targetKeyVersion`. Затем отдельной SQLite transaction удалить operation records/tombstones, сохранив reset control row и barrier. Journal не удаляется. Crash в любом порядке остаётся fail-closed.
+4. В рамках активного reset создать новый epoch и keyring в temp files, validate и fsync, атомарно rename каждого файла и fsync каталога. Обновить пустой ledger metadata на newEpoch транзакцией. Между этими файловыми/DB действиями нет общей атомарности; reset journal удерживает barrier и содержит ожидаемые target identifiers, по которым можно продолжить или безопасно пересоздать неполный новый keyring. Новый ключ можно сгенерировать повторно только внутри этого всё ещё подтверждённого reset, пока ни одна mutation не разрешалась.
+5. Проверить epoch file, keyring (включая `targetKeyVersion`), ledger metadata/empty operation tables и reset journal. Перевести reset в `new_identity_created`, затем зафиксировать `completed` в БД и durable journal. Мutations открываются только если оба control record имеют completed, текущие epochs совпадают, keyring валиден и ledger пуст. Если любой шаг не доказан, остаётся safe mode.
+
+После создания journal он является monotonic phase record; SQLite reset control row остаётся обязательной mutation fence. Journal phase пишется durable до зеркального DB phase update. Если journal впереди DB, startup повторяет безопасное идемпотентное mirror/update только после проверки файлов/ledger, соответствующих фазе. Исключения — начальный порядок DB `requested` до появления journal и финальный порядок DB `completed` до durable journal `completed`; оба специально fail-closed. Никакой phase не продвигается только по времени или отсутствию файла.
+
+Reset journal сохраняется как completed identity control record; не удалять его сразу после reset. Каждая операция в ledger/tombstone имеет `deviceEpoch`, а helper не ищет и не принимает записи другого epoch. Старый tombstone не переносится в новый epoch: безопасность после Factory Reset обеспечивают обязательная проверка текущего epoch и запрет принимать старые эпохи. Клиент хранит epoch вместе с pending operationId и никогда не обновляет только epoch при повторе; смена epoch инвалидирует все client-side pending operation retries и требует явного нового connect действия с новым operationId. Helper никогда сам не переписывает epoch запроса.
+
+Crash cases:
+
+| Сбой | Обнаружение и достоверные данные после старта | Разрешено | Запрещено / снятие safe mode |
+|---|---|---|---|
+| После DB reset marker, до journal | DB reset barrier/state `requested` доказывает начало, прежние ledger/identity ещё авторитетны | Восстановить journal и продолжить с `preparing` | Любые mutations; снять barrier можно только после успешного полного reset |
+| После reset journal, до/во время `preparing` | Journal и DB state показывают активный reset; исходные ledger/identity сохранены | Продолжить read-only reconciliation | Очистка ledger при unresolved/unknown; обычный provisioning |
+| После проверки baseline, до ledger очистки | `network_baseline_verified` сохранён; старая операция история ещё доступна | Продолжить SQLite reset transaction | Mutations и отмена reset в обычный режим; при baseline drift — `failed_recovery_required` |
+| После очистки ledger, пока старый keyring/epoch file ещё на месте | Journal указывает `ledger_reset`; DB operation tables пусты, barrier и target IDs сохранены; старые файлы не считаются текущей identity | Создать/проверить target epoch/keyring и обновить metadata | Принимать старый epoch/keyring или открыть mutations |
+| После установки нового epoch, до создания нового ключа | Journal `ledger_reset` содержит target epoch/keyVersion; ledger пуст и заблокирован | Создать target keyring в подтверждённом reset workflow | Автоматически считать provisioning завершённым или открыть mutations |
+| Питание потеряно при записи keyring | Atomic rename гарантирует либо старый файл, либо целый новый; temp может быть неполон. Journal/ledger barrier сохраняет reset state | Проверить target keyring; валидный переиспользовать, отсутствующий/повреждённый пересоздать внутри reset | Использовать повреждённый/старый keyring; обычная генерация вне reset |
+| Новый keyring создан, но reset не завершён | Target epoch/keyVersion и валидный keyring сверяются с journal; ledger может быть ещё старой metadata version | Завершить metadata update, cross-check и reset phases | Connect/rollback side effects до общего `completed` |
+| Клиент потерял HTTP ответ | resetId известен клиенту; `GET /api/v1/device/status` возвращает текущий epoch/reset phase, если доступна session | Повторить GET/reset status; повторить POST только с тем же resetId и исходным epoch, чтобы получить текущую фазу | Создавать новый resetId автоматически или считать HTTP disconnect отменой. После завершения старый epoch отвергается; GET status с актуальным epoch показывает completed |
+
+Reset POST idempotency привязана к `(deviceEpoch, resetId)`. Параллельный/повторный запрос с той же парой возвращает активный reset state и не запускает вторую очистку. Reset с другим ID пока reset active получает `operation_in_progress`. После завершения повторный POST со старым epoch отклоняется как `device_epoch_mismatch`; статус завершения узнаётся read-only GET с текущим epoch и тем же resetId. Это безопасно при потере HTTP response и не принимает старый epoch.
 
 ## 9. Тестовые сценарии
 
 1. UUID parsing: canonical v4 valid, uppercase normalized, malformed/brace/URN/version-invalid rejected; requestId correlation mismatch rejected.
-2. Первый operationId принят и ровно один adapter call; same ID/same payload последовательно и параллельно при разных requestId возвращает один record.
-3. Same ID, иной SSID/password/type возвращает `idempotency_conflict`, не меняет запись и не вызывает adapter повторно.
-4. Разные operationId одновременно: один принят, второй получает `operation_in_progress`; active `unknown` продолжает удерживать slot.
-5. HTTP response loss после helper commit и socket response loss после side effect; повтор и GET восстанавливают прежнее состояние без повторного вызова adapter.
-6. Разрыв до socket send → `helper_unavailable/not_sent`; разрыв после send → `helper_unavailable/unknown`; никакая transport ошибка не пишет `failed`.
-7. Перезапуск helper на каждом cut point: перед adapter call, после durable `starting`, после side effect до result commit, после result commit. Reconciliation либо находит доказанное состояние, либо возвращает `unknown`, не replay-ит side effect.
-8. Два helper worker/process одновременно пытаются claim-нуть один `accepted`; ровно один CAS меняет состояние на `starting` и вызывает adapter. Crash до claim позволяет безопасно продолжить; crash после durable `starting` никогда не вызывает второй begin.
-9. Status polling timeout оставляет state; поздний status terminal применяет ровно один допустимый переход. `Promise.race` timeout не означает cancellation underlying operation.
-10. Терминальные duplicates после API/helper restart возвращают сохранённый результат; никакой повторной state transition/rollback.
-11. Rollback без resource changes (wrong password) остаётся `not_requested/required:false` и не вызывает adapter; созданный временный профиль с доказанным ownership можно восстановить; активный/используемый чужой или недоказуемый ресурс приводит к запрету side effect и `unknown`.
-12. Rollback: valid failed connect, duplicate/parallel POST, successful connect rejection, unknown connect rejection, missing operation, crash во время rollback и status recovery; side effect rollback ровно один.
-13. Ledger/HMAC: same canonical input gives same HMAC; changed field changes fingerprint; raw password absent in DB dump, WAL, logs, status and errors. Missing/corrupt key with existing DB does not generate a key and blocks connect/rollback; restoring correct key permits reconciliation; versioned rotation retains old verification key until no live row depends on it.
-14. Tombstones: required operationId+expired marker, no SSID/password/fingerprint/key, no TTL deletion, quota blocks new admissions without deleting tombstones; confirmed factory reset clears history only after all operations reconcile and safe network baseline is proven.
-15. Protocol v1↔v2: exact rejection/`unsupported_version`; no fallback; strict fields and frame limit remain enforced.
-16. HTTP response codes/schema and socket error codes are consistent; credentials, fingerprint and key never appear in JSON output.
+2. Device epoch: correct current epoch accepted; missing/malformed, stale epoch after reset and uninstalled future epoch rejected before ledger lookup/admission. Missing/damaged epoch or cross-store disagreement blocks mutations and never auto-generates identity.
+3. Первый `(deviceEpoch, operationId)` принят и ровно один adapter call; same tuple/same payload последовательно и параллельно при разных requestId возвращает один record.
+4. Same tuple, иной SSID/password/type возвращает `idempotency_conflict`; same operationId with old epoch returns `device_epoch_mismatch`; neither changes record nor calls adapter.
+5. Разные operationId одновременно: один принят, второй получает `operation_in_progress`; active `unknown` продолжает удерживать slot.
+6. HTTP response loss после helper commit и socket response loss после side effect; повтор и GET восстанавливают прежнее состояние без повторного вызова adapter.
+7. Разрыв до socket send → `helper_unavailable/not_sent`; разрыв после send → `helper_unavailable/unknown`; никакая transport ошибка не пишет `failed`.
+8. Перезапуск helper на каждом cut point: перед adapter call, после durable `starting`, после side effect до result commit, после result commit. Reconciliation либо находит доказанное состояние, либо возвращает `unknown`, не replay-ит side effect.
+9. Два helper worker/process одновременно пытаются claim-нуть один `accepted`; ровно один CAS меняет состояние на `starting` и вызывает adapter. Crash до claim позволяет безопасно продолжить; crash после durable `starting` никогда не вызывает второй begin.
+10. Status polling timeout оставляет state; поздний status terminal применяет ровно один допустимый переход. `Promise.race` timeout не означает cancellation underlying operation.
+11. Терминальные duplicates после API/helper restart возвращают сохранённый результат; никакой повторной state transition/rollback.
+12. Rollback без resource changes (wrong password) остаётся `not_requested/required:false` и не вызывает adapter; созданный временный профиль с доказанным ownership можно восстановить; активный/используемый чужой или недоказуемый ресурс приводит к запрету side effect и `unknown`.
+13. Rollback: valid failed connect, duplicate/parallel POST, successful connect rejection, unknown connect rejection, missing operation, crash во время rollback и status recovery; side effect rollback ровно один.
+14. Ledger/HMAC: same canonical input gives same HMAC; changed epoch changes fingerprint; raw password absent in DB dump, WAL, logs, status and errors. Missing/corrupt key with existing DB does not generate a key and blocks connect/rollback; restoring correct key permits reconciliation; versioned rotation retains old verification key until no live row depends on it.
+15. Tombstones: composite `(epoch, operationId)`, required expired marker, no SSID/password/fingerprint/key, no TTL deletion, quota blocks new admissions without deleting tombstones; confirmed factory reset clears history only after all operations reconcile and safe network baseline is proven.
+16. Reset crash matrix: crash after DB marker, during preparing, after baseline, after ledger reset, after new epoch, during key write, after valid key before completed; restart never opens mutations early and safely resumes or stays `failed_recovery_required`.
+17. Потеря HTTP-ответа Factory Reset и повтор `(oldEpoch, resetId)` return phase; old epoch after completion rejected; a new resetId cannot run in parallel; connect during any non-completed reset is blocked.
+18. Successful reset verifies fresh epoch, matching keyring/DB/journal, empty operation/tombstone tables; stale client operation never replays under new epoch.
+19. Protocol v1↔v2: exact rejection/`unsupported_version`; no fallback; strict fields and frame limit remain enforced; every v2 request except `get-identity` must carry current epoch.
+20. HTTP response codes/schema and socket error codes are consistent; credentials, fingerprint and key never appear in JSON output.
 
 ## 10. Решения для согласования
 
@@ -343,6 +458,7 @@ Factory reset — отдельная контролируемая процеду
 - `OperationCompletionHandler` и `SetupStateMachine` хранят состояние только в памяти; обработка терминальности — Map с лимитом 256, переход глобально проверяет лишь `CONNECTING`.
 - HTTP status GET не возвращает unknown state из ledger; rollback endpoint напрямую вызывает adapter и не имеет rollback state/idempotency.
 - `UnixSocketClient` использует новый requestId на каждый вызов и не повторяет уже отправленный frame; протокол версии 1 строго отвергает неизвестные поля.
+- Текущий код не имеет `deviceEpoch`, identity manifest, reset journal или Factory Reset endpoint; epoch и reset flow — будущий контракт, не существующая гарантия.
 - Единственный adapter реализации — mock; `helper-entry.js` создаёт mock, реального NetworkManager/D-Bus поведения и reconciliation нет.
 
 ### Несовпадения/уточнения относительно `STAGE2_SPEC.md`
