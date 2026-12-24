@@ -94,6 +94,9 @@ async function startSession() {
     const { token } = await api("/api/v1/bootstrap");
     await api("/api/v1/session", { method: "POST", body: JSON.stringify({ token }) });
     sessionReady = true;
+    // Clear the initial busy state from page load, otherwise
+    // refreshNetworks() returns at its busy guard and the UI wedges.
+    setBusy(false);
     const status = await api("/api/v1/status");
     statusElement.textContent = status.setupMode ? "Зеркало готово к настройке" : "Настройка сейчас недоступна";
     await refreshNetworks();
