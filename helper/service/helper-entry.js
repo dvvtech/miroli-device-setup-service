@@ -28,6 +28,12 @@ const adapter = adapterMode === "dbus-next"
         anchorPath: process.env.MIROLI_SETUP_AP_ANCHOR_PATH || "/etc/miroli/setup-ap-uuid",
       },
       logger: console,
+      // F3: attempt state lives only in this process; before the socket
+      // opens, reconcile with NetworkManager's current facts (verified temp
+      // cleanup / strict AP & permanent checks). Failure latches the
+      // adapter's retry block fail-closed; the socket still opens so Web
+      // can read status, but no connect is accepted until/when safe.
+      requireStartupReconciliation: true,
     })
   : createMockAdapter(
       scenario,
@@ -35,8 +41,15 @@ const adapter = adapterMode === "dbus-next"
       Number(process.env.MIROLI_MOCK_CONNECT_DELAY_MS ?? 0),
     );
 const service = new HelperService({ adapter, logger: console });
-// Startup reconciliation and NetworkManager-restart watching are deferred to
-// a separate task; only per-attempt AP recovery (inside the adapter) is wired.
+// F3: reconcile with NetworkManager BEFORE listen() — no request (and no
+// connect) can reach the Helper before this completes. reconcileStartupOnce
+// never throws; on failure it latches retryBlocked in the adapter.
+if (adapterMode === "dbus-next") {
+  const startup = await adapter.reconcileStartupOnce();
+  if (startup.action === "reconciliation-failed") {
+    console.error(`helper startup reconciliation failed closed (code=${startup.errorCode ?? "unknown"}); connect retry blocked`);
+  }
+}
 const server = await new UnixSocketServer({ path: socketPath, service, allowedUids, allowedGids }).listen();
 const shutdown = async () => { await server.close(); process.exit(0); };
 process.once("SIGINT", shutdown);

@@ -3,7 +3,7 @@ import {
 } from "./nm-dbus-client.js";
 import { TryConnector } from "./try-connect.js";
 import {
-  readApUuidAnchor, restoreSetupAp,
+  readApUuidAnchor, restoreSetupAp, reconcileStartup as reconcileStartupWithClient,
 } from "./setup-ap.js";
 import { WifiSecurity, normalizeWifiSecurity } from "../../src/setup/wifi-security.js";
 
@@ -119,6 +119,11 @@ export class NetworkManagerDbusAdapter {
   // being released into a plain "failed" state. Survives Web restarts:
   // the helper is the source of truth, get-status keeps reporting it.
   #retryBlocked = false;
+  // Set only when the entry point requires startup reconciliation before the
+  // socket opens: tryConnect stays connect_busy until reconcileStartupOnce()
+  // has confirmed a safe state (or latched retryBlocked on ambiguity).
+  #startupBlocked = false;
+  #startupReconciled = false;
   #inSetupSession = false;
   #setupAp = null;
   #logger = null;
@@ -126,11 +131,13 @@ export class NetworkManagerDbusAdapter {
   constructor({
     client = new NmDbusClient(), interfaceName = "wlan0", enableTryConnect = false,
     tryConnectOptions = {}, setupAp = null, logger = null,
+    requireStartupReconciliation = false,
   } = {}) {
     this.#client = client;
     this.#interfaceName = interfaceName;
     this.#setupAp = setupAp;
     this.#logger = logger;
+    this.#startupBlocked = requireStartupReconciliation === true;
     // Stage 3/4 code stays inert until explicitly enabled (gate 1B before real
     // radio use); when enabled, tryConnect is exposed over the wire protocol.
     if (enableTryConnect) {
@@ -224,7 +231,7 @@ export class NetworkManagerDbusAdapter {
 
   tryConnect(credentials) {
     if (!this.#connector) throw radioDisabled();
-    if (this.#currentAttempt || this.#currentRecovery || this.#retryBlocked) {
+    if (this.#currentAttempt || this.#currentRecovery || this.#retryBlocked || this.#startupBlocked) {
       const error = new Error("A connection attempt is already in progress");
       error.code = "connect_busy";
       throw error;
@@ -342,6 +349,90 @@ export class NetworkManagerDbusAdapter {
     ) ?? devices.find((d) => d.interfaceName === this.#interfaceName);
     if (!device) throw new NmDbusUnavailableError(`Wi-Fi device ${this.#interfaceName} not found`);
     return device;
+  }
+
+  /**
+   * Startup reconciliation after a Helper restart (F3), run by the entry
+   * point BEFORE the Unix socket opens. Never throws: any failure to confirm
+   * a safe NetworkManager state latches #retryBlocked (fail-closed) and is
+   * reported as recovery_failed via get-status; no destructive cleanup is
+   * attempted beyond reconcileStartup's own verified-temp deletion, and no
+   * artificial connectGeneration is created (generation stays 0, so a
+   * restarted Web process cannot adopt a restored outcome as a completed
+   * attempt of its own — see api-server's generation>0 guard).
+   *
+   * Restored terminal outcomes (only from current NM facts):
+   *  - connected: a temp was promoted to a verified permanent profile, or a
+   *    strictly owned Miroli permanent profile is Activated+IPv4 on wlan0
+   *    with no own temp remaining (reconcileStartup guarantees the latter);
+   *  - failed: the anchored Setup AP is verified active and no own temp
+   *    remains;
+   *  - otherwise (user/home STA, idle, unverifiable permanent): no outcome
+   *    is claimed and retry is not blocked by startup alone.
+   * Idempotent: a second run re-reads NM facts, deletes nothing that was
+   * already gone, and never deletes permanent/user profiles.
+   */
+  async reconcileStartupOnce() {
+    if (this.#startupReconciled && !this.#retryBlocked) {
+      // Already reconciled cleanly: re-running must stay a no-op for outcome
+      // and retry state (the facts were confirmed in this process).
+      return { action: "already-reconciled" };
+    }
+    const failClosed = (error) => {
+      this.#logger?.warn?.("startup reconciliation failed closed; retry blocked",
+        { code: error?.code, stage: error?.stage });
+      this.#retryBlocked = true;
+      this.#startupBlocked = true;
+      this.#lastConnectOutcome = "recovery_failed";
+      this.#startupReconciled = true;
+      return { action: "reconciliation-failed", errorCode: error?.code ?? null };
+    };
+    try {
+      const expectedApUuid = this.#setupAp ? await this.#expectedApUuid() : null;
+      const promoteTemp = this.#connector
+        ? ({ tempPath, settings }) => this.#connector.promoteExistingTemp({
+            tempPath, settings, interfaceName: this.#interfaceName,
+          })
+        : null;
+      const result = await reconcileStartupWithClient({
+        client: this.#client,
+        expectedApUuid,
+        interfaceName: this.#interfaceName,
+        promoteTemp,
+        ...(this.#setupAp?.restoreOptions ? { restoreOptions: this.#setupAp.restoreOptions } : {}),
+        logger: this.#logger,
+      });
+      this.#startupReconciled = true;
+      this.#startupBlocked = false;
+      if (result.action === "promoted") {
+        const promoted = result.promoted;
+        if (promoted?.outcome === "connected" && promoted.tempDeleted === true) {
+          this.#lastConnectOutcome = "connected";
+        } else {
+          // Promotion finished without the full contract (temp unverified /
+          // not deleted): fail closed, never claim connected.
+          this.#retryBlocked = true;
+          this.#startupBlocked = true;
+          this.#lastConnectOutcome = "recovery_failed";
+        }
+      } else if (result.action === "normal") {
+        // Only a strictly owned permanent profile proves a completed setup;
+        // a user/home STA connection is normal operation with no outcome.
+        this.#lastConnectOutcome = result.permanentActive === true ? "connected" : null;
+      } else if (result.action === "ap-active" || result.action === "ap-restored") {
+        this.#lastConnectOutcome = result.action === "ap-restored" && result.restored !== true
+          ? "recovery_failed" : "failed";
+        if (this.#lastConnectOutcome === "recovery_failed") {
+          this.#retryBlocked = true;
+          this.#startupBlocked = true;
+        }
+      }
+      // "idle": no outcome claimed, retry stays allowed.
+      this.#logger?.info?.("startup reconciliation complete", { action: result.action });
+      return result;
+    } catch (error) {
+      return failClosed(error);
+    }
   }
 
   async getStatus() {

@@ -3,6 +3,34 @@ import { open } from "node:fs/promises";
 import { isOwnTempProfile } from "./try-connect.js";
 
 export const SETUP_AP_PROFILE_ID = "miroli-setup-ap";
+export const PERMANENT_PREFIX = "miroli-permanent-";
+
+function decodeSsid(value) {
+  if (value == null) return "";
+  if (typeof value === "string") return value;
+  if (Buffer.isBuffer(value) || value instanceof Uint8Array) return Buffer.from(value).toString("utf8");
+  if (Array.isArray(value)) return Buffer.from(value.map((n) => Number(n) & 0xff)).toString("utf8");
+  return "";
+}
+
+/**
+ * Strict ownership of a Miroli permanent profile (the TO_DISK profile built
+ * by TryConnector): id suffix equals connection.uuid, wireless infrastructure
+ * bound to the expected interface, non-empty SSID. Anything partially
+ * matching is NOT a verified permanent profile and proves nothing.
+ */
+export function isOwnPermanentProfile(settings, { interfaceName = "wlan0" } = {}) {
+  const con = settings?.connection;
+  if (!con || con.type !== "802-11-wireless") return false;
+  const id = String(con.id ?? "");
+  const uuid = String(con.uuid ?? "");
+  if (!id.startsWith(PERMANENT_PREFIX) || !uuid || id.slice(PERMANENT_PREFIX.length) !== uuid) return false;
+  const wireless = settings?.["802-11-wireless"];
+  if (wireless?.mode !== "infrastructure") return false;
+  if (con["interface-name"] !== interfaceName) return false;
+  if (!decodeSsid(wireless?.ssid)) return false;
+  return true;
+}
 export const DEFAULT_AP_ANCHOR_PATH = "/etc/miroli/setup-ap-uuid";
 const ACTIVATED = 2;
 const DEACTIVATED = 4;
@@ -270,6 +298,7 @@ export async function reconcileStartup({
   setupTriggered = false,
   wasInSetupSession = false,
   promoteTemp = null,
+  interfaceName = "wlan0",
   restoreOptions = {},
   logger = null,
 } = {}) {
@@ -284,7 +313,19 @@ export async function reconcileStartup({
   const actives = await client.getActiveConnections();
   const tempPaths = new Set(temps.map((t) => t.path));
 
-  const activatedTemp = actives.find((a) => isWorking(a) && tempPaths.has(a.connection));
+  // Device-scoped facts: "working" must be on the expected Wi-Fi device.
+  // Clients without getDevices (minimal test doubles) keep the legacy
+  // behaviour (device check skipped); a present-but-unreadable device list
+  // propagates and fails closed in the caller.
+  let devicePath = null;
+  if (typeof client.getDevices === "function") {
+    const devices = await client.getDevices();
+    devicePath = devices.find((d) => d.interfaceName === interfaceName && d.deviceType === 2)?.path ?? null;
+  }
+  const onDevice = (a) => devicePath === null || (Array.isArray(a?.devices) && a.devices.includes(devicePath));
+  const workingOnDevice = (a) => isWorking(a) && onDevice(a);
+
+  const activatedTemp = actives.find((a) => workingOnDevice(a) && tempPaths.has(a.connection));
   if (activatedTemp) {
     if (!promoteTemp) {
       throw new SetupApError("temp_promotion_unavailable",
@@ -293,7 +334,15 @@ export async function reconcileStartup({
     }
     const settings = await client.getProfileSettings(activatedTemp.connection, { includeSecrets: true });
     const promoted = await promoteTemp({ tempPath: activatedTemp.connection, settings, active: activatedTemp });
-    return { action: "promoted", tempPath: activatedTemp.connection, promoted };
+    // A promoted outcome is only clean when no other verified temp survives.
+    let deletedTemp = false;
+    for (const temp of temps) {
+      if (temp.path === activatedTemp.connection) continue;
+      await deleteVerifiedTemp(client, { tempPath: temp.path, expectedUuid: temp.uuid });
+      deletedTemp = true;
+      logger?.warn?.("reconcileStartup: deleted leftover temp profile", { path: temp.path });
+    }
+    return { action: "promoted", tempPath: activatedTemp.connection, promoted, deletedTemp };
   }
 
   let deletedTemp = false;
@@ -304,10 +353,45 @@ export async function reconcileStartup({
   }
 
   const ap = expectedApUuid ? await findSetupApProfile(client, expectedApUuid).catch(() => null) : null;
-  const homeActive = actives.some((a) => isWorking(a) && (!ap || a.connection !== ap.path) && a.id !== SETUP_AP_PROFILE_ID);
-  if (homeActive) return { action: "normal", deletedTemp };
-  const apActive = actives.some((a) => isWorking(a) && (a.id === SETUP_AP_PROFILE_ID || (ap && a.connection === ap.path)));
-  if (apActive) return { action: "ap-active", deletedTemp };
+  const apUuidLc = expectedApUuid ? String(expectedApUuid).toLowerCase() : null;
+  const isApActiveCandidate = (a) => a.id === SETUP_AP_PROFILE_ID
+    || (ap && a.connection === ap.path)
+    || (apUuidLc && String(a.uuid ?? "").toLowerCase() === apUuidLc);
+  // Strict AP confirmation: anchored UUID + trusted AP profile path +
+  // Activated + IPv4 on the expected device. An AP-shaped active connection
+  // that cannot be confirmed this way is ambiguous state, not "idle".
+  const apActive = actives.find((a) => workingOnDevice(a) && ap && a.connection === ap.path
+    && String(a.uuid ?? "").toLowerCase() === apUuidLc);
+  const apCandidateUnverified = actives.find((a) => onDevice(a) && isApActiveCandidate(a) && a !== apActive);
+  if (apCandidateUnverified) {
+    throw new SetupApError("setup_ap_ambiguous",
+      "An AP-shaped active connection could not be verified against the anchored Setup AP UUID/device/IPv4",
+      { stage: "verify-ap", deletedTemp, connection: apCandidateUnverified.connection ?? null });
+  }
+  if (apActive) {
+    return {
+      action: "ap-active", deletedTemp,
+      apActiveConnection: { path: apActive.connection, uuid: apActive.uuid, id: apActive.id },
+    };
+  }
+
+  const home = actives.find((a) => workingOnDevice(a) && !isApActiveCandidate(a));
+  if (home) {
+    // A "connected" outcome may only be derived from a strictly owned
+    // Miroli permanent profile that is this active connection (path + UUID
+    // must match the active object); any other working STA profile (user /
+    // home network) is normal operation, never a restored attempt outcome.
+    let permanentActive = false;
+    const homeSettings = await client.getProfileSettings(home.connection).catch(() => null);
+    if (homeSettings && isOwnPermanentProfile(homeSettings, { interfaceName })
+      && String(homeSettings.connection.uuid).toLowerCase() === String(home.uuid ?? "").toLowerCase()) {
+      permanentActive = true;
+    }
+    return {
+      action: "normal", deletedTemp, permanentActive,
+      homeActiveConnection: { path: home.connection, uuid: home.uuid, id: home.id },
+    };
+  }
 
   const triggered = setupTriggered || wasInSetupSession;
   if (!triggered) return { action: "idle", reason: "setup_not_triggered", deletedTemp };

@@ -20,6 +20,7 @@ function unknownObjectError() {
   return new NmDbusUnavailableError("NetworkManager properties is unavailable", { cause });
 }
 import { buildConnectionSettings } from "../../helper/network/try-connect.js";
+import { readFile } from "node:fs/promises";
 
 const AP_UUID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 const OLD_UUID = "11111111-1111-4111-8111-111111111111";
@@ -639,4 +640,226 @@ test("adapter: fast successful recovery still reports plain failed and retry is 
     assert.equal((await adapter.getStatus()).connectOutcome, "failed",
       "confirmed AP recovery reports plain failed, not a latched block");
   }
+});
+
+// --- F3 startup reconciliation (adapter.reconcileStartupOnce) -----------------
+
+const PERM_UUID = "44444444-4444-4444-8444-444444444444";
+
+function permanentProfile(uuid, ssid = "HomeNet", { idUuid = uuid } = {}) {
+  return {
+    connection: {
+      id: `miroli-permanent-${idUuid}`, uuid, type: "802-11-wireless",
+      autoconnect: true, "interface-name": "wlan0",
+    },
+    "802-11-wireless": { ssid: Buffer.from(ssid), mode: "infrastructure" },
+    ipv4: { method: "auto" },
+    ipv6: { method: "auto" },
+  };
+}
+
+function startupAdapter(client, { enableTryConnect = true } = {}) {
+  let n = 0;
+  return new NetworkManagerDbusAdapter({
+    client, enableTryConnect,
+    setupAp: { expectedApUuid: AP_UUID },
+    requireStartupReconciliation: true,
+    tryConnectOptions: { timeoutMs: 2000, pollIntervalMs: 1, uuidFactory: () => `startup-uuid-${++n}` },
+  });
+}
+
+function assertConnectBlocked(adapter) {
+  assert.throws(() => adapter.tryConnect({ ssid: "HomeNet", password: "secret-home-pw" }),
+    (e) => e.code === "connect_busy");
+}
+
+test("F3-A/N: clean startup (no temps) claims no outcome and does not block retry", async () => {
+  const client = new FakeClient();
+  client.profiles.delete("/Settings/90");
+  const adapter = startupAdapter(client);
+  const result = await adapter.reconcileStartupOnce();
+  assert.equal(result.action, "idle");
+  assert.equal(client.mutations().length, 0);
+  const status = await adapter.getStatus();
+  assert.equal(status.connectOutcome, null);
+  assert.equal(status.connectGeneration, 0, "no artificial generation created");
+  assert.deepEqual(adapter.tryConnect({ ssid: "HomeNet", password: "secret-home-pw" }), { accepted: true });
+  await adapter.waitForCurrentAttempt().catch(() => {});
+});
+
+test("F3-B: verified own inactive temp is deleted and confirmed gone; others kept", async () => {
+  const client = new FakeClient();
+  const adapter = startupAdapter(client);
+  await adapter.reconcileStartupOnce();
+  assert.ok(!client.profiles.has("/Settings/90"), "triple-verified temp deleted");
+  assert.ok(client.profiles.has("/Settings/91"), "lookalike kept");
+  assert.ok(client.profiles.has("/Settings/1"), "home profile kept");
+  assert.ok(client.profiles.has("/Settings/50"), "AP profile kept");
+  assert.deepEqual(client.mutations().filter((c) => c.m === "delete").map((c) => c.path), ["/Settings/90"]);
+  assert.deepEqual(client.mutations().filter((c) => c.m === "activate"), []);
+});
+
+test("F3-C: permanent and same-SSID profiles are never deleted at startup", async () => {
+  const client = new FakeClient();
+  client.profiles.set("/Settings/60", permanentProfile(PERM_UUID));
+  // User profile with the very same SSID as the temp profile.
+  client.profiles.set("/Settings/61", profile("user-oldnet", HOME_UUID, "OldNet"));
+  const adapter = startupAdapter(client);
+  await adapter.reconcileStartupOnce();
+  assert.ok(client.profiles.has("/Settings/60"), "permanent kept");
+  assert.ok(client.profiles.has("/Settings/61"), "same-SSID user profile kept");
+  assert.ok(!client.mutations().some((c) => c.path === "/Settings/60" || c.path === "/Settings/61"));
+});
+
+test("F3-D/F: working home STA at startup is normal — no outcome, no AP activation, no block", async () => {
+  const client = new FakeClient();
+  client.presetActive({ connection: "/Settings/1", uuid: HOME_UUID, id: "netplan-home" });
+  const adapter = startupAdapter(client);
+  const result = await adapter.reconcileStartupOnce();
+  assert.equal(result.action, "normal");
+  assert.equal(result.permanentActive, false);
+  assert.equal(client.mutations().filter((c) => c.m === "activate").length, 0, "AP not activated");
+  const status = await adapter.getStatus();
+  assert.equal(status.connectOutcome, null, "user home connection is not a restored attempt outcome");
+  assert.deepEqual(adapter.tryConnect({ ssid: "HomeNet", password: "secret-home-pw" }), { accepted: true });
+  await adapter.waitForCurrentAttempt().catch(() => {});
+});
+
+test("F3-E: correctly active Setup AP (anchored UUID + Activated + IPv4 on wlan0) is not re-activated", async () => {
+  const client = new FakeClient();
+  client.presetActive({ connection: "/Settings/50", uuid: AP_UUID, id: "miroli-setup-ap" });
+  const adapter = startupAdapter(client);
+  const result = await adapter.reconcileStartupOnce();
+  assert.equal(result.action, "ap-active");
+  assert.equal(client.mutations().filter((c) => c.m === "activate").length, 0);
+  const status = await adapter.getStatus();
+  assert.equal(status.connectOutcome, "failed");
+  assert.equal(status.apActive, true);
+});
+
+test("F3-E2: AP-shaped active connection with a foreign UUID fails closed, temp untouched AP not activated", async () => {
+  const client = new FakeClient();
+  client.presetActive({ connection: "/Settings/50", uuid: FOREIGN_ID_UUID, id: "miroli-setup-ap" });
+  const adapter = startupAdapter(client);
+  const result = await adapter.reconcileStartupOnce();
+  assert.equal(result.action, "reconciliation-failed");
+  assertConnectBlocked(adapter);
+  assert.equal((await adapter.getStatus()).connectOutcome, "recovery_failed");
+  assert.equal(client.mutations().filter((c) => c.m === "activate").length, 0);
+});
+
+test("F3-G: unknown / partially matching profiles are left untouched", async () => {
+  const client = new FakeClient();
+  client.profiles.set("/Settings/62", {
+    connection: { id: `miroli-setup-${OLD_UUID}`, uuid: HOME_UUID, type: "802-11-wireless" },
+    "802-11-wireless": { ssid: Buffer.from("Whatever"), mode: "infrastructure" },
+  });
+  const adapter = startupAdapter(client);
+  await adapter.reconcileStartupOnce();
+  assert.ok(client.profiles.has("/Settings/91"));
+  assert.ok(client.profiles.has("/Settings/62"));
+  assert.ok(!client.mutations().some((c) => c.path === "/Settings/91" || c.path === "/Settings/62"));
+});
+
+test("F3-H: temp deletion failure fails closed (recovery_failed + retry blocked)", async () => {
+  const client = new FakeClient();
+  client.deleteConnection = async (p) => { client.calls.push({ m: "delete", path: p }); throw new Error("NM refused delete"); };
+  const adapter = startupAdapter(client);
+  const result = await adapter.reconcileStartupOnce();
+  assert.equal(result.action, "reconciliation-failed");
+  assert.ok(client.profiles.has("/Settings/90"), "temp kept when delete fails");
+  assertConnectBlocked(adapter);
+  assert.equal((await adapter.getStatus()).connectOutcome, "recovery_failed");
+});
+
+test("F3-I: NetworkManager unavailable at startup — no cleanup, connect blocked", async () => {
+  const client = new FakeClient();
+  client.listProfilePaths = async () => { throw new Error("NM unreachable"); };
+  const adapter = startupAdapter(client);
+  const result = await adapter.reconcileStartupOnce();
+  assert.equal(result.action, "reconciliation-failed");
+  assert.equal(client.mutations().length, 0, "no destructive cleanup without NM facts");
+  assertConnectBlocked(adapter);
+  assert.equal((await adapter.getStatus()).connectOutcome, "recovery_failed");
+});
+
+test("F3-J: repeated startup reconciliation is idempotent", async () => {
+  const client = new FakeClient();
+  client.profiles.set("/Settings/60", permanentProfile(PERM_UUID));
+  const adapter = startupAdapter(client);
+  await adapter.reconcileStartupOnce();
+  const afterFirst = [...client.profiles.keys()].sort();
+  const deletesAfterFirst = client.mutations().filter((c) => c.m === "delete").length;
+  const second = await adapter.reconcileStartupOnce();
+  assert.equal(second.action, "already-reconciled");
+  assert.deepEqual([...client.profiles.keys()].sort(), afterFirst);
+  assert.equal(client.mutations().filter((c) => c.m === "delete").length, deletesAfterFirst);
+  // Direct reconcileStartup is likewise safe to re-run on the cleaned state.
+  const again = await reconcileStartup({ client, expectedApUuid: AP_UUID });
+  assert.equal(again.action, "idle");
+  assert.ok(client.profiles.has("/Settings/60"));
+});
+
+test("F3-K: connected restored only for strictly owned permanent Activated+IPv4 with no temp", async () => {
+  const client = new FakeClient();
+  client.profiles.delete("/Settings/90");
+  client.profiles.set("/Settings/60", permanentProfile(PERM_UUID));
+  client.presetActive({ connection: "/Settings/60", uuid: PERM_UUID, id: `miroli-permanent-${PERM_UUID}` });
+  const adapter = startupAdapter(client);
+  const result = await adapter.reconcileStartupOnce();
+  assert.equal(result.action, "normal");
+  assert.equal(result.permanentActive, true);
+  const status = await adapter.getStatus();
+  assert.equal(status.connectOutcome, "connected");
+  assert.equal(status.connectGeneration, 0);
+});
+
+test("F3-L: ambiguous permanent profile (id/uuid mismatch) never yields connected", async () => {
+  const client = new FakeClient();
+  client.profiles.delete("/Settings/90");
+  client.profiles.set("/Settings/60", permanentProfile(PERM_UUID, "HomeNet", { idUuid: HOME_UUID }));
+  client.presetActive({ connection: "/Settings/60", uuid: PERM_UUID, id: `miroli-permanent-${HOME_UUID}` });
+  const adapter = startupAdapter(client);
+  const result = await adapter.reconcileStartupOnce();
+  assert.equal(result.action, "normal");
+  assert.equal(result.permanentActive, false);
+  assert.equal((await adapter.getStatus()).connectOutcome, null, "no false connected");
+  assert.deepEqual(adapter.tryConnect({ ssid: "HomeNet", password: "secret-home-pw" }), { accepted: true });
+  await adapter.waitForCurrentAttempt().catch(() => {});
+});
+
+test("F3-M: retry is blocked before reconciliation completes; entry reconciles before listen()", async () => {
+  const client = new FakeClient();
+  const adapter = startupAdapter(client);
+  assertConnectBlocked(adapter);
+  const entry = await readFile(new URL("../../helper/service/helper-entry.js", import.meta.url), "utf8");
+  const reconcileIdx = entry.indexOf("reconcileStartupOnce()");
+  const listenIdx = entry.indexOf(".listen()");
+  assert.ok(reconcileIdx > 0 && listenIdx > reconcileIdx,
+    "helper-entry awaits reconciliation before opening the Unix socket");
+});
+
+test("F3-promoted: activated temp is promoted at startup and reports connected", async () => {
+  const client = new FakeClient();
+  client.presetActive({ connection: "/Settings/90", uuid: OLD_UUID, id: `miroli-setup-${OLD_UUID}` });
+  const adapter = startupAdapter(client);
+  const result = await adapter.reconcileStartupOnce();
+  assert.equal(result.action, "promoted");
+  assert.equal(result.promoted.outcome, "connected");
+  assert.equal(result.promoted.tempDeleted, true);
+  assert.ok(!client.profiles.has("/Settings/90"), "temp gone after promotion");
+  assert.ok([...client.profiles.values()].some((p) => p.connection.id.startsWith("miroli-permanent-")),
+    "permanent profile created by promotion");
+  assert.equal((await adapter.getStatus()).connectOutcome, "connected");
+});
+
+test("F3-promoted-blocked: activated temp without a promoter (radio disabled) fails closed, temp kept", async () => {
+  const client = new FakeClient();
+  client.presetActive({ connection: "/Settings/90", uuid: OLD_UUID, id: `miroli-setup-${OLD_UUID}` });
+  const adapter = startupAdapter(client, { enableTryConnect: false });
+  const result = await adapter.reconcileStartupOnce();
+  assert.equal(result.action, "reconciliation-failed");
+  assert.ok(client.profiles.has("/Settings/90"), "unverifiable-promotion temp left untouched");
+  assert.equal(client.mutations().filter((c) => c.m === "activate").length, 0);
+  assert.equal((await adapter.getStatus()).connectOutcome, "recovery_failed");
 });
