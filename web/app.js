@@ -102,6 +102,10 @@ async function startSession() {
     setBusy(false);
     await refreshNetworks();
   } catch (error) {
+    // Release the initial busy state even on failure: without a session
+    // sessionReady keeps the controls disabled, with one the user can
+    // retry refreshing the network list.
+    setBusy(false);
     statusElement.textContent = "Не удалось открыть локальную настройку";
     showMessage(displayError(error), "error");
   }

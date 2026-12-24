@@ -121,3 +121,47 @@ test("app.js keeps Refresh disabled until status resolves and ignores clicks dur
   assert.equal(byId("refresh").disabled, false);
   assert.deepEqual(byId("network").options.map((option) => option.value), ["", "Example-Home"]);
 });
+
+test("app.js releases busy state when status fails so the user can retry refreshing", async () => {
+  const source = await readFile(new URL("../../web/app.js", import.meta.url), "utf8");
+  const elements = new Map();
+  const byId = (id) => {
+    if (!elements.has(id)) elements.set(id, new StubElement(id));
+    return elements.get(id);
+  };
+  const calls = [];
+  const document = {
+    querySelector: (selector) => byId(selector.replace(/^#/, "")),
+    createElement: (tag) => new StubElement(tag),
+  };
+  const fetch = async (path, options = {}) => {
+    calls.push({ path, method: options.method ?? "GET" });
+    const reply = (status, payload) => ({ ok: status >= 200 && status < 300, status, json: async () => payload });
+    if (path === "/api/v1/bootstrap") return reply(200, { token: "test-bootstrap-token" });
+    if (path === "/api/v1/session") return reply(201, { authenticated: true });
+    if (path === "/api/v1/status") return reply(500, { error: "operation_failed" });
+    if (path === "/api/v1/wifi/networks") {
+      return reply(200, { networks: [{ ssid: "Example-Home", signal: 80, security: "WPA2-PSK" }] });
+    }
+    return reply(404, { error: "operation_failed" });
+  };
+
+  vm.runInNewContext(source, { document, fetch, console }, { filename: "app.js" });
+  await flush();
+
+  // Session was created but status failed: initialization stops in catch,
+  // yet busy must be released so Refresh is usable again.
+  assert.deepEqual(
+    calls.map((call) => `${call.method} ${call.path}`),
+    ["GET /api/v1/bootstrap", "POST /api/v1/session", "GET /api/v1/status"],
+  );
+  assert.equal(byId("status").textContent, "Не удалось открыть локальную настройку");
+  assert.equal(byId("refresh").disabled, false);
+
+  byId("refresh").listeners.click();
+  await flush();
+
+  assert.equal(calls.filter((call) => call.path === "/api/v1/wifi/networks").length, 1);
+  assert.deepEqual(byId("network").options.map((option) => option.value), ["", "Example-Home"]);
+  assert.equal(byId("refresh").disabled, false);
+});
