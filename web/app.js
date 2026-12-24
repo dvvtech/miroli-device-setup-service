@@ -41,7 +41,7 @@ function selectNetwork(ssid) {
   for (const item of networkItems) {
     const selected = item.value === ssid;
     item.dataset.selected = selected ? "true" : "false";
-    item.setAttribute("aria-selected", String(selected));
+    item.setAttribute("aria-pressed", String(selected));
   }
   setBusy(false);
 }
@@ -107,8 +107,7 @@ async function refreshNetworks() {
       item.dataset.ssid = network.ssid;
       item.dataset.secured = String(secured);
       item.dataset.selected = "false";
-      item.setAttribute("role", "option");
-      item.setAttribute("aria-selected", "false");
+      item.setAttribute("aria-pressed", "false");
       item.setAttribute("aria-label", secured ? `${network.ssid}, защищённая сеть` : network.ssid);
       item.addEventListener("click", () => selectNetwork(network.ssid));
 

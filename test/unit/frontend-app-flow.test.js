@@ -178,6 +178,7 @@ function collectText(element) {
 
 test("app.js shows SSID with a lock for secured networks only, without security label or signal", async () => {
   const source = await readFile(new URL("../../web/app.js", import.meta.url), "utf8");
+  const html = await readFile(new URL("../../web/index.html", import.meta.url), "utf8");
   const elements = new Map();
   const byId = (id) => {
     if (!elements.has(id)) elements.set(id, new StubElement(id));
@@ -211,6 +212,16 @@ test("app.js shows SSID with a lock for secured networks only, without security 
   assert.deepEqual(items.map((item) => item.value), ["Secure-Home", "Cafe-Guest", "Future-Net"]);
   assert.deepEqual(items.map((item) => item.dataset.ssid), ["Secure-Home", "Cafe-Guest", "Future-Net"]);
 
+  // Accessibility semantics: plain group of toggle buttons, not listbox/option.
+  assert.match(html, /id="network"[^>]*role="group"/u);
+  assert.doesNotMatch(html, /role="listbox"/u);
+  assert.equal(source.includes('setAttribute("role", "option")'), false);
+  for (const item of items) {
+    assert.equal(item.attributes.role, undefined);
+    assert.equal(item.attributes["aria-selected"], undefined);
+    assert.equal(item.attributes["aria-pressed"], "false");
+  }
+
   // SSID is displayed exactly, and neither security labels nor signal percentages leak into visible text.
   const visibleText = items.map(collectText).join(" ");
   assert.equal(collectText(items[0]).includes("Secure-Home"), true);
@@ -235,7 +246,9 @@ test("app.js shows SSID with a lock for secured networks only, without security 
   // Selection still drives the connect flow: pick the secured network, then type a password.
   items[0].listeners.click();
   assert.equal(items[0].dataset.selected, "true");
-  assert.equal(items[0].attributes["aria-selected"], "true");
+  assert.equal(items[0].attributes["aria-pressed"], "true");
+  assert.equal(items[1].attributes["aria-pressed"], "false");
+  assert.equal(items[2].attributes["aria-pressed"], "false");
   byId("password").value = "correct-password";
   byId("password").listeners.input();
   assert.equal(byId("connect").disabled, false);
