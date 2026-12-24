@@ -8,7 +8,7 @@ import { WifiSecurity, normalizeWifiSecurity } from "../../src/setup/wifi-securi
 import { validateWifiCredentials } from "../../src/setup/wifi-credentials.js";
 import {
   TryConnector, buildConnectionSettings, wirelessSecuritySettings,
-  securityMatchesSettings, securityFromSettings, PMF_OPTIONAL, PMF_REQUIRED,
+  securityMatchesSettings, securityFromSettings, PMF_DEFAULT, PMF_DISABLE, PMF_OPTIONAL, PMF_REQUIRED,
 } from "../../helper/network/try-connect.js";
 import { securityLabel, NetworkManagerDbusAdapter } from "../../helper/network/network-manager-dbus-adapter.js";
 import { wrapDbusSettings } from "../../helper/network/nm-dbus-client.js";
@@ -129,6 +129,36 @@ test("security readback matching and derivation from existing profile settings",
   assert.equal(securityFromSettings(settings("WPA2/WPA3")), "WPA2/WPA3");
   assert.equal(securityFromSettings(settings("Open", null)), "Open");
   assert.equal(securityFromSettings({ "802-11-wireless-security": { "key-mgmt": "wpa-eap" } }), null);
+});
+
+test("strict WPA2 readback: only absent pmf or pmf=default matches WPA2-PSK", () => {
+  const withPmf = (pmf) => ({
+    "802-11-wireless-security": {
+      "key-mgmt": "wpa-psk", psk: PW, ...(pmf === undefined ? {} : { pmf }),
+    },
+  });
+  // Shapes the WPA2 builder emits (no pmf) or NM may materialize (default).
+  assert.equal(securityMatchesSettings(withPmf(undefined), "WPA2-PSK"), true);
+  assert.equal(securityMatchesSettings(withPmf(PMF_DEFAULT), "WPA2-PSK"), true);
+  assert.equal(securityMatchesSettings(settings("WPA2-PSK"), "WPA2-PSK"), true);
+  // Every non-default pmf is a different mode's encoding, never WPA2.
+  assert.equal(securityMatchesSettings(withPmf(PMF_OPTIONAL), "WPA2-PSK"), false);
+  assert.equal(securityMatchesSettings(withPmf(PMF_REQUIRED), "WPA2-PSK"), false);
+  assert.equal(securityMatchesSettings(withPmf(PMF_DISABLE), "WPA2-PSK"), false);
+  // Transition readback is unchanged: pmf=optional still matches transition.
+  assert.equal(securityMatchesSettings(withPmf(PMF_OPTIONAL), "WPA2/WPA3"), true);
+  assert.equal(securityMatchesSettings(withPmf(PMF_DEFAULT), "WPA2/WPA3"), false);
+  assert.equal(securityMatchesSettings(withPmf(undefined), "WPA2/WPA3"), false);
+
+  // Derivation mirrors the same strict distinction for promotion.
+  assert.equal(securityFromSettings(withPmf(undefined)), "WPA2-PSK");
+  assert.equal(securityFromSettings(withPmf(PMF_DEFAULT)), "WPA2-PSK");
+  assert.equal(securityFromSettings(withPmf(PMF_OPTIONAL)), "WPA2/WPA3");
+  assert.equal(securityFromSettings(withPmf(PMF_REQUIRED)), null);
+  assert.equal(securityFromSettings(withPmf(PMF_DISABLE)), null);
+  assert.equal(securityFromSettings(settings("WPA3-SAE")), "WPA3-SAE");
+  assert.equal(securityFromSettings(settings("WPA2/WPA3")), "WPA2/WPA3");
+  assert.equal(securityFromSettings(settings("Open", null)), "Open");
 });
 
 // --- TryConnector lifecycle with fake NM client ------------------------------

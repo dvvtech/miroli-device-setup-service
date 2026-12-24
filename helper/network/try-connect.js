@@ -44,6 +44,7 @@ export function isOwnTempProfile(settings, { expectedUuid = null, expectedSsid =
 
 // NMSettingWirelessSecurityPmf values (NetworkManager 1.52.1):
 // 0 = default, 1 = disable, 2 = optional, 3 = required.
+export const PMF_DEFAULT = 0;
 export const PMF_DISABLE = 1;
 export const PMF_OPTIONAL = 2;
 export const PMF_REQUIRED = 3;
@@ -108,15 +109,21 @@ export function securityMatchesSettings(settings, security) {
   if (mode === WifiSecurity.WPA2_WPA3_TRANSITION) {
     return section["key-mgmt"] === "wpa-psk" && section.pmf === PMF_OPTIONAL;
   }
-  return section["key-mgmt"] === "wpa-psk" && section.pmf !== PMF_REQUIRED;
+  // WPA2_PSK profiles are built without a pmf override, so only an absent
+  // pmf or the explicit default (0) matches. pmf=optional is the transition
+  // encoding, and required/disable are shapes the WPA2 builder never emits;
+  // accepting any of them would let another mode pass WPA2 readback.
+  return section["key-mgmt"] === "wpa-psk"
+    && (section.pmf === undefined || section.pmf === PMF_DEFAULT);
 }
 
 /**
  * Derive the security mode of a temp profile being promoted after a helper
  * restart, from its own settings (the only evidence available then). Our
  * created profiles encode the mode unambiguously: sae+pmf-required is
- * WPA3_SAE, wpa-psk+pmf-optional is transition, other wpa-psk is WPA2_PSK,
- * and a profile without a security section is Open. Returns null otherwise.
+ * WPA3_SAE, wpa-psk+pmf-optional is transition, wpa-psk with pmf absent or
+ * default is WPA2_PSK, and a profile without a security section is Open.
+ * Any other pmf value is a shape our builder never emits: null.
  */
 export function securityFromSettings(settings) {
   const section = settings?.["802-11-wireless-security"];
@@ -125,7 +132,8 @@ export function securityFromSettings(settings) {
   if (section["key-mgmt"] === "wpa-psk" && section.pmf === PMF_OPTIONAL) {
     return WifiSecurity.WPA2_WPA3_TRANSITION;
   }
-  if (section["key-mgmt"] === "wpa-psk") return WifiSecurity.WPA2_PSK;
+  if (section["key-mgmt"] === "wpa-psk"
+    && (section.pmf === undefined || section.pmf === PMF_DEFAULT)) return WifiSecurity.WPA2_PSK;
   return null;
 }
 
