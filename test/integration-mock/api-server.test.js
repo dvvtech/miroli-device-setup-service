@@ -462,6 +462,60 @@ test("recovery_failed outcome: state stays RECOVERY (never CONNECTED/SETUP_READY
   assert.equal(after.connectOutcome, "recovery_failed");
 });
 
+test("Web restart with a surviving helper: recovery_failed is adopted from helper status and retry stays 409", async (t) => {
+  // Same adapter instance across both Web servers stands in for the helper
+  // process that keeps running (and keeps its latch) while Web restarts.
+  class RecoveryFailedAdapter {
+    generation = 0;
+    outcome = null;
+    tryConnectCalls = 0;
+    finishIncomplete = null;
+    attempt = null;
+    tryConnect() {
+      this.tryConnectCalls += 1;
+      this.generation += 1;
+      this.outcome = null;
+      this.attempt = new Promise((resolve) => {
+        this.finishIncomplete = () => {
+          this.outcome = "recovery_failed";
+          resolve({ outcome: "connected", tempDeleted: false });
+        };
+      });
+      return { accepted: true };
+    }
+    async getStatus() {
+      return { connectGeneration: this.generation, connectOutcome: this.outcome };
+    }
+  }
+  const adapter = new RecoveryFailedAdapter();
+
+  // First Web process: drive the attempt to recovery_failed, then stop it.
+  const first = await createRunningServer({ adapter, radioGate: true });
+  const firstAuth = await authenticate(first.baseUrl);
+  const accepted = await postConnect(first.baseUrl, firstAuth.cookie, { ssid: "Example-Home", password: "synthetic-test-secret", security: "WPA2-PSK" });
+  assert.equal(accepted.status, 202);
+  adapter.finishIncomplete();
+  await adapter.attempt;
+  const firstStatus = await (await fetch(`${first.baseUrl}/api/v1/status`, { headers: { cookie: firstAuth.cookie } })).json();
+  assert.equal(firstStatus.state, "RECOVERY");
+  assert.equal(firstStatus.connectOutcome, "recovery_failed");
+  await first.instance.stopListener();
+
+  // Second Web process (fresh state machine/sessions, same helper adapter):
+  // status must adopt the helper's latched recovery_failed, and POST must
+  // be refused with 409 without calling tryConnect again.
+  const second = await createRunningServer({ adapter, radioGate: true });
+  t.after(() => second.instance.stopListener());
+  const secondAuth = await authenticate(second.baseUrl);
+  const adopted = await (await fetch(`${second.baseUrl}/api/v1/status`, { headers: { cookie: secondAuth.cookie } })).json();
+  assert.equal(adopted.connectOutcome, "recovery_failed", "fresh Web adopts the helper latch via existing get-status");
+  assert.equal(adopted.state, "RECOVERY");
+  const retry = await postConnect(second.baseUrl, secondAuth.cookie, { ssid: "Example-Home", password: "synthetic-test-secret", security: "WPA2-PSK" });
+  assert.equal(retry.status, 409);
+  assert.deepEqual(await retry.json(), { error: "connect_busy" });
+  assert.equal(adapter.tryConnectCalls, 1, "helper tryConnect must not be called again after Web restart");
+});
+
 test("listener stops when setup mode is disabled", async (t) => {
   const { instance, baseUrl } = await createRunningServer();
   t.after(() => instance.stopListener());

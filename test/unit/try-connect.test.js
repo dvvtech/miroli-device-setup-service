@@ -24,6 +24,7 @@ function dbusError(type, text = "bus error") {
 const OLD_UUID = "11111111-1111-4111-8111-111111111111";
 const FOREIGN_UUID_IN_ID = "22222222-2222-4222-8222-222222222222";
 const HOME_UUID = "33333333-3333-4333-8333-333333333333";
+const AP_UUID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 
 function settingsFor({ id, uuid, ssid = "HomeNet", type = "802-11-wireless" }) {
   return {
@@ -34,10 +35,11 @@ function settingsFor({ id, uuid, ssid = "HomeNet", type = "802-11-wireless" }) {
 }
 
 class FakeNmClient {
-  constructor({ tempBehavior = "ok", permanentBehavior = "ok", throwOnPermanentCreate = false, holdActivation = false, failPermanentDelete = false, failTempDeleteAfterPermanent = false, tempMismatchAfterPermanent = false, hangOn = null, latePermanentCreateMs = 0, hangPermanentCreate = false } = {}) {
+  constructor({ tempBehavior = "ok", permanentBehavior = "ok", throwOnPermanentCreate = false, holdActivation = false, failPermanentDelete = false, failTempDeleteAfterPermanent = false, tempMismatchAfterPermanent = false, withApProfile = false, hangOn = null, latePermanentCreateMs = 0, hangPermanentCreate = false } = {}) {
     this.failPermanentDelete = failPermanentDelete;
     this.failTempDeleteAfterPermanent = failTempDeleteAfterPermanent;
     this.tempMismatchAfterPermanent = tempMismatchAfterPermanent;
+    this.withApProfile = withApProfile;
     this.permanentCreated = false;
     this.hangOn = hangOn;
     this.latePermanentCreateMs = latePermanentCreateMs;
@@ -48,6 +50,12 @@ class FakeNmClient {
       // Lookalike: id suffix != connection.uuid, so the triple check must refuse it.
       ["/Settings/91", settingsFor({ id: `miroli-setup-${FOREIGN_UUID_IN_ID}`, uuid: HOME_UUID, ssid: "HomeNet" })],
       ["/Settings/1", { connection: { id: "netplan-home", uuid: HOME_UUID, type: "802-11-wireless" }, "802-11-wireless": { ssid: Buffer.from("HomeNet") } }],
+      // Opt-in Setup AP profile for adapter AP-recovery scenarios.
+      ...(withApProfile ? [["/Settings/50", {
+        connection: { id: "miroli-setup-ap", uuid: AP_UUID, type: "802-11-wireless" },
+        "802-11-wireless": { ssid: Buffer.from("Miroli-Setup-TEST"), mode: "ap" },
+        ipv4: { method: "shared" },
+      }]] : []),
     ]);
     this.tempBehavior = tempBehavior;
     this.permanentBehavior = permanentBehavior;
@@ -117,10 +125,13 @@ class FakeNmClient {
     }
     const settings = this.profiles.get(connPath);
     const isPermanent = settings.connection.id.startsWith("miroli-permanent-");
+    const isAp = settings.connection.id === "miroli-setup-ap";
     const path = `/ActiveConnection/${this.nextActive++}`;
     this.actives.set(path, {
       connection: connPath, uuid: settings.connection.uuid,
-      behavior: isPermanent ? this.permanentBehavior : this.tempBehavior,
+      // AP activations always succeed in the fake, independent of the
+      // temp-attempt behavior that is under test.
+      behavior: isAp ? "ok" : isPermanent ? this.permanentBehavior : this.tempBehavior,
     });
     return path;
   }
@@ -548,6 +559,88 @@ test("adapter: tempDeleted=false is recovery_failed, retry latched, unverified t
   const after = await adapter.getStatus();
   assert.equal(after.connectOutcome, "recovery_failed");
   assert.equal(after.connectGeneration, 1);
+});
+
+test("adapter: AP restore returning restored=false latches retryBlocked (connect_busy)", async () => {
+  // Wrong temp password fails the attempt; recovery then aborts because the
+  // trusted AP profile (anchored UUID) is not the one in NM: restoreSetupAp
+  // throws, #recoverAfterFailure converts that to { restored: false }.
+  const client = new FakeNmClient({ tempBehavior: "wrong-password", withApProfile: true });
+  let i = 0;
+  const uuids = ["restore-false-attempt", "restore-false-perm"];
+  const adapter = new NetworkManagerDbusAdapter({
+    client, enableTryConnect: true,
+    setupAp: { expectedApUuid: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", restoreOptions: { pauseMs: 1, waitTimeoutMs: 100, pollIntervalMs: 1 } },
+    tryConnectOptions: { timeoutMs: 5000, pollIntervalMs: 1, uuidFactory: () => uuids[i++] },
+  });
+  assert.deepEqual(adapter.tryConnect({ ssid: "HomeNet", password: "pw-123456" }), { accepted: true });
+  await assert.rejects(adapter.waitForCurrentAttempt());
+  const recovery = await adapter.waitForCurrentRecovery();
+  assert.equal(recovery.restored, false);
+  const status = await adapter.getStatus();
+  assert.equal(status.connectOutcome, "recovery_failed");
+  assert.equal(status.connecting, false);
+  assert.throws(() => adapter.tryConnect({ ssid: "HomeNet", password: "pw-123456" }), { code: "connect_busy" });
+  assert.equal((await adapter.getStatus()).connectOutcome, "recovery_failed");
+});
+
+test("adapter: AP restore throwing inside recovery latches retryBlocked (connect_busy)", async () => {
+  // Recovery throws at device lookup (client blows up after the attempt):
+  // restoreSetupAp's exception is converted to { restored: false } by
+  // #recoverAfterFailure and must latch exactly like the restored:false
+  // return — both funnel through recordOutcome("recovery_failed").
+  const client = new FakeNmClient({ tempBehavior: "wrong-password", withApProfile: true });
+  const realGetDevices = client.getDevices.bind(client);
+  let deviceReads = 0;
+  client.getDevices = async () => {
+    deviceReads += 1;
+    // Attempt-time reads (verify + connector) succeed; recovery-time reads fail.
+    if (deviceReads > 2) throw new Error("device lookup boom");
+    return realGetDevices();
+  };
+  let i = 0;
+  const uuids = ["restore-throws-attempt", "restore-throws-perm"];
+  const adapter = new NetworkManagerDbusAdapter({
+    client, enableTryConnect: true,
+    setupAp: { expectedApUuid: AP_UUID, restoreOptions: { pauseMs: 1, waitTimeoutMs: 100, pollIntervalMs: 1 } },
+    tryConnectOptions: { timeoutMs: 5000, pollIntervalMs: 1, uuidFactory: () => uuids[i++] },
+  });
+  assert.deepEqual(adapter.tryConnect({ ssid: "HomeNet", password: "pw-123456" }), { accepted: true });
+  await assert.rejects(adapter.waitForCurrentAttempt());
+  const recovery = await adapter.waitForCurrentRecovery();
+  assert.equal(recovery.restored, false);
+  // Restore device reads so getStatus can report the recorded outcome.
+  deviceReads = -1_000_000;
+  const status = await adapter.getStatus();
+  assert.equal(status.connectOutcome, "recovery_failed");
+  assert.equal(status.connecting, false);
+  assert.throws(() => adapter.tryConnect({ ssid: "HomeNet", password: "pw-123456" }), { code: "connect_busy" });
+});
+
+test("adapter: confirmed AP recovery reports failed and retry stays allowed", async () => {
+  const client = new FakeNmClient({ tempBehavior: "wrong-password", withApProfile: true });
+  let i = 0;
+  const uuids = ["recover-ok-attempt-1", "recover-ok-perm-1", "recover-ok-attempt-2", "recover-ok-perm-2"];
+  const adapter = new NetworkManagerDbusAdapter({
+    client, enableTryConnect: true,
+    setupAp: { expectedApUuid: AP_UUID, restoreOptions: { pauseMs: 1, waitTimeoutMs: 1000, pollIntervalMs: 1 } },
+    tryConnectOptions: { timeoutMs: 5000, pollIntervalMs: 1, uuidFactory: () => uuids[i++] },
+  });
+  assert.deepEqual(adapter.tryConnect({ ssid: "HomeNet", password: "pw-123456" }), { accepted: true });
+  await assert.rejects(adapter.waitForCurrentAttempt());
+  const recovery = await adapter.waitForCurrentRecovery();
+  assert.equal(recovery.restored, true);
+  let status = await adapter.getStatus();
+  assert.equal(status.connectOutcome, "failed");
+  assert.equal(status.connectGeneration, 1);
+
+  // Retry is accepted (and recovered the same way, without latching).
+  assert.deepEqual(adapter.tryConnect({ ssid: "HomeNet", password: "pw-123456" }), { accepted: true });
+  await assert.rejects(adapter.waitForCurrentAttempt());
+  assert.equal((await adapter.waitForCurrentRecovery()).restored, true);
+  status = await adapter.getStatus();
+  assert.equal(status.connectOutcome, "failed");
+  assert.equal(status.connectGeneration, 2);
 });
 
 test("wrapDbusSettings produces a{sa{sv}} Variants with correct signatures", () => {

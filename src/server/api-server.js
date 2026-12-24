@@ -91,7 +91,12 @@ export function createSetupServer({
   async function reconcileConnectOutcome(epoch) {
     if (epoch !== connectEpoch) return true;
     const { state } = stateMachine.snapshot();
-    if (state !== "CONNECTING" && state !== "CONNECT_REQUESTED") return true;
+    const connecting = state === "CONNECTING" || state === "CONNECT_REQUESTED";
+    // Outside an attempt a terminal outcome is already applied (or none was
+    // ever recorded): no helper round-trip needed — except the Web-restart
+    // case below, where lastConnectOutcome is still null but the surviving
+    // helper may hold a latched recovery_failed to adopt.
+    if (!connecting && lastConnectOutcome !== null) return true;
     let helperStatus;
     try {
       helperStatus = await adapter.getStatus();
@@ -99,6 +104,19 @@ export function createSetupServer({
       return false; // helper transiently unreachable: keep the snapshot as-is
     }
     if (epoch !== connectEpoch) return true;
+    if (!connecting) {
+      // Web restarted while the helper kept running: adopt only the
+      // fail-closed recovery_failed latch (generation > 0, i.e. a real
+      // completed attempt). This restores the RECOVERY state and the
+      // POST guard without touching any other outcome; the epoch check
+      // above discards polls that started before a newer attempt.
+      if (helperStatus?.connectOutcome === "recovery_failed"
+        && Number.isInteger(helperStatus.connectGeneration) && helperStatus.connectGeneration > 0) {
+        transitionIfAllowed(stateMachine, "RECOVERY");
+        lastConnectOutcome = "recovery_failed";
+      }
+      return true;
+    }
     const after = stateMachine.snapshot().state;
     if (after !== "CONNECTING" && after !== "CONNECT_REQUESTED") return true;
     const generation = helperStatus?.connectGeneration;

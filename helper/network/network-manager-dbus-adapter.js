@@ -74,12 +74,12 @@ export class NetworkManagerDbusAdapter {
   // attribute the previous attempt's outcome to the new one.
   #connectGeneration = 0;
   #lastConnectOutcome = null;
-  // Latched when a connector result is not a full success but also not a
-  // cleanly recovered failure (tempDeleted=false): the permanent profile
-  // may be working while the temp could not be verified/deleted and the
-  // Setup AP was NOT restored. A retry must stay blocked (connect_busy)
-  // for the lifetime of this helper process instead of being released
-  // into a plain "failed" state.
+  // Latched on ANY recovery_failed terminal outcome (tempDeleted=false,
+  // AP restore returned restored:false, or restore threw): the Setup AP
+  // was NOT verifiably restored, so a retry must stay blocked
+  // (connect_busy) for the lifetime of this helper process instead of
+  // being released into a plain "failed" state. Survives Web restarts:
+  // the helper is the source of truth, get-status keeps reporting it.
   #retryBlocked = false;
   #inSetupSession = false;
   #setupAp = null;
@@ -196,7 +196,15 @@ export class NetworkManagerDbusAdapter {
     const generation = ++this.#connectGeneration;
     this.#lastConnectOutcome = null;
     const recordOutcome = (outcome) => {
-      if (this.#connectGeneration === generation) this.#lastConnectOutcome = outcome;
+      if (this.#connectGeneration !== generation) return;
+      this.#lastConnectOutcome = outcome;
+      // ANY recovery_failed terminal outcome latches the retry block for
+      // the lifetime of this helper process (tempDeleted=false, AP
+      // restore returned restored:false, or restore threw): the Setup AP
+      // was not verifiably restored, so no later tryConnect may start —
+      // even if the Web process restarted and lost its own state. This
+      // runs before clear() releases the busy slot in every branch.
+      if (outcome === "recovery_failed") this.#retryBlocked = true;
     };
     const attempt = (async () => {
       await this.#verifyApSecurity(credentials);
@@ -220,7 +228,6 @@ export class NetworkManagerDbusAdapter {
           // the AP anyway, and activating the AP blindly would tear down
           // the working permanent connection. The unverified temp profile
           // is deliberately left untouched.
-          this.#retryBlocked = true;
           recordOutcome("recovery_failed");
         } else {
           recordOutcome("failed");
