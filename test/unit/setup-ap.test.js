@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, writeFile, chmod, rm } from "node:fs/promises";
+import { mkdtemp, writeFile, chmod, chown, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import {
@@ -24,8 +24,9 @@ function profile(id, uuid, ssid, extra = {}) {
 }
 
 class FakeClient {
-  constructor({ tempBehavior = "ok", apFailTimes = 0, apBehavior = "ok" } = {}) {
+  constructor({ tempBehavior = "ok", apFailTimes = 0, apBehavior = "ok", apDevices = null } = {}) {
     this.calls = [];
+    this.apDevices = apDevices;
     this.tempBehavior = tempBehavior;
     this.apBehavior = apBehavior;
     this.apFailRemaining = apFailTimes;
@@ -88,7 +89,9 @@ class FakeClient {
     }
     this.actives.set(p, {
       path: p, connection: connPath, uuid: settings.connection.uuid,
-      id: settings.connection.id, devices: ["/Devices/3"], behavior, ipv4, polls: 0,
+      id: settings.connection.id,
+      devices: settings.connection.id === "miroli-setup-ap" && this.apDevices ? this.apDevices : ["/Devices/3"],
+      behavior, ipv4, polls: 0,
     });
     return p;
   }
@@ -121,10 +124,12 @@ test("anchor: missing file and malformed content fail closed", async (t) => {
   );
   const bad = path.join(dir, "bad");
   await writeFile(bad, "not-a-uuid\n");
+  if (process.platform !== "win32") await chmod(bad, 0o600);
   await assert.rejects(readApUuidAnchor({ anchorPath: bad }),
     (e) => e.code === "setup_ap_unavailable" && e.anchorReason === "anchor_invalid");
   const extra = path.join(dir, "extra");
   await writeFile(extra, `${AP_UUID} extra\n`);
+  if (process.platform !== "win32") await chmod(extra, 0o600);
   await assert.rejects(readApUuidAnchor({ anchorPath: extra }),
     (e) => e.code === "setup_ap_unavailable" && e.anchorReason === "anchor_invalid");
 });
@@ -135,6 +140,24 @@ test("anchor: non-0600 mode is rejected (POSIX)", { skip: process.platform === "
   const file = path.join(dir, "setup-ap-uuid");
   await writeFile(file, `${AP_UUID}\n`);
   await chmod(file, 0o644);
+  await assert.rejects(readApUuidAnchor({ anchorPath: file }),
+    (e) => e.code === "setup_ap_unavailable" && e.anchorReason === "anchor_permissions");
+});
+
+test("anchor: foreign group is rejected (POSIX, when chown is possible)", { skip: process.platform === "win32" }, async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "ap-anchor-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const file = path.join(dir, "setup-ap-uuid");
+  await writeFile(file, `${AP_UUID}\n`);
+  await chmod(file, 0o600);
+  const otherGid = (process.getgroups?.() ?? []).find((g) => g !== process.getgid());
+  if (otherGid === undefined) { t.skip("no supplementary group available to re-own the file"); return; }
+  try {
+    await chown(file, process.getuid(), otherGid);
+  } catch {
+    t.skip("chown to a foreign group is not permitted in this environment");
+    return;
+  }
   await assert.rejects(readApUuidAnchor({ anchorPath: file }),
     (e) => e.code === "setup_ap_unavailable" && e.anchorReason === "anchor_permissions");
 });
@@ -200,6 +223,16 @@ test("restore with missing AP profile: temp is kept, no activation attempted", a
   assert.ok(client.profiles.has("/Settings/90"), "temp kept until AP existence is confirmed");
   assert.equal(client.mutations().filter((c) => c.m === "delete").length, 0);
   assert.equal(client.mutations().filter((c) => c.m === "activate").length, 0);
+});
+
+test("restore does not count activation on the wrong device as success", async () => {
+  // AP profile, Activated state and IPv4 are all fine, but the active
+  // connection is not on the found Wi-Fi device (/Devices/3).
+  const client = new FakeClient({ apDevices: ["/Devices/99"] });
+  await assert.rejects(restoreSetupAp({
+    client, expectedApUuid: AP_UUID, temp: null, ...FAST,
+  }), (e) => e.code === "setup_ap_recovery_failed" && e.attempts === 3);
+  assert.equal(client.mutations().filter((c) => c.m === "activate").length, 3);
 });
 
 test("restore refuses an AP profile whose wireless mode is not ap", async () => {

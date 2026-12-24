@@ -43,12 +43,13 @@ export async function readApUuidAnchor({ anchorPath = DEFAULT_AP_ANCHOR_PATH } =
     const stat = await handle.stat();
     if (!stat.isFile()) throw anchorError("anchor_invalid", "Setup AP UUID anchor is not a regular file");
     if (process.platform !== "win32") {
-      // Production helper runs as root and the anchor is root-owned. When the
-      // reader itself is unprivileged (dev/CI), the file must be owned by the
-      // reader's own uid instead — never by a third party.
+      // Production helper runs as root: anchor must be root:root 0600. When the
+      // reader itself is unprivileged (dev/CI), owner and group must be the
+      // reader's own uid/gid instead — never a third party. Mode is strict.
       const expectedUid = process.getuid?.() === 0 ? 0 : process.getuid?.();
-      if (stat.uid !== expectedUid) {
-        throw anchorError("anchor_permissions", "Setup AP UUID anchor has an unexpected owner");
+      const expectedGid = process.getgid?.() === 0 ? 0 : process.getgid?.();
+      if (stat.uid !== expectedUid || stat.gid !== expectedGid) {
+        throw anchorError("anchor_permissions", "Setup AP UUID anchor has an unexpected owner or group");
       }
       if ((stat.mode & 0o777) !== 0o600) {
         throw anchorError("anchor_permissions", "Setup AP UUID anchor must have mode 0600");
@@ -103,11 +104,12 @@ export async function deleteVerifiedTemp(client, { tempPath, expectedUuid = null
 
 const defaultSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-async function waitForApActivated(client, activePath, { expectedConnectionPath, timeoutMs, pollIntervalMs, sleep, now }) {
+async function waitForApActivated(client, activePath, { expectedConnectionPath, expectedDevicePath, timeoutMs, pollIntervalMs, sleep, now }) {
   const deadline = now() + timeoutMs;
   for (;;) {
     const active = await client.getActiveConnection(activePath);
-    if (active?.connection === expectedConnectionPath && active?.state === ACTIVATED) {
+    const onExpectedDevice = Array.isArray(active?.devices) && active.devices.includes(expectedDevicePath);
+    if (active?.connection === expectedConnectionPath && onExpectedDevice && active?.state === ACTIVATED) {
       const address = active.ipv4Addresses?.[0]?.address;
       if (address) return address;
     } else if (active?.connection === expectedConnectionPath && active?.state === DEACTIVATED) {
@@ -179,7 +181,8 @@ export async function restoreSetupAp({
     try {
       const activePath = await client.activateConnection(ap.path, device.path);
       const ipv4Address = await waitForApActivated(client, activePath, {
-        expectedConnectionPath: ap.path, timeoutMs: waitTimeoutMs, pollIntervalMs, sleep, now,
+        expectedConnectionPath: ap.path, expectedDevicePath: device.path,
+        timeoutMs: waitTimeoutMs, pollIntervalMs, sleep, now,
       });
       return { restored: true, apPath: ap.path, ipv4Address, attemptsUsed: attempt, tempDeleted };
     } catch (error) {
