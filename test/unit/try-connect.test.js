@@ -170,6 +170,42 @@ function makeConnector(client, uuids = ["attempt-uuid-1", "perm-uuid-1"]) {
   });
 }
 
+// --- Gate 3 Stage 4B (F5/F6) adapter helpers ---------------------------------
+
+const FOREGROUND = { ssid: "HomeNet", password: "pw-123456" };
+
+function makeAdapter(client, { setupAp = null, timeoutMs = 5000, uuids = [] } = {}) {
+  let i = 0;
+  return new NetworkManagerDbusAdapter({
+    client, enableTryConnect: true,
+    ...(setupAp ? { setupAp } : {}),
+    tryConnectOptions: {
+      timeoutMs, pollIntervalMs: 1,
+      uuidFactory: () => uuids[i++] ?? `uuid-${i}`,
+    },
+  });
+}
+
+const FAST_RESTORE = { pauseMs: 1, waitTimeoutMs: 1000, pollIntervalMs: 1 };
+const apSetup = (extra = {}) => ({ expectedApUuid: AP_UUID, restoreOptions: FAST_RESTORE, ...extra });
+
+/** Wait until the adapter's busy slot is released (outcome already recorded). */
+async function waitForAdapterIdle(adapter) {
+  for (let n = 0; n < 5000 && adapter.waitForCurrentAttempt() !== null; n += 1) {
+    await new Promise((r) => setTimeout(r, 1));
+  }
+  assert.equal(adapter.waitForCurrentAttempt(), null, "busy slot must be released");
+}
+
+function deferred() {
+  let resolve, reject;
+  const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+  return { promise, resolve, reject };
+}
+
+const apActivations = (client) =>
+  client.mutations().filter((c) => c.m === "activate" && c.path === "/Settings/50");
+
 test("happy path: exact 7-step order, temp deleted only last, foreign profiles untouched", async () => {
   const client = new FakeNmClient();
   const result = await makeConnector(client).run({ ssid: "HomeNet", password: "secret-home-pw" });
@@ -510,13 +546,20 @@ test("adapter getStatus never reports connected on promotion or temp-cleanup fai
     const uuids = [`${label}-attempt`, `${label}-perm`];
     const adapter = new NetworkManagerDbusAdapter({
       client, enableTryConnect: true,
+      // No setupAp configured: after a temp profile existed, AP recovery
+      // cannot even be launched, so the Setup AP state is unconfirmed and
+      // F6 requires fail-closed recovery_failed (retry latched), not a
+      // retryable plain "failed". (With a configured, confirmed recovery
+      // the same failures report plain "failed" — see scenarios C/D below.)
       tryConnectOptions: { timeoutMs: 5000, pollIntervalMs: 1, uuidFactory: () => uuids[i++] },
     });
     assert.deepEqual(adapter.tryConnect({ ssid: "HomeNet", password: "pw-123456" }), { accepted: true }, label);
     await assert.rejects(adapter.waitForCurrentAttempt(), undefined, label);
+    await waitForAdapterIdle(adapter);
     const status = await adapter.getStatus();
-    assert.equal(status.connectOutcome, "failed", label);
+    assert.equal(status.connectOutcome, "recovery_failed", label);
     assert.equal(status.connecting, false, label);
+    assert.throws(() => adapter.tryConnect({ ssid: "HomeNet", password: "pw-123456" }), { code: "connect_busy" }, label);
     assert.equal(
       [...client.profiles.values()].some((s) => s.connection.id.startsWith("miroli-permanent-")),
       false, `${label}: no permanent profile may remain`,
@@ -641,6 +684,180 @@ test("adapter: confirmed AP recovery reports failed and retry stays allowed", as
   status = await adapter.getStatus();
   assert.equal(status.connectOutcome, "failed");
   assert.equal(status.connectGeneration, 2);
+});
+
+// --- Gate 3 Stage 4B, F5: permanent candidate cleanup ------------------------
+
+test("F5-A: permanent_candidate_cleanup_failed (permanentMayRemain) is recovery_failed, retry blocked, no blind AP activation", async () => {
+  const client = new FakeNmClient({ permanentBehavior: "wrong-password", failPermanentDelete: true, withApProfile: true });
+  const adapter = makeAdapter(client, { setupAp: apSetup() });
+  assert.deepEqual(adapter.tryConnect(FOREGROUND), { accepted: true });
+  await assert.rejects(adapter.waitForCurrentAttempt(), (e) => {
+    assert.equal(e.code, "permanent_candidate_cleanup_failed");
+    assert.equal(e.permanentMayRemain, true);
+    return true;
+  });
+  await waitForAdapterIdle(adapter);
+  const status = await adapter.getStatus();
+  assert.equal(status.connectOutcome, "recovery_failed", "not a retryable plain failed");
+  assert.equal(status.connecting, false);
+  assert.throws(() => adapter.tryConnect(FOREGROUND), { code: "connect_busy" });
+
+  // The connector already attempted the candidate delete exactly once; the
+  // adapter must not delete again by path/UUID and must not activate the AP
+  // (a remaining active candidate could lose its Wi-Fi connection).
+  const permanentPath = [...client.profiles.entries()]
+    .find(([, s]) => s.connection.id.startsWith("miroli-permanent-"))?.[0];
+  assert.ok(permanentPath, "candidate indeed still in NM");
+  assert.equal(client.mutations().filter((c) => c.m === "delete" && c.path === permanentPath).length, 1);
+  assert.equal(apActivations(client).length, 0, "no automatic Setup AP activation");
+  assert.ok([...client.profiles.values()].some((s) => s.connection.id.startsWith("miroli-setup-uuid-1")),
+    "temp left untouched (fail-closed, recovery skipped)");
+});
+
+test("F5-B: permanent_creation_outcome_unknown is recovery_failed, retry blocked, unverified profile never deleted", async () => {
+  const client = new FakeNmClient({ hangPermanentCreate: true, withApProfile: true });
+  const adapter = makeAdapter(client, { setupAp: apSetup(), timeoutMs: 60 });
+  assert.deepEqual(adapter.tryConnect(FOREGROUND), { accepted: true });
+  await assert.rejects(adapter.waitForCurrentAttempt(), (e) => {
+    assert.equal(e.code, "permanent_creation_outcome_unknown");
+    assert.equal(e.permanentOutcomeUnknown, true);
+    assert.equal(e.permanentMayRemain, true);
+    assert.equal(e.permanentPath, null);
+    return true;
+  });
+  await waitForAdapterIdle(adapter);
+  assert.equal((await adapter.getStatus()).connectOutcome, "recovery_failed");
+  assert.throws(() => adapter.tryConnect(FOREGROUND), { code: "connect_busy" });
+  // No unverified permanent delete was issued (creation never settled, so
+  // there is no verified path) and the AP was never activated blindly.
+  assert.ok(![...client.profiles.values()].some((s) => s.connection.id.startsWith("miroli-permanent-")));
+  assert.equal(
+    client.mutations().filter((c) => c.m === "delete" && c.path !== "/Settings/90").length, 0,
+    "only the preclean delete ran",
+  );
+  assert.equal(apActivations(client).length, 0);
+});
+
+test("F5-C: permanent creation definitively throws (nothing created) keeps plain failed and retry allowed", async () => {
+  const client = new FakeNmClient({ throwOnPermanentCreate: true, withApProfile: true });
+  const adapter = makeAdapter(client, { setupAp: apSetup() });
+  for (let round = 1; round <= 2; round += 1) {
+    assert.deepEqual(adapter.tryConnect(FOREGROUND), { accepted: true }, `round ${round}`);
+    await assert.rejects(adapter.waitForCurrentAttempt(), (e) => e.stage === "create-permanent");
+    assert.equal((await adapter.waitForCurrentRecovery()).restored, true);
+    const status = await adapter.getStatus();
+    assert.equal(status.connectOutcome, "failed", `round ${round}: confirmed recovery, retryable`);
+    assert.equal(status.connectGeneration, round);
+  }
+  assert.ok(![...client.profiles.values()].some((s) => s.connection.id.startsWith("miroli-permanent-")),
+    "no permanent profile was ever created");
+});
+
+test("F5-D: ordinary promotion failure with candidate deleted recovers to plain failed, retry allowed", async () => {
+  const client = new FakeNmClient({ permanentBehavior: "wrong-password", withApProfile: true });
+  const adapter = makeAdapter(client, { setupAp: apSetup() });
+  assert.deepEqual(adapter.tryConnect(FOREGROUND), { accepted: true });
+  await assert.rejects(adapter.waitForCurrentAttempt(), (e) => e.stage === "activate-permanent");
+  const recovery = await adapter.waitForCurrentRecovery();
+  assert.equal(recovery.restored, true);
+  assert.equal(recovery.tempDeleted, true, "temp safely handled by recovery");
+  assert.equal((await adapter.getStatus()).connectOutcome, "failed");
+  assert.ok(![...client.profiles.values()].some((s) => s.connection.id.startsWith("miroli-permanent-")));
+  assert.equal(apActivations(client).length, 1, "AP restored exactly once");
+  // Retry is accepted (and recovered the same way).
+  assert.deepEqual(adapter.tryConnect(FOREGROUND), { accepted: true });
+  await assert.rejects(adapter.waitForCurrentAttempt(), (e) => e.stage === "activate-permanent");
+  assert.equal((await adapter.waitForCurrentRecovery()).restored, true);
+  assert.equal((await adapter.getStatus()).connectGeneration, 2);
+});
+
+// --- Gate 3 Stage 4B, F6: strict AP recovery contract ------------------------
+
+const CONFIRMED_RECOVERY = {
+  restored: true, apPath: "/Settings/50", ipv4Address: "192.168.4.1", attemptsUsed: 1, tempDeleted: true,
+};
+
+async function driveWithControlledRecovery(result) {
+  const client = new FakeNmClient({ tempBehavior: "wrong-password", withApProfile: true });
+  const gate = deferred();
+  let restoreArgs = null;
+  const adapter = makeAdapter(client, {
+    setupAp: apSetup({
+      restoreSetupAp: async (args) => { restoreArgs = args; return gate.promise; },
+    }),
+  });
+  assert.deepEqual(adapter.tryConnect(FOREGROUND), { accepted: true });
+  await assert.rejects(adapter.waitForCurrentAttempt(), (e) => e.stage === "activate-temp" && Boolean(e.tempPath));
+  // While the controlled recovery promise is pending the busy slot is held.
+  assert.throws(() => adapter.tryConnect(FOREGROUND), { code: "connect_busy" });
+  gate.resolve(result);
+  const recovery = await adapter.waitForCurrentRecovery();
+  await waitForAdapterIdle(adapter);
+  return { client, adapter, recovery, restoreArgs };
+}
+
+for (const [label, result] of [
+  ["F6-E: recovery undefined", undefined],
+  ["F6-F: recovery null", null],
+  ["F6-G: recovery {}", {}],
+  ["F6-H: recovery { restored: false }", { restored: false }],
+  ["F6-I(incomplete): recovery { restored: true } without mandatory fields", { restored: true }],
+  ["F6-I(temp): restored:true but tempDeleted=false with a temp profile", { ...CONFIRMED_RECOVERY, tempDeleted: false }],
+]) {
+  test(`${label} is recovery_failed with retry blocked`, async () => {
+    const { adapter, recovery, restoreArgs } = await driveWithControlledRecovery(result);
+    assert.equal(recovery, result, "the malformed result is what recovery produced");
+    assert.ok(restoreArgs?.temp?.path, "recovery was invoked with the attempt temp path");
+    const status = await adapter.getStatus();
+    assert.equal(status.connectOutcome, "recovery_failed");
+    assert.equal(status.connecting, false);
+    assert.throws(() => adapter.tryConnect(FOREGROUND), { code: "connect_busy" });
+    assert.equal((await adapter.getStatus()).connectOutcome, "recovery_failed", "blocked retry does not clear the outcome");
+  });
+}
+
+test("F6-I(complete): fully confirmed recovery is plain failed and retry is allowed", async () => {
+  const { adapter, recovery } = await driveWithControlledRecovery(CONFIRMED_RECOVERY);
+  assert.equal(recovery.restored, true);
+  assert.equal((await adapter.getStatus()).connectOutcome, "failed");
+  // Retry accepted; the stub resolves with the same confirmed result again.
+  assert.deepEqual(adapter.tryConnect(FOREGROUND), { accepted: true });
+  await assert.rejects(adapter.waitForCurrentAttempt());
+  assert.equal((await adapter.waitForCurrentRecovery()).restored, true);
+  await waitForAdapterIdle(adapter);
+  const status = await adapter.getStatus();
+  assert.equal(status.connectOutcome, "failed");
+  assert.equal(status.connectGeneration, 2);
+});
+
+test("F6-J: error after temp creation but recovery cannot launch (no setupAp) is recovery_failed, retry blocked, no blind AP activation", async () => {
+  const client = new FakeNmClient({ tempBehavior: "wrong-password", withApProfile: true });
+  const adapter = makeAdapter(client, {}); // no setupAp: #recoverAfterFailure cannot launch
+  assert.deepEqual(adapter.tryConnect(FOREGROUND), { accepted: true });
+  await assert.rejects(adapter.waitForCurrentAttempt(), (e) => e.stage === "activate-temp" && Boolean(e.tempPath));
+  await waitForAdapterIdle(adapter);
+  assert.equal(adapter.waitForCurrentRecovery(), null, "recovery never launched");
+  assert.equal((await adapter.getStatus()).connectOutcome, "recovery_failed", "not an ordinary failed");
+  assert.throws(() => adapter.tryConnect(FOREGROUND), { code: "connect_busy" });
+  assert.equal(apActivations(client).length, 0, "AP never activated blindly");
+});
+
+test("F6-K: ordinary confirmed recovery keeps the pre-existing plain failed outcome (real restoreSetupAp)", async () => {
+  const client = new FakeNmClient({ tempBehavior: "wrong-password", withApProfile: true });
+  const adapter = makeAdapter(client, { setupAp: apSetup() });
+  assert.deepEqual(adapter.tryConnect(FOREGROUND), { accepted: true });
+  await assert.rejects(adapter.waitForCurrentAttempt(), (e) => e.stage === "activate-temp");
+  const recovery = await adapter.waitForCurrentRecovery();
+  assert.deepEqual(
+    { restored: recovery.restored, apPath: recovery.apPath, tempDeleted: recovery.tempDeleted },
+    { restored: true, apPath: "/Settings/50", tempDeleted: true },
+  );
+  assert.equal((await adapter.getStatus()).connectOutcome, "failed");
+  assert.deepEqual(adapter.tryConnect(FOREGROUND), { accepted: true }, "retry allowed");
+  await assert.rejects(adapter.waitForCurrentAttempt());
+  await adapter.waitForCurrentRecovery();
+  await waitForAdapterIdle(adapter);
 });
 
 test("wrapDbusSettings produces a{sa{sv}} Variants with correct signatures", () => {

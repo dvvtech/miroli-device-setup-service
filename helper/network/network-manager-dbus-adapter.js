@@ -16,6 +16,43 @@ function radioDisabled() {
   return error;
 }
 
+const PERMANENT_MAY_REMAIN_CODES = new Set([
+  "permanent_candidate_cleanup_failed",
+  "permanent_creation_outcome_unknown",
+]);
+
+/**
+ * True when a permanent candidate (autoconnect=true) may still exist in
+ * NetworkManager after the attempt failed: the cleanup-failed /
+ * creation-outcome-unknown codes, or the explicit flags the connector sets
+ * alongside them. Such an outcome is fail-closed (recovery_failed): no AP
+ * re-activation (it could tear down a working Wi-Fi connection) and no
+ * delete by unverified path/UUID.
+ */
+export function permanentCandidateMayRemain(error) {
+  return PERMANENT_MAY_REMAIN_CODES.has(error?.code)
+    || error?.permanentMayRemain === true
+    || error?.permanentOutcomeUnknown === true;
+}
+
+/**
+ * Strict AP-recovery success contract: only an explicit, complete result
+ * counts as restored. `restored === true` alone is not enough — the AP
+ * object path, its IPv4 address and the attempts used must be present, and
+ * when the attempt had created a temp profile its verified deletion must be
+ * confirmed too. null/undefined/{}/restored:false/anything malformed is
+ * recovery_failed, never an optimistic success.
+ */
+export function isConfirmedApRecovery(result, { tempPath = null } = {}) {
+  if (!result || typeof result !== "object") return false;
+  if (result.restored !== true) return false;
+  if (typeof result.apPath !== "string" || !result.apPath) return false;
+  if (typeof result.ipv4Address !== "string" || !result.ipv4Address) return false;
+  if (!Number.isInteger(result.attemptsUsed) || result.attemptsUsed < 1) return false;
+  if (tempPath && result.tempDeleted !== true) return false;
+  return true;
+}
+
 function decodeSsid(value) {
   if (value == null) return "";
   if (typeof value === "string") return value;
@@ -75,8 +112,9 @@ export class NetworkManagerDbusAdapter {
   #connectGeneration = 0;
   #lastConnectOutcome = null;
   // Latched on ANY recovery_failed terminal outcome (tempDeleted=false,
-  // AP restore returned restored:false, or restore threw): the Setup AP
-  // was NOT verifiably restored, so a retry must stay blocked
+  // AP restore not explicitly confirmed, restore threw, or a permanent
+  // candidate may remain in NetworkManager): the Setup AP was NOT
+  // verifiably restored, so a retry must stay blocked
   // (connect_busy) for the lifetime of this helper process instead of
   // being released into a plain "failed" state. Survives Web restarts:
   // the helper is the source of truth, get-status keeps reporting it.
@@ -113,7 +151,11 @@ export class NetworkManagerDbusAdapter {
     const recovery = (async () => {
       try {
         const expectedApUuid = await this.#expectedApUuid();
-        const restored = await restoreSetupAp({
+        // Optional injected restore (tests only; production config never sets
+        // it) so recovery results can be driven by controlled promises.
+        const restoreFn = typeof this.#setupAp.restoreSetupAp === "function"
+          ? this.#setupAp.restoreSetupAp : restoreSetupAp;
+        const restored = await restoreFn({
           client: this.#client,
           expectedApUuid,
           temp: { path: error.tempPath, expectedUuid: error.attemptUuid ?? null, expectedSsid: ssid },
@@ -200,7 +242,8 @@ export class NetworkManagerDbusAdapter {
       this.#lastConnectOutcome = outcome;
       // ANY recovery_failed terminal outcome latches the retry block for
       // the lifetime of this helper process (tempDeleted=false, AP
-      // restore returned restored:false, or restore threw): the Setup AP
+      // restore not explicitly confirmed, restore threw, or a permanent
+      // candidate may remain): the Setup AP
       // was not verifiably restored, so no later tryConnect may start —
       // even if the Web process restarted and lost its own state. This
       // runs before clear() releases the busy slot in every branch.
@@ -235,6 +278,19 @@ export class NetworkManagerDbusAdapter {
         clear(); this.#inSetupSession = false;
       },
       (error) => {
+        // F5: a permanent candidate may still exist in NetworkManager
+        // (autoconnect=true). Fail closed WITHOUT running AP recovery:
+        // activating the Setup AP could tear down an already-working Wi-Fi
+        // connection, and the unverified candidate must not be deleted by
+        // unverified path/UUID. recordOutcome latches #retryBlocked before
+        // clear() releases the busy slot. Only code/stage are logged.
+        if (permanentCandidateMayRemain(error)) {
+          this.#logger?.warn?.("connection attempt failed with a possibly remaining permanent candidate; retry blocked",
+            { code: error?.code, stage: error?.stage });
+          recordOutcome("recovery_failed");
+          clear();
+          return;
+        }
         // Stage 4: a failed attempt ends with verified AP recovery (temp
         // deletion is recovery's first step). The busy lock is held for the
         // whole recovery: #currentAttempt is released only once recovery
@@ -242,10 +298,26 @@ export class NetworkManagerDbusAdapter {
         // restoration is still in flight. The outcome is recorded before
         // the lock is released, so get-status never misses it.
         const recovery = this.#recoverAfterFailure(error, credentials.ssid);
-        if (!recovery) { recordOutcome("failed"); clear(); return; }
+        if (!recovery) {
+          // Recovery could not even be launched (no Setup AP configured, or
+          // no usable tempPath). If a temp profile was created for this
+          // attempt (tempPath/attemptUuid evidence), the Setup AP state is
+          // unconfirmed: fail closed instead of reporting a retryable
+          // "failed". Pre-temp failures (security check, device lookup,
+          // temp creation) never activated anything, so they stay "failed".
+          const hadTemp = Boolean(error?.tempPath || error?.attemptUuid);
+          recordOutcome(hadTemp ? "recovery_failed" : "failed");
+          clear();
+          return;
+        }
         recovery.then(
           (restored) => {
-            recordOutcome(restored?.restored === false ? "recovery_failed" : "failed");
+            // F6: success only on an explicitly confirmed result (see
+            // isConfirmedApRecovery); anything else is recovery_failed.
+            // recordOutcome runs before clear(), so #retryBlocked is
+            // latched before the busy slot is released.
+            recordOutcome(isConfirmedApRecovery(restored, { tempPath: error?.tempPath ?? null })
+              ? "failed" : "recovery_failed");
             clear();
           },
           () => { recordOutcome("recovery_failed"); clear(); },
