@@ -193,7 +193,9 @@ export class MockNetworkManagerAdapter extends NetworkManagerAdapter {
       interface: "wlan0",
       activeConnection: this.#activeConnection,
       ipv4Address: this.#ipv4Address,
-      deviceState: 100,
+      // DISCONNECTED (30) only for fail-closed recovery_failed, where no
+      // connection is activated; Setup AP and connected are ACTIVATED (100).
+      deviceState: this.#lastConnectOutcome === "recovery_failed" ? 30 : 100,
       connecting: this.#currentAttempt !== null,
       connectGeneration: this.#connectGeneration,
       connectOutcome: this.#lastConnectOutcome,

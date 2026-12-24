@@ -87,6 +87,7 @@ test("mock status consistency: initial state is the Setup AP with matching conne
   assert.equal(status.apActive, true);
   assert.equal(status.activeConnection, "mock-setup-profile");
   assert.equal(status.ipv4Address, "192.0.2.1");
+  assert.equal(status.deviceState, 100);
   assert.equal(status.connectOutcome, null);
   assert.equal(status.connectGeneration, 0);
 });
@@ -101,6 +102,7 @@ test("mock status consistency: successful connect reports the managed home profi
   assert.equal(status.apActive, false);
   assert.equal(status.activeConnection, "mock-home-profile");
   assert.equal(status.ipv4Address, "192.0.2.10");
+  assert.equal(status.deviceState, 100);
 });
 
 test("mock status consistency: ordinary failed after AP recovery reports the Setup AP again", async () => {
@@ -126,6 +128,7 @@ test("mock status consistency: recovery_failed claims neither restored AP nor ho
     assert.notEqual(status.wifiState, "ap", JSON.stringify(options));
     assert.equal(status.activeConnection, null, JSON.stringify(options));
     assert.equal(status.ipv4Address, null, JSON.stringify(options));
+    assert.equal(status.deviceState, 30, JSON.stringify(options));
   }
 });
 
