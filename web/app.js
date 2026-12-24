@@ -189,6 +189,15 @@ async function watchConnectionOutcome() {
         finishConnectionRecoveryFailed();
         return;
       }
+      if (payload?.connectOutcome === "failed" && payload?.state === "SETUP_READY") {
+        // Ordinary terminal failure confirmed by the Web API (attempt
+        // finished, Setup AP restored): stop watching immediately instead
+        // of waiting out the deadline, unlock the UI and allow a retry.
+        // No outcome, or an outcome without the confirmed SETUP_READY
+        // state, simply means the attempt may still be running.
+        finishConnectionFailure();
+        return;
+      }
       if (payload !== null) {
         // Reachable again after a real outage: AP recovery restored setup.
         // Reachable at the deadline without any outage: still in setup.
@@ -351,6 +360,16 @@ connectButton.addEventListener("click", async () => {
     showMessage("Подключаемся к сети…");
     void watchConnectionOutcome();
   } catch (error) {
+    if (error?.status === undefined) {
+      // No HTTP response was received at all (lost response / network
+      // failure): that is NOT proof the Web/helper never accepted the
+      // attempt. Do not POST again automatically — the watcher recovers
+      // the terminal outcome through GET /api/v1/status instead.
+      passwordInput.value = "";
+      showMessage("Подключаемся к сети…");
+      void watchConnectionOutcome();
+      return;
+    }
     showMessage(displayError(error), "error");
     setBusy(false);
   }

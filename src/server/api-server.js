@@ -73,6 +73,11 @@ export function createSetupServer({
   const OUTCOME_WATCH_MS = 75_000; // attempt 30s + AP recovery 32s + margin
   let connectEpoch = 0;
   let activeConnectGeneration = null;
+  // Generation of the latest terminal outcome this process has applied
+  // (adopted after a Web restart or reconciled while CONNECTING). Cleared
+  // only when a new attempt is accepted, so a stale helper snapshot with
+  // an older generation can never overwrite newer state.
+  let adoptedGeneration = null;
   // Last terminal outcome applied by reconciliation, cleared when a new
   // attempt is accepted. Exposed on GET /api/v1/status so the UI can tell
   // a fail-closed recovery_failed (no retry, no redirect) from a plain
@@ -95,7 +100,7 @@ export function createSetupServer({
     // Outside an attempt a terminal outcome is already applied (or none was
     // ever recorded): no helper round-trip needed — except the Web-restart
     // case below, where lastConnectOutcome is still null but the surviving
-    // helper may hold a latched recovery_failed to adopt.
+    // helper may hold a terminal outcome (any of the three) to adopt.
     if (!connecting && lastConnectOutcome !== null) return true;
     let helperStatus;
     try {
@@ -105,15 +110,53 @@ export function createSetupServer({
     }
     if (epoch !== connectEpoch) return true;
     if (!connecting) {
-      // Web restarted while the helper kept running: adopt only the
-      // fail-closed recovery_failed latch (generation > 0, i.e. a real
-      // completed attempt). This restores the RECOVERY state and the
-      // POST guard without touching any other outcome; the epoch check
-      // above discards polls that started before a newer attempt.
-      if (helperStatus?.connectOutcome === "recovery_failed"
-        && Number.isInteger(helperStatus.connectGeneration) && helperStatus.connectGeneration > 0) {
+      // Web restarted while the helper kept running: adopt the helper's
+      // latest terminal outcome (all three) through the existing
+      // get-status, without creating a new attempt. Guards: valid
+      // generation > 0 (a real completed attempt), generation newer than
+      // anything already applied (stale snapshots never overwrite), and an
+      // attempt that is no longer running in the helper. Unknown/incomplete
+      // outcomes adopt nothing and guess nothing.
+      const generation = helperStatus?.connectGeneration;
+      if (!Number.isInteger(generation) || generation <= 0) return true;
+      if (adoptedGeneration !== null && generation <= adoptedGeneration) return true;
+      const outcome = helperStatus.connectOutcome;
+      if (outcome === "recovery_failed") {
+        // Fail-closed latch: restores RECOVERY and the POST guard.
         transitionIfAllowed(stateMachine, "RECOVERY");
         lastConnectOutcome = "recovery_failed";
+        adoptedGeneration = generation;
+        return true;
+      }
+      if (helperStatus.connecting === true) return true;
+      if (outcome === "connected") {
+        // The helper records "connected" only on the full TryConnector
+        // contract (permanent Activated+IPv4 and temp deleted) — never on
+        // the mere presence of an active profile. Walk the legal path to
+        // CONNECTED from whatever state a restarted Web boots into.
+        for (const step of ["SETUP_STARTING", "SETUP_READY", "CONNECT_REQUESTED", "CONNECTING", "CONNECTED"]) {
+          transitionIfAllowed(stateMachine, step);
+        }
+        if (stateMachine.snapshot().state !== "CONNECTED") return true;
+        lastConnectOutcome = "connected";
+        adoptedGeneration = generation;
+        activeConnectGeneration = null;
+        return true;
+      }
+      if (outcome === "failed") {
+        // Back to SETUP_READY only when the Setup AP is confirmed active
+        // in the helper status (apActive / AP wifi mode); otherwise adopt
+        // nothing yet — the next GET status re-checks the helper.
+        const apConfirmed = helperStatus.apActive === true || helperStatus.wifiState === "ap";
+        if (!apConfirmed) return true;
+        for (const step of ["SETUP_STARTING", "SETUP_READY"]) {
+          transitionIfAllowed(stateMachine, step);
+        }
+        if (stateMachine.snapshot().state !== "SETUP_READY") return true;
+        lastConnectOutcome = "failed";
+        adoptedGeneration = generation;
+        activeConnectGeneration = null;
+        return true;
       }
       return true;
     }
@@ -126,14 +169,18 @@ export function createSetupServer({
     if (helperStatus.connectOutcome === "connected") {
       transitionIfAllowed(stateMachine, "CONNECTED");
       lastConnectOutcome = "connected";
+      adoptedGeneration = generation;
       activeConnectGeneration = null;
       return true;
     }
     if (helperStatus.connectOutcome === "failed") {
       // AP recovery completed: back to a retryable setup-ready state.
+      // (The helper records "failed" only after confirmed AP recovery or a
+      // pre-temp failure that never touched the AP.)
       transitionIfAllowed(stateMachine, "RECOVERY");
       transitionIfAllowed(stateMachine, "SETUP_READY");
       lastConnectOutcome = "failed";
+      adoptedGeneration = generation;
       activeConnectGeneration = null;
       return true;
     }
@@ -143,6 +190,7 @@ export function createSetupServer({
       // POST guard below keeps retrying blocked.
       transitionIfAllowed(stateMachine, "RECOVERY");
       lastConnectOutcome = "recovery_failed";
+      adoptedGeneration = generation;
       activeConnectGeneration = null;
       return true;
     }
@@ -312,6 +360,7 @@ export function createSetupServer({
         // again after the Setup AP disappears.
         connectEpoch += 1;
         activeConnectGeneration = null;
+        adoptedGeneration = null;
         lastConnectOutcome = null;
         if (stateMachine.snapshot().state === "CONNECTING") startOutcomeWatch(connectEpoch);
         sendJson(response, 202, { accepted: true });

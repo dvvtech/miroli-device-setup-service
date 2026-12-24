@@ -516,6 +516,182 @@ test("Web restart with a surviving helper: recovery_failed is adopted from helpe
   assert.equal(adapter.tryConnectCalls, 1, "helper tryConnect must not be called again after Web restart");
 });
 
+// --- Gate 3 Stage 4C (F2): terminal-outcome adoption after Web restart ---
+
+// Controllable fake speaking the existing helper get-status contract
+// (connectGeneration/connectOutcome plus apActive/wifiState/connecting).
+class AdoptableOutcomeAdapter {
+  generation = 0;
+  outcome = null;
+  apActive = false;
+  wifiState = "managed";
+  connecting = false;
+  tryConnectCalls = 0;
+  finishers = null;
+  attempt = null;
+  tryConnect() {
+    this.tryConnectCalls += 1;
+    this.generation += 1;
+    this.outcome = null;
+    this.connecting = true;
+    this.attempt = new Promise((resolve) => {
+      this.finishers = {
+        succeed: () => { this.outcome = "connected"; this.connecting = false; this.apActive = false; resolve({ outcome: "connected" }); },
+        fail: () => { this.outcome = "failed"; this.connecting = false; this.apActive = true; this.wifiState = "ap"; resolve({ outcome: "failed" }); },
+      };
+    });
+    this.attempt.catch(() => {});
+    return { accepted: true };
+  }
+  // Simulate an attempt that already finished in the helper (e.g. while
+  // this Web process was down) without any new tryConnect call.
+  presetTerminal({ generation, outcome, apActive = false, wifiState = "managed", connecting = false }) {
+    this.generation = generation;
+    this.outcome = outcome;
+    this.apActive = apActive;
+    this.wifiState = wifiState;
+    this.connecting = connecting;
+  }
+  async getStatus() {
+    return {
+      connectGeneration: this.generation,
+      connectOutcome: this.outcome,
+      apActive: this.apActive,
+      wifiState: this.wifiState,
+      connecting: this.connecting,
+    };
+  }
+}
+
+test("F2-F/I: Web restart adopts helper connected (attempt finished before first GET), no new attempt created", async (t) => {
+  const adapter = new AdoptableOutcomeAdapter();
+  adapter.presetTerminal({ generation: 3, outcome: "connected" });
+  const callsBefore = adapter.tryConnectCalls;
+  const { instance, stateMachine, baseUrl } = await createRunningServer({ adapter, radioGate: true });
+  t.after(() => instance.stopListener());
+  const { cookie } = await authenticate(baseUrl);
+  const status = await (await fetch(`${baseUrl}/api/v1/status`, { headers: { cookie } })).json();
+  assert.equal(status.state, "CONNECTED");
+  assert.equal(status.connectOutcome, "connected");
+  assert.equal(stateMachine.state, "CONNECTED");
+  assert.equal(adapter.tryConnectCalls, callsBefore, "adoption must not create a new attempt");
+});
+
+test("F2-G: Web restart adopts helper failed into SETUP_READY only with confirmed AP, retry then allowed", async (t) => {
+  const adapter = new AdoptableOutcomeAdapter();
+  adapter.presetTerminal({ generation: 2, outcome: "failed", apActive: true, wifiState: "ap" });
+  const { instance, stateMachine, baseUrl } = await createRunningServer({ adapter, radioGate: true });
+  t.after(() => instance.stopListener());
+  const { cookie } = await authenticate(baseUrl);
+  const status = await (await fetch(`${baseUrl}/api/v1/status`, { headers: { cookie } })).json();
+  assert.equal(status.state, "SETUP_READY");
+  assert.equal(status.connectOutcome, "failed");
+  assert.equal(stateMachine.state, "SETUP_READY");
+
+  // Retry is allowed and reaches the helper as a fresh attempt.
+  const retry = await postConnect(baseUrl, cookie, { ssid: "Example-Home", password: "synthetic-test-secret", security: "WPA2-PSK" });
+  assert.equal(retry.status, 202);
+  assert.equal(adapter.tryConnectCalls, 1);
+  adapter.finishers.fail();
+  await adapter.attempt;
+  const after = await (await fetch(`${baseUrl}/api/v1/status`, { headers: { cookie } })).json();
+  assert.equal(after.state, "SETUP_READY");
+  assert.equal(after.connectOutcome, "failed");
+});
+
+test("F2-G(unconfirmed AP): failed without confirmed Setup AP adopts nothing and never claims SETUP_READY via outcome", async (t) => {
+  const adapter = new AdoptableOutcomeAdapter();
+  // wifiState managed and apActive false: AP not confirmed in helper status.
+  adapter.presetTerminal({ generation: 2, outcome: "failed", apActive: false, wifiState: "managed" });
+  const { instance, baseUrl } = await createRunningServer({ adapter, radioGate: true, initialState: "RECOVERY" });
+  t.after(() => instance.stopListener());
+  const { cookie } = await authenticate(baseUrl);
+  const status = await (await fetch(`${baseUrl}/api/v1/status`, { headers: { cookie } })).json();
+  assert.notEqual(status.state, "CONNECTED");
+  assert.equal(status.connectOutcome, undefined, "unconfirmed failed is not adopted as a terminal outcome");
+  assert.equal(status.state, "RECOVERY", "state not guessed into SETUP_READY without AP confirmation");
+});
+
+test("F2-K: stale helper generation cannot overwrite adopted newer state", async (t) => {
+  const adapter = new AdoptableOutcomeAdapter();
+  adapter.presetTerminal({ generation: 5, outcome: "failed", apActive: true, wifiState: "ap" });
+  const { instance, stateMachine, baseUrl } = await createRunningServer({ adapter, radioGate: true });
+  t.after(() => instance.stopListener());
+  const { cookie } = await authenticate(baseUrl);
+  const getStatus = async () => (await fetch(`${baseUrl}/api/v1/status`, { headers: { cookie } })).json();
+  assert.equal((await getStatus()).connectOutcome, "failed");
+
+  // A stale snapshot (older generation, different outcome) arrives later.
+  adapter.presetTerminal({ generation: 4, outcome: "recovery_failed" });
+  const stale = await getStatus();
+  assert.equal(stale.connectOutcome, "failed", "newer adopted outcome preserved");
+  assert.equal(stale.state, "SETUP_READY");
+  assert.equal(stateMachine.state, "SETUP_READY");
+});
+
+test("F2-L: accepted new POST clears the adopted outcome for the new generation", async (t) => {
+  const adapter = new AdoptableOutcomeAdapter();
+  adapter.presetTerminal({ generation: 1, outcome: "failed", apActive: true, wifiState: "ap" });
+  const { instance, baseUrl } = await createRunningServer({ adapter, radioGate: true });
+  t.after(() => instance.stopListener());
+  const { cookie } = await authenticate(baseUrl);
+  const getStatus = async () => (await fetch(`${baseUrl}/api/v1/status`, { headers: { cookie } })).json();
+  assert.equal((await getStatus()).connectOutcome, "failed", "adopted from the surviving helper");
+
+  const post = await postConnect(baseUrl, cookie, { ssid: "Example-Home", password: "synthetic-test-secret", security: "WPA2-PSK" });
+  assert.equal(post.status, 202);
+  const during = await getStatus();
+  assert.equal(during.state, "CONNECTING");
+  assert.equal(during.connectOutcome, undefined, "previous outcome must not describe the new attempt");
+
+  adapter.finishers.succeed();
+  await adapter.attempt;
+  const done = await getStatus();
+  assert.equal(done.state, "CONNECTED");
+  assert.equal(done.connectOutcome, "connected");
+});
+
+test("F2-J: POST accepted but response lost — GET status alone restores the terminal outcome, no second POST", async (t) => {
+  const adapter = new AdoptableOutcomeAdapter();
+  const { instance, baseUrl } = await createRunningServer({ adapter, radioGate: true });
+  t.after(() => instance.stopListener());
+  const { cookie } = await authenticate(baseUrl);
+  const getStatus = async () => (await fetch(`${baseUrl}/api/v1/status`, { headers: { cookie } })).json();
+
+  // The POST is accepted by the helper and Web transitions to CONNECTING;
+  // the client never processes the 202 (lost response). The server-side
+  // outcome watch (started at acceptance) plus GET status must recover
+  // the result without any repeat POST.
+  const post = await postConnect(baseUrl, cookie, { ssid: "Example-Home", password: "synthetic-test-secret", security: "WPA2-PSK" });
+  assert.equal(post.status, 202);
+  assert.equal(adapter.tryConnectCalls, 1);
+  adapter.finishers.fail();
+  const status = await getStatus();
+  assert.equal(status.state, "SETUP_READY");
+  assert.equal(status.connectOutcome, "failed");
+  assert.equal(adapter.tryConnectCalls, 1, "no second attempt was created to recover the outcome");
+});
+
+test("F2-M: unknown/incomplete helper outcomes adopt nothing — no success claimed, no guessed state", async (t) => {
+  for (const preset of [
+    { generation: 1, outcome: "something_unknown" },
+    { generation: 0, outcome: "connected" },
+    { generation: 1, outcome: "connected", connecting: true },
+    { generation: "1", outcome: "connected" },
+  ]) {
+    const adapter = new AdoptableOutcomeAdapter();
+    adapter.presetTerminal(preset);
+    const { instance, stateMachine, baseUrl } = await createRunningServer({ adapter, radioGate: true });
+    const { cookie } = await authenticate(baseUrl);
+    const status = await (await fetch(`${baseUrl}/api/v1/status`, { headers: { cookie } })).json();
+    assert.notEqual(status.state, "CONNECTED", JSON.stringify(preset));
+    assert.notEqual(stateMachine.state, "CONNECTED", JSON.stringify(preset));
+    assert.equal(status.connectOutcome, undefined, JSON.stringify(preset));
+    assert.equal(adapter.tryConnectCalls, 0);
+    await instance.stopListener();
+  }
+});
+
 test("listener stops when setup mode is disabled", async (t) => {
   const { instance, baseUrl } = await createRunningServer();
   t.after(() => instance.stopListener());

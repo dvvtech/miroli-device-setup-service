@@ -370,7 +370,7 @@ async function loadAppForConnect({ statusReachable = () => true, statusState = (
   const calls = [];
   const redirects = [];
   const reply = (status, payload) => ({ ok: status >= 200 && status < 300, status, json: async () => payload });
-  const state = { statusReachable, statusState, statusOutcome };
+  const state = { statusReachable, statusState, statusOutcome, connectNetworkFails: false };
   let connectPosted = false;
   const fetch = async (path, options = {}) => {
     calls.push({ path, method: options.method ?? "GET" });
@@ -388,7 +388,13 @@ async function loadAppForConnect({ statusReachable = () => true, statusState = (
     if (path === "/api/v1/wifi/networks") {
       return reply(200, { networks: [{ ssid: "HomeNet", signal: 80, security: "Open" }] });
     }
-    if (path === "/api/v1/wifi/connect") { connectPosted = true; return reply(202, { accepted: true }); }
+    if (path === "/api/v1/wifi/connect") {
+      connectPosted = true;
+      // Simulated lost HTTP response: the request reached the server (the
+      // call is recorded) but the client never sees a response.
+      if (state.connectNetworkFails) throw new TypeError("fetch failed");
+      return reply(202, { accepted: true });
+    }
     return reply(404, { error: "operation_failed" });
   };
   const document = {
@@ -602,6 +608,73 @@ test("app.js: reopened page onto recovery_failed shows the fail-closed message a
   assert.equal(app.byId("open-app").hidden, false);
   assert.equal(app.byId("connect").disabled, true);
   assert.equal(app.count("GET", "/api/v1/wifi/networks"), 0, "no setup refresh from the latched state");
+});
+
+test("app.js F1-A/E: connectOutcome failed with confirmed SETUP_READY ends the watch immediately, UI unlocked, retry allowed", async () => {
+  const app = await loadAppForConnect({ statusReachable: () => true });
+  await startOpenConnect(app);
+  assert.deepEqual(app.redirects, []);
+
+  // Helper/Web report the ordinary terminal failure on the very first
+  // probe — no preceding outage, no waiting for the 72s deadline.
+  app.state.statusState = () => "SETUP_READY";
+  app.state.statusOutcome = () => "failed";
+  await app.clock.advance(POLL_MS);
+
+  assert.deepEqual(app.redirects, []);
+  assert.equal(app.byId("message").dataset.kind, "error");
+  assert.match(app.byId("message").textContent, /Не удалось подключиться/u);
+  assert.equal(app.byId("status").textContent, "Зеркало готово к настройке");
+  assert.equal(app.byId("connect").disabled, false, "UI unlocked, retry available");
+  assert.equal(app.byId("open-app").hidden, true);
+
+  // Watcher stopped: no more polling past the failure.
+  const statusCalls = app.count("GET", "/api/v1/status");
+  await app.clock.advance(10 * POLL_MS);
+  assert.equal(app.count("GET", "/api/v1/status"), statusCalls);
+
+  // Retry works: a second POST goes out (and is again terminal-failed).
+  app.byId("connect").listeners.click();
+  await flush();
+  assert.equal(app.count("POST", "/api/v1/wifi/connect"), 2);
+});
+
+test("app.js F1-C: connectOutcome connected alone never redirects — only the confirmed CONNECTED Web state does", async () => {
+  const app = await loadAppForConnect({ statusReachable: () => true });
+  await startOpenConnect(app);
+
+  app.state.statusOutcome = () => "connected";
+  await app.clock.advance(3 * POLL_MS);
+  assert.deepEqual(app.redirects, [], "outcome field without confirmed Web state is not a success signal");
+  assert.equal(app.byId("connect").disabled, true, "still watching");
+
+  app.state.statusState = () => "CONNECTED";
+  await app.clock.advance(POLL_MS);
+  assert.deepEqual(app.redirects, [MAIN_APP_URL]);
+});
+
+test("app.js F1/J: lost connect POST response starts the watcher (no repeat POST) and recovers the outcome via GET status", async () => {
+  const app = await loadAppForConnect({ statusReachable: () => true });
+  app.state.connectNetworkFails = true;
+  await startOpenConnect(app);
+
+  // The fetch threw without any HTTP response: no immediate error surface,
+  // the UI stays locked in the connecting state and no second POST is sent.
+  assert.equal(app.byId("message").textContent, "Подключаемся к сети…");
+  assert.equal(app.byId("connect").disabled, true);
+  assert.equal(app.count("POST", "/api/v1/wifi/connect"), 1);
+
+  // The attempt had in fact been accepted and failed: GET status reports
+  // the terminal outcome, which the watcher applies without a new POST.
+  app.state.connectNetworkFails = false;
+  app.state.statusState = () => "SETUP_READY";
+  app.state.statusOutcome = () => "failed";
+  await app.clock.advance(POLL_MS);
+  assert.equal(app.byId("message").dataset.kind, "error");
+  assert.match(app.byId("message").textContent, /Не удалось подключиться/u);
+  assert.equal(app.byId("connect").disabled, false);
+  assert.equal(app.count("POST", "/api/v1/wifi/connect"), 1, "no automatic repeat POST after a lost response");
+  assert.deepEqual(app.redirects, []);
 });
 
 test("app.js: status still reachable at the deadline is a failure, not a redirect", async () => {
