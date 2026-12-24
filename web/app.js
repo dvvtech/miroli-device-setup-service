@@ -94,11 +94,12 @@ async function startSession() {
     const { token } = await api("/api/v1/bootstrap");
     await api("/api/v1/session", { method: "POST", body: JSON.stringify({ token }) });
     sessionReady = true;
-    // Clear the initial busy state from page load, otherwise
-    // refreshNetworks() returns at its busy guard and the UI wedges.
-    setBusy(false);
     const status = await api("/api/v1/status");
     statusElement.textContent = status.setupMode ? "Зеркало готово к настройке" : "Настройка сейчас недоступна";
+    // Clear the initial busy state from page load only now that session
+    // initialization is done, otherwise refreshNetworks() returns at its
+    // busy guard and the UI wedges.
+    setBusy(false);
     await refreshNetworks();
   } catch (error) {
     statusElement.textContent = "Не удалось открыть локальную настройку";
