@@ -253,6 +253,13 @@ export class TryConnector {
       expectedUuid: attemptUuid, expectedConnectionPath: tempPath, stage: "activate-temp",
     });
 
+    return this.#promote(ctx, {
+      tempPath, attemptUuid, ssid, password, interfaceName, device,
+      fallbackIpv4: tempWait.ipv4Address,
+    });
+  }
+
+  async #promote(ctx, { tempPath, attemptUuid, ssid, password, interfaceName, device, fallbackIpv4 = null }) {
     // (4) Separate permanent TO_DISK profile with the same settings (new UUID).
     const permanentUuid = this.#uuidFactory();
     const permanentSettings = buildConnectionSettings({
@@ -337,7 +344,7 @@ export class TryConnector {
         attemptUuid,
         permanentUuid,
         permanentPath,
-        ipv4Address: permanentWait.ipv4Address ?? tempWait.ipv4Address ?? null,
+        ipv4Address: permanentWait.ipv4Address ?? fallbackIpv4 ?? null,
         tempDeleted,
       };
     } catch (error) {
@@ -349,6 +356,42 @@ export class TryConnector {
       throw new TryConnectError(error?.code ?? "connection_failed",
         permanentPath ? "activate-permanent" : "create-permanent",
         "Promotion to a permanent profile failed", { tempPath, permanentPath, cause: error });
+    }  }
+
+  /**
+   * Promote an already-activated temp profile (startup reconciliation after a
+   * helper restart): the caller supplies the profile settings read with
+   * secrets inside the helper; activation/IPv4 is re-verified here.
+   */
+  async promoteExistingTemp({ tempPath, settings, interfaceName = "wlan0" } = {}) {
+    const attemptUuid = String(settings?.connection?.uuid ?? "");
+    const ssid = decodeSsid(settings?.["802-11-wireless"]?.ssid);
+    const password = settings?.["802-11-wireless-security"]?.psk;
+    if (!isOwnTempProfile(settings, { expectedUuid: attemptUuid, expectedSsid: ssid })
+      || !ssid || typeof password !== "string" || !password) {
+      throw new TryConnectError("connection_failed", "promote-existing",
+        "Temp profile settings are incomplete or do not match the attempt", { tempPath });
     }
+    const ctx = {
+      deadline: this.#now() + this.#timeoutMs,
+      stage: "promote-existing",
+      tempPath,
+      permanentPath: null,
+    };
+    const devices = await this.#call(ctx, "find-device", () => this.#client.getDevices());
+    const device = devices.find((d) => d.interfaceName === interfaceName && d.deviceType === 2)
+      ?? devices.find((d) => d.interfaceName === interfaceName);
+    if (!device) throw new NmDbusUnavailableError(`Wi-Fi device ${interfaceName} not found`);
+    const actives = await this.#call(ctx, "promote-existing", () => this.#client.getActiveConnections());
+    const active = actives.find((a) => a.connection === tempPath && a.state === ACTIVATED
+      && a.ipv4Addresses?.[0]?.address);
+    if (!active) {
+      throw new TryConnectError("connection_failed", "promote-existing",
+        "Temp profile is not Activated + IPv4", { tempPath });
+    }
+    return this.#promote(ctx, {
+      tempPath, attemptUuid, ssid, password, interfaceName, device,
+      fallbackIpv4: active.ipv4Addresses[0].address,
+    });
   }
 }

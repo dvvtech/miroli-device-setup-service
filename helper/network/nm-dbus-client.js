@@ -24,11 +24,11 @@ export class NmDbusUnavailableError extends Error {
 }
 
 /** Unwrap dbus-next Variant values to plain JS; secret-named keys are dropped to a marker. */
-export function unwrapDbusValue(value) {
+export function unwrapDbusValue(value, { redactSecrets = true } = {}) {
   if (value && typeof value === "object" && "signature" in value && "value" in value) {
-    return unwrapDbusValue(value.value);
+    return unwrapDbusValue(value.value, { redactSecrets });
   }
-  if (Array.isArray(value)) return value.map(unwrapDbusValue);
+  if (Array.isArray(value)) return value.map((entry) => unwrapDbusValue(entry, { redactSecrets }));
   if (Buffer.isBuffer(value) || value instanceof Uint8Array) return Buffer.from(value);
   if (typeof value === "bigint") {
     return value <= BigInt(Number.MAX_SAFE_INTEGER) && value >= BigInt(Number.MIN_SAFE_INTEGER)
@@ -37,7 +37,8 @@ export function unwrapDbusValue(value) {
   if (value && typeof value === "object") {
     const out = {};
     for (const [key, entry] of Object.entries(value)) {
-      out[key] = SECRET_KEYS.test(key) ? "<redacted>" : unwrapDbusValue(entry);
+      out[key] = redactSecrets && SECRET_KEYS.test(key)
+        ? "<redacted>" : unwrapDbusValue(entry, { redactSecrets });
     }
     return out;
   }
@@ -137,11 +138,30 @@ export class NmDbusClient {
     });
   }
 
-  async getProfileSettings(path) {
+  async getProfileSettings(path, { includeSecrets = false } = {}) {
     return this.#guarded("profile settings read", async () => {
       const conn = await this.#interface(path, IFACE_CONN);
-      return unwrapDbusValue(await conn.GetSettings());
+      // includeSecrets is for helper-internal promotion only; the wire
+      // protocol still refuses secret fields in responses.
+      return unwrapDbusValue(await conn.GetSettings(), { redactSecrets: !includeSecrets });
     });
+  }
+
+  /** Invoke callback when NetworkManager (re)appears on the bus. Returns unsubscribe. */
+  watchNmRestarts(callback) {
+    const bus = this.#getBus();
+    const handler = (message) => {
+      if (message?.type === "signal" && message?.member === "NameOwnerChanged"
+        && message.body?.[0] === NM && typeof message.body?.[2] === "string" && message.body[2] !== "") {
+        callback();
+      }
+    };
+    if (typeof bus.on !== "function") return () => {};
+    bus.on("message", handler);
+    return () => {
+      if (typeof bus.removeListener === "function") bus.removeListener("message", handler);
+      else if (typeof bus.off === "function") bus.off("message", handler);
+    };
   }
 
   async getDevices() {

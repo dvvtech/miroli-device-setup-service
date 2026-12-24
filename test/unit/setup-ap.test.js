@@ -1,0 +1,281 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { mkdtemp, writeFile, chmod, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import {
+  readApUuidAnchor, findSetupApProfile, restoreSetupAp, reconcileStartup, SetupApError,
+} from "../../helper/network/setup-ap.js";
+import { NetworkManagerDbusAdapter } from "../../helper/network/network-manager-dbus-adapter.js";
+import { buildConnectionSettings } from "../../helper/network/try-connect.js";
+
+const AP_UUID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+const OLD_UUID = "11111111-1111-4111-8111-111111111111";
+const FOREIGN_ID_UUID = "22222222-2222-4222-8222-222222222222";
+const HOME_UUID = "33333333-3333-4333-8333-333333333333";
+const FAST = { pauseMs: 1, waitTimeoutMs: 200, pollIntervalMs: 1 };
+
+function profile(id, uuid, ssid, extra = {}) {
+  return {
+    connection: { id, uuid, type: "802-11-wireless", autoconnect: false },
+    "802-11-wireless": { ssid: Buffer.from(ssid), mode: "infrastructure" },
+    ...extra,
+  };
+}
+
+class FakeClient {
+  constructor({ tempBehavior = "ok", apFailTimes = 0, apBehavior = "ok" } = {}) {
+    this.calls = [];
+    this.tempBehavior = tempBehavior;
+    this.apBehavior = apBehavior;
+    this.apFailRemaining = apFailTimes;
+    this.nextPath = 100;
+    this.nextActive = 50;
+    this.actives = new Map();
+    this.profiles = new Map([
+      ["/Settings/90", profile(`miroli-setup-${OLD_UUID}`, OLD_UUID, "OldNet")],
+      ["/Settings/91", profile(`miroli-setup-${FOREIGN_ID_UUID}`, HOME_UUID, "HomeNet")],
+      ["/Settings/1", profile("netplan-home", HOME_UUID, "HomeNet")],
+      ["/Settings/50", profile("miroli-setup-ap", AP_UUID, "Miroli-Setup-TEST", {
+        "802-11-wireless": { ssid: Buffer.from("Miroli-Setup-TEST"), mode: "ap" },
+      })],
+    ]);
+  }
+  mutations() { return this.calls.filter((c) => ["add", "activate", "delete"].includes(c.m)); }
+  presetActive({ connection, uuid, id, state = 2, ipv4 = "192.168.1.50" }) {
+    const p = `/ActiveConnection/${this.nextActive++}`;
+    this.actives.set(p, {
+      path: p, connection, uuid, id, devices: ["/Devices/3"],
+      behavior: "preset", state, ipv4Addresses: ipv4 ? [{ address: ipv4, prefix: 24 }] : [],
+    });
+    return p;
+  }
+  #shape(rec) {
+    if (rec.behavior === "preset") return rec;
+    rec.polls = (rec.polls ?? 0) + 1;
+    if (rec.behavior === "wrong") return { ...rec, state: 4, ipv4Addresses: [] };
+    if (rec.behavior === "timeout") return { ...rec, state: 1, ipv4Addresses: [] };
+    if (rec.polls < 2) return { ...rec, state: 1, ipv4Addresses: [] };
+    return { ...rec, state: 2, ipv4Addresses: [{ address: rec.ipv4, prefix: 24 }] };
+  }
+  async listProfilePaths() { return [...this.profiles.keys()]; }
+  async getProfileSettings(path) { return this.profiles.get(path); }
+  async deleteConnection(path) {
+    this.calls.push({ m: "delete", path });
+    this.profiles.delete(path);
+  }
+  async getDevices() {
+    return [{ path: "/Devices/3", interfaceName: "wlan0", deviceType: 2, state: 100, mode: 2 }];
+  }
+  async addConnection2(settings) {
+    const p = `/Settings/${this.nextPath++}`;
+    this.calls.push({ m: "add", path: p, id: settings.connection.id });
+    this.profiles.set(p, settings);
+    return { path: p, result: {} };
+  }
+  async activateConnection(connPath) {
+    this.calls.push({ m: "activate", path: connPath });
+    const settings = this.profiles.get(connPath);
+    const p = `/ActiveConnection/${this.nextActive++}`;
+    let behavior = "ok";
+    let ipv4 = "192.168.1.50";
+    if (settings.connection.id === "miroli-setup-ap") {
+      ipv4 = "192.168.4.1";
+      if (this.apFailRemaining > 0) { this.apFailRemaining -= 1; behavior = "wrong"; }
+      else behavior = this.apBehavior;
+    } else if (settings.connection.id.startsWith("miroli-setup-")) {
+      behavior = this.tempBehavior;
+    }
+    this.actives.set(p, {
+      path: p, connection: connPath, uuid: settings.connection.uuid,
+      id: settings.connection.id, devices: ["/Devices/3"], behavior, ipv4, polls: 0,
+    });
+    return p;
+  }
+  async getActiveConnection(path) { return this.#shape(this.actives.get(path)); }
+  async getActiveConnections() {
+    // Like real NM, deactivated connections disappear from the active list.
+    return [...this.actives.values()].map((r) => this.#shape(r)).filter((r) => r.state !== 4);
+  }
+  async getAccessPointPaths() { return []; }
+  async getAccessPointProps() { return {}; }
+}
+
+// --- UUID anchor ------------------------------------------------------------
+
+test("anchor: valid file returns lowercase UUID", async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "ap-anchor-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const file = path.join(dir, "setup-ap-uuid");
+  await writeFile(file, `${AP_UUID.toUpperCase()}\n`);
+  if (process.platform !== "win32") await chmod(file, 0o600);
+  assert.equal(await readApUuidAnchor({ anchorPath: file }), AP_UUID);
+});
+
+test("anchor: missing file and malformed content fail closed", async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "ap-anchor-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  await assert.rejects(
+    readApUuidAnchor({ anchorPath: path.join(dir, "absent") }),
+    (e) => e instanceof SetupApError && e.code === "setup_ap_unavailable" && e.anchorReason === "anchor_unreadable",
+  );
+  const bad = path.join(dir, "bad");
+  await writeFile(bad, "not-a-uuid\n");
+  await assert.rejects(readApUuidAnchor({ anchorPath: bad }),
+    (e) => e.code === "setup_ap_unavailable" && e.anchorReason === "anchor_invalid");
+  const extra = path.join(dir, "extra");
+  await writeFile(extra, `${AP_UUID} extra\n`);
+  await assert.rejects(readApUuidAnchor({ anchorPath: extra }),
+    (e) => e.code === "setup_ap_unavailable" && e.anchorReason === "anchor_invalid");
+});
+
+test("anchor: non-0600 mode is rejected (POSIX)", { skip: process.platform === "win32" }, async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "ap-anchor-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const file = path.join(dir, "setup-ap-uuid");
+  await writeFile(file, `${AP_UUID}\n`);
+  await chmod(file, 0o644);
+  await assert.rejects(readApUuidAnchor({ anchorPath: file }),
+    (e) => e.code === "setup_ap_unavailable" && e.anchorReason === "anchor_permissions");
+});
+
+test("findSetupApProfile matches only id + anchored UUID", async () => {
+  const client = new FakeClient();
+  assert.deepEqual(await findSetupApProfile(client, AP_UUID), { path: "/Settings/50", uuid: AP_UUID });
+  assert.equal(await findSetupApProfile(client, "99999999-9999-4999-8999-999999999999"), null);
+  assert.equal(await findSetupApProfile(client, null), null);
+});
+
+// --- restoreSetupAp ----------------------------------------------------------
+
+test("restore: verified temp deleted first, AP activated and confirmed", async () => {
+  const client = new FakeClient();
+  const result = await restoreSetupAp({
+    client, expectedApUuid: AP_UUID,
+    temp: { path: "/Settings/90", expectedUuid: OLD_UUID, expectedSsid: "OldNet" },
+    ...FAST,
+  });
+  assert.equal(result.restored, true);
+  assert.equal(result.attemptsUsed, 1);
+  assert.equal(result.ipv4Address, "192.168.4.1");
+  assert.equal(result.tempDeleted, true);
+  const muts = client.mutations();
+  assert.deepEqual(muts.map((c) => c.m), ["delete", "activate"]);
+  assert.equal(muts[0].path, "/Settings/90");
+  assert.equal(muts[1].path, "/Settings/50");
+  assert.ok(client.profiles.has("/Settings/91"), "foreign lookalike untouched");
+  assert.ok(client.profiles.has("/Settings/1"), "home profile untouched");
+});
+
+test("restore refuses to delete a temp lookalike and does not activate the AP", async () => {
+  const client = new FakeClient();
+  await assert.rejects(restoreSetupAp({
+    client, expectedApUuid: AP_UUID,
+    temp: { path: "/Settings/91", expectedUuid: FOREIGN_ID_UUID, expectedSsid: "HomeNet" },
+    ...FAST,
+  }), (e) => e.code === "setup_ap_recovery_failed" && e.stage === "delete-temp");
+  assert.ok(client.profiles.has("/Settings/91"));
+  assert.equal(client.mutations().filter((c) => c.m === "activate").length, 0);
+});
+
+test("restore retries activation a bounded number of times, then reports failure", async () => {
+  const flaky = new FakeClient({ apFailTimes: 2 });
+  const ok = await restoreSetupAp({ client: flaky, expectedApUuid: AP_UUID, temp: null, ...FAST });
+  assert.equal(ok.attemptsUsed, 3);
+
+  const broken = new FakeClient({ apBehavior: "wrong" });
+  await assert.rejects(restoreSetupAp({ client: broken, expectedApUuid: AP_UUID, temp: null, ...FAST }),
+    (e) => e.code === "setup_ap_recovery_failed" && e.attempts === 3);
+  assert.equal(broken.mutations().filter((c) => c.m === "activate").length, 3);
+});
+
+test("restore with missing AP profile: temp already deleted, no activation attempted", async () => {
+  const client = new FakeClient();
+  client.profiles.delete("/Settings/50");
+  await assert.rejects(restoreSetupAp({
+    client, expectedApUuid: AP_UUID,
+    temp: { path: "/Settings/90", expectedUuid: OLD_UUID, expectedSsid: "OldNet" },
+    ...FAST,
+  }), (e) => e.code === "setup_ap_recovery_failed" && e.stage === "find-ap" && e.tempDeleted === true);
+  assert.ok(!client.profiles.has("/Settings/90"));
+  assert.equal(client.mutations().filter((c) => c.m === "activate").length, 0);
+});
+
+// --- reconcileStartup --------------------------------------------------------
+
+test("reconcile: activated temp is promoted, never deleted first", async () => {
+  const client = new FakeClient();
+  client.presetActive({ connection: "/Settings/90", uuid: OLD_UUID, id: `miroli-setup-${OLD_UUID}` });
+  let promotedWith = null;
+  const result = await reconcileStartup({
+    client, expectedApUuid: AP_UUID,
+    promoteTemp: async (input) => { promotedWith = input; return { outcome: "connected" }; },
+  });
+  assert.equal(result.action, "promoted");
+  assert.equal(promotedWith.tempPath, "/Settings/90");
+  assert.equal(client.mutations().filter((c) => c.m === "delete").length, 0);
+  assert.equal(client.mutations().filter((c) => c.m === "activate").length, 0);
+});
+
+test("reconcile: activated temp without promoter is an explicit error, temp kept", async () => {
+  const client = new FakeClient();
+  client.presetActive({ connection: "/Settings/90", uuid: OLD_UUID, id: `miroli-setup-${OLD_UUID}` });
+  await assert.rejects(reconcileStartup({ client, expectedApUuid: AP_UUID }),
+    (e) => e.code === "temp_promotion_unavailable");
+  assert.ok(client.profiles.has("/Settings/90"));
+});
+
+test("reconcile: inactive temp deleted; AP restored only when triggered", async () => {
+  const triggered = new FakeClient();
+  const r1 = await reconcileStartup({
+    client: triggered, expectedApUuid: AP_UUID, setupTriggered: true, restoreOptions: FAST,
+  });
+  assert.equal(r1.action, "ap-restored");
+  assert.ok(!triggered.profiles.has("/Settings/90"));
+
+  const idle = new FakeClient();
+  const r2 = await reconcileStartup({ client: idle, expectedApUuid: AP_UUID, restoreOptions: FAST });
+  assert.equal(r2.action, "idle");
+  assert.equal(r2.reason, "setup_not_triggered");
+  assert.ok(!idle.profiles.has("/Settings/90"), "leftover temp deleted even when idle");
+  assert.equal(idle.mutations().filter((c) => c.m === "activate").length, 0);
+});
+
+test("reconcile: working home profile means normal operation, no AP activation", async () => {
+  const client = new FakeClient();
+  client.presetActive({ connection: "/Settings/1", uuid: HOME_UUID, id: "netplan-home" });
+  const result = await reconcileStartup({
+    client, expectedApUuid: AP_UUID, setupTriggered: true, restoreOptions: FAST,
+  });
+  assert.equal(result.action, "normal");
+  assert.equal(result.deletedTemp, true);
+  assert.equal(client.mutations().filter((c) => c.m === "activate").length, 0);
+});
+
+// --- adapter integration ------------------------------------------------------
+
+test("failed tryConnect triggers AP recovery: temp deleted first, AP confirmed", async () => {
+  const client = new FakeClient({ tempBehavior: "wrong" });
+  let i = 0;
+  const uuids = ["attempt-uuid-1", "perm-uuid-1"];
+  const adapter = new NetworkManagerDbusAdapter({
+    client,
+    enableTryConnect: true,
+    setupAp: { expectedApUuid: AP_UUID, restoreOptions: FAST },
+    tryConnectOptions: { timeoutMs: 2000, pollIntervalMs: 1, uuidFactory: () => uuids[i++] },
+  });
+  assert.deepEqual(adapter.tryConnect({ ssid: "HomeNet", password: "secret-home-pw" }), { accepted: true });
+  await assert.rejects(adapter.waitForCurrentAttempt(), (e) => e.stage === "activate-temp");
+  const recovery = await adapter.waitForCurrentRecovery();
+  assert.equal(recovery.restored, true);
+
+  const muts = client.mutations();
+  const tempCreateIdx = muts.findIndex((c) => c.m === "add");
+  const recoveryDeleteIdx = muts.findIndex((c, idx) => c.m === "delete" && idx > tempCreateIdx);
+  const apActivateIdx = muts.findIndex((c) => c.m === "activate" && c.path === "/Settings/50");
+  assert.ok(recoveryDeleteIdx > tempCreateIdx && apActivateIdx > recoveryDeleteIdx,
+    "recovery deletes temp before activating AP");
+  const status = await adapter.getStatus();
+  assert.equal(status.apActive, true);
+  assert.equal(status.connecting, false);
+});

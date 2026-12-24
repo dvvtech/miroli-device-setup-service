@@ -2,6 +2,9 @@ import {
   NmDbusClient, NmDbusUnavailableError,
 } from "./nm-dbus-client.js";
 import { TryConnector } from "./try-connect.js";
+import {
+  readApUuidAnchor, restoreSetupAp, reconcileStartup,
+} from "./setup-ap.js";
 
 const WIFI_DEVICE_TYPE = 2;
 const ACTIVATED = 2;
@@ -62,15 +65,95 @@ export class NetworkManagerDbusAdapter {
   #interfaceName;
   #connector = null;
   #currentAttempt = null;
+  #currentRecovery = null;
+  #inSetupSession = false;
+  #setupAp = null;
+  #logger = null;
 
-  constructor({ client = new NmDbusClient(), interfaceName = "wlan0", enableTryConnect = false, tryConnectOptions = {} } = {}) {
+  constructor({
+    client = new NmDbusClient(), interfaceName = "wlan0", enableTryConnect = false,
+    tryConnectOptions = {}, setupAp = null, logger = null,
+  } = {}) {
     this.#client = client;
     this.#interfaceName = interfaceName;
-    // Stage 3 code stays inert until explicitly enabled (gate 1B before real
+    this.#setupAp = setupAp;
+    this.#logger = logger;
+    // Stage 3/4 code stays inert until explicitly enabled (gate 1B before real
     // radio use); the wire protocol does not expose tryConnect yet.
     if (enableTryConnect) {
-      this.#connector = new TryConnector({ client, ...tryConnectOptions });
+      this.#connector = new TryConnector({ client, logger, ...tryConnectOptions });
     }
+  }
+
+  async #expectedApUuid() {
+    if (!this.#setupAp) return null;
+    if (this.#setupAp.expectedApUuid) return this.#setupAp.expectedApUuid;
+    if (this.#setupAp.anchorPath) return readApUuidAnchor({ anchorPath: this.#setupAp.anchorPath });
+    return null;
+  }
+
+  /** AP recovery after a failed attempt: delete verified temp, restore AP. Never throws. */
+  #recoverAfterFailure(error, ssid) {
+    if (!this.#setupAp || !error?.tempPath) return null;
+    const recovery = (async () => {
+      try {
+        const expectedApUuid = await this.#expectedApUuid();
+        const restored = await restoreSetupAp({
+          client: this.#client,
+          expectedApUuid,
+          temp: { path: error.tempPath, expectedUuid: error.attemptUuid ?? null, expectedSsid: ssid },
+          interfaceName: this.#interfaceName,
+          ...(this.#setupAp.restoreOptions ?? {}),
+          logger: this.#logger,
+        });
+        this.#inSetupSession = true;
+        return restored;
+      } catch (recoveryError) {
+        this.#logger?.warn?.("AP recovery after failed attempt did not complete",
+          { code: recoveryError?.code, stage: recoveryError?.stage });
+        return { restored: false, error: recoveryError };
+      }
+    })();
+    this.#currentRecovery = recovery;
+    recovery.finally(() => {
+      if (this.#currentRecovery === recovery) this.#currentRecovery = null;
+    });
+    return recovery;
+  }
+
+  /** Internal/testing hook: promise of the running AP recovery, or null. */
+  waitForCurrentRecovery() {
+    return this.#currentRecovery;
+  }
+
+  /** Startup/post-restart reconciliation (§2.4) using current NM facts only. */
+  async reconcileOnStartup({ setupTriggered = false } = {}) {
+    let expectedApUuid = null;
+    try {
+      expectedApUuid = await this.#expectedApUuid();
+    } catch (error) {
+      this.#logger?.warn?.("Setup AP anchor unavailable during reconciliation", { code: error?.code });
+    }
+    return reconcileStartup({
+      client: this.#client,
+      expectedApUuid,
+      setupTriggered,
+      wasInSetupSession: this.#inSetupSession,
+      promoteTemp: this.#connector
+        ? (input) => this.#connector.promoteExistingTemp(input) : null,
+      restoreOptions: {
+        interfaceName: this.#interfaceName,
+        ...(this.#setupAp?.restoreOptions ?? {}),
+        logger: this.#logger,
+      },
+      logger: this.#logger,
+    });
+  }
+
+  /** Subscribe to NetworkManager restarts; returns unsubscribe. No-op without client support. */
+  watchForNmRestart(callback) {
+    if (typeof this.#client.watchNmRestarts !== "function") return () => {};
+    return this.#client.watchNmRestarts(callback);
   }
 
   /**
@@ -87,8 +170,17 @@ export class NetworkManagerDbusAdapter {
     }
     const attempt = this.#connector.run({ ...credentials, interfaceName: this.#interfaceName });
     this.#currentAttempt = attempt;
+    this.#inSetupSession = true;
     const clear = () => { if (this.#currentAttempt === attempt) this.#currentAttempt = null; };
-    attempt.then(clear, clear);
+    attempt.then(
+      () => { clear(); this.#inSetupSession = false; },
+      (error) => {
+        clear();
+        // Stage 4: a failed attempt ends with verified AP recovery (temp
+        // deletion is recovery's first step). Best-effort in the background.
+        this.#recoverAfterFailure(error, credentials.ssid);
+      },
+    );
     // Avoid an unhandled rejection for the fire-and-forget background run;
     // callers/tests observe the outcome via waitForCurrentAttempt().
     attempt.catch(() => {});
@@ -121,6 +213,8 @@ export class NetworkManagerDbusAdapter {
       activeConnection: activated?.uuid ?? null,
       ipv4Address: activated?.ipv4Addresses?.[0]?.address ?? null,
       deviceState: device.state,
+      connecting: this.#currentAttempt !== null,
+      apActive: activated?.id === "miroli-setup-ap",
     };
   }
 

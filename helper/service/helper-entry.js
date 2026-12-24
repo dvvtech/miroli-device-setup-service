@@ -18,8 +18,18 @@ if (!stateDir) throw new Error("MIROLI_HELPER_STATE_DIR is required");
 // Stage 3: tryConnect exists in the adapter but is enabled only with
 // MIROLI_ENABLE_TRY_CONNECT=1 and is not exposed over the wire protocol yet;
 // real radio use additionally requires the separate gate-1B approval.
+const tryConnectEnabled = process.env.MIROLI_ENABLE_TRY_CONNECT === "1";
 const adapter = adapterMode === "dbus-next"
-  ? new NetworkManagerDbusAdapter({ enableTryConnect: process.env.MIROLI_ENABLE_TRY_CONNECT === "1" })
+  ? new NetworkManagerDbusAdapter({
+      enableTryConnect: tryConnectEnabled,
+      // Stage 4: AP recovery anchor comes from provisioning (file, default
+      // /etc/miroli/setup-ap-uuid) or an explicitly provisioned UUID env.
+      setupAp: {
+        expectedApUuid: process.env.MIROLI_SETUP_AP_UUID || undefined,
+        anchorPath: process.env.MIROLI_SETUP_AP_ANCHOR_PATH || "/etc/miroli/setup-ap-uuid",
+      },
+      logger: console,
+    })
   : createMockAdapter(scenario, Number(process.env.MIROLI_MOCK_DELAY_MS ?? 0));
 const ledger = openOperationLedger({
   stateDir,
@@ -31,8 +41,29 @@ const service = new HelperService({
   ledger,
   allowMockRollbackForTests: process.env.MIROLI_ALLOW_MOCK_ROLLBACK === "1",
 });
+// Stage 4 (only with the tryConnect flag on; gate 1B still applies to real
+// radio use): reconcile current NM facts before accepting requests, then
+// re-reconcile by ourselves when NetworkManager restarts — no HTTP needed.
+let stopWatchingNm = () => {};
+if (adapterMode === "dbus-next" && tryConnectEnabled) {
+  try {
+    const outcome = await adapter.reconcileOnStartup({
+      setupTriggered: process.env.MIROLI_SETUP_TRIGGERED === "1",
+    });
+    console.warn("startup reconciliation:", JSON.stringify(outcome));
+  } catch (error) {
+    console.warn("startup reconciliation failed:", error?.code ?? "error");
+  }
+  stopWatchingNm = adapter.watchForNmRestart(() => {
+    adapter.reconcileOnStartup({ setupTriggered: process.env.MIROLI_SETUP_TRIGGERED === "1" })
+      .catch((error) => console.warn("post-restart reconciliation failed:", error?.code ?? "error"));
+  });
+}
 const server = await new UnixSocketServer({ path: socketPath, service, allowedUids, allowedGids }).listen();
-const shutdown = async () => { await server.close(); try { ledger.close(); } catch { /* already closed */ } process.exit(0); };
+const shutdown = async () => {
+  try { stopWatchingNm(); } catch { /* already stopped */ }
+  await server.close(); try { ledger.close(); } catch { /* already closed */ } process.exit(0);
+};
 process.once("SIGINT", shutdown);
 process.once("SIGTERM", shutdown);
 
