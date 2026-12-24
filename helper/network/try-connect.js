@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { NmDbusUnavailableError } from "./nm-dbus-client.js";
+import { NmDbusUnavailableError, isUnknownObjectError } from "./nm-dbus-client.js";
 
 export const FLAG_TO_DISK = 0x1;
 export const FLAG_IN_MEMORY = 0x2;
@@ -102,10 +102,21 @@ export class TryConnector {
     this.#logger = logger;
   }
 
+  // Failure context for recovery: once the temp profile exists, every error
+  // leaving the attempt must carry its path (and attempt UUID) so the adapter
+  // can run verified cleanup + AP recovery instead of leaking the profile.
+  #ctxDetails(ctx) {
+    return {
+      tempPath: ctx.tempPath ?? null,
+      permanentPath: ctx.permanentPath ?? null,
+      attemptUuid: ctx.attemptUuid ?? null,
+    };
+  }
+
   #timeoutError(ctx) {
     return new TryConnectError("attempt_timeout", ctx.stage,
       "Connection attempt exceeded its overall deadline",
-      { tempPath: ctx.tempPath, permanentPath: ctx.permanentPath });
+      this.#ctxDetails(ctx));
   }
 
   /**
@@ -155,9 +166,23 @@ export class TryConnector {
         if (error?.code === "attempt_timeout") {
           const code = lastState === ACTIVATED ? "ipv4_not_obtained" : "activation_timeout";
           throw new TryConnectError(code, stage, "Timed out waiting for Activated + IPv4",
-            { tempPath: ctx.tempPath, permanentPath: ctx.permanentPath });
+            this.#ctxDetails(ctx));
         }
-        throw error;
+        if (isUnknownObjectError(error)) {
+          // Confirmed disappearance (typed UnknownObject, not message text):
+          // real NM removes the ActiveConnection object instead of leaving it
+          // at Deactivated. That is a failed attempt, so it must surface with
+          // tempPath for verified cleanup + AP recovery.
+          throw new TryConnectError("connection_failed", stage,
+            "Activation ended: NetworkManager removed the ActiveConnection object",
+            { ...this.#ctxDetails(ctx), cause: error, activeConnectionGone: true });
+        }
+        // Undefined D-Bus failure: keep the original code (do NOT relabel as
+        // deactivated/authentication), but preserve tempPath/attemptUuid so
+        // recovery can still run its fail-closed verified cleanup.
+        throw new TryConnectError(error?.code ?? "connection_failed", stage,
+          "Failed to read ActiveConnection state while waiting for activation",
+          { ...this.#ctxDetails(ctx), cause: error });
       }
       lastState = active?.state ?? null;
       const identityMatches = active?.uuid === expectedUuid && active?.connection === expectedConnectionPath;
@@ -168,13 +193,13 @@ export class TryConnector {
       } else if (identityMatches && lastState === DEACTIVATED) {
         throw new TryConnectError("connection_failed", stage,
           "Activation ended in deactivated state (for example a wrong password)",
-          { tempPath: ctx.tempPath, permanentPath: ctx.permanentPath });
+          this.#ctxDetails(ctx));
       }
       const remaining = ctx.deadline - this.#now();
       if (remaining <= 0) {
         const code = lastState === ACTIVATED ? "ipv4_not_obtained" : "activation_timeout";
         throw new TryConnectError(code, stage, "Timed out waiting for Activated + IPv4",
-          { tempPath: ctx.tempPath, permanentPath: ctx.permanentPath });
+          this.#ctxDetails(ctx));
       }
       await this.#sleep(Math.min(this.#pollIntervalMs, remaining));
     }
@@ -199,6 +224,7 @@ export class TryConnector {
         {
           tempPath: ctx.tempPath,
           permanentPath,
+          attemptUuid: ctx.attemptUuid ?? null,
           permanentMayRemain: true,
           cause: cleanupError,
           promotionError,
@@ -216,6 +242,7 @@ export class TryConnector {
       stage: "preclean",
       tempPath: null,
       permanentPath: null,
+      attemptUuid: null,
     };
     // Pre-clean: remove leftover temp profiles from earlier attempts (triple check only).
     for (const path of await this.#call(ctx, "preclean", () => this.#client.listProfilePaths())) {
@@ -238,25 +265,40 @@ export class TryConnector {
     const { path: tempPath } = await this.#call(ctx, "create-temp",
       () => this.#client.addConnection2(tempSettings, FLAG_IN_MEMORY));
     ctx.tempPath = tempPath;
+    ctx.attemptUuid = attemptUuid;
 
-    // Re-read and re-verify ownership before touching the radio.
-    const readback = await this.#call(ctx, "verify-temp", () => this.#client.getProfileSettings(tempPath));
-    if (!isOwnTempProfile(readback, { expectedUuid: attemptUuid, expectedSsid: ssid })) {
-      throw new TryConnectError("connection_failed", "verify-temp",
-        "Temporary profile readback did not match the attempt", { tempPath });
+    try {
+      // Re-read and re-verify ownership before touching the radio.
+      const readback = await this.#call(ctx, "verify-temp", () => this.#client.getProfileSettings(tempPath));
+      if (!isOwnTempProfile(readback, { expectedUuid: attemptUuid, expectedSsid: ssid })) {
+        throw new TryConnectError("connection_failed", "verify-temp",
+          "Temporary profile readback did not match the attempt", this.#ctxDetails(ctx));
+      }
+
+      // (2)+(3) Activate temp by its object path; wait for Activated + IPv4.
+      const tempActivePath = await this.#call(ctx, "activate-temp",
+        () => this.#client.activateConnection(tempPath, device.path));
+      const tempWait = await this.#waitActivated(ctx, tempActivePath, {
+        expectedUuid: attemptUuid, expectedConnectionPath: tempPath, stage: "activate-temp",
+      });
+
+      return await this.#promote(ctx, {
+        tempPath, attemptUuid, ssid, password, interfaceName, device,
+        fallbackIpv4: tempWait.ipv4Address,
+      });
+    } catch (error) {
+      // From here on a temp profile exists: no error may escape without its
+      // path and attempt UUID, or adapter recovery cannot clean up safely.
+      if (error instanceof TryConnectError) {
+        if (!error.tempPath) error.tempPath = tempPath;
+        if (!error.attemptUuid) error.attemptUuid = attemptUuid;
+        throw error;
+      }
+      throw new TryConnectError(error?.code ?? "connection_failed",
+        ctx.stage ?? "activate-temp",
+        "Connection attempt failed after temporary profile creation",
+        { ...this.#ctxDetails(ctx), cause: error });
     }
-
-    // (2)+(3) Activate temp by its object path; wait for Activated + IPv4.
-    const tempActivePath = await this.#call(ctx, "activate-temp",
-      () => this.#client.activateConnection(tempPath, device.path));
-    const tempWait = await this.#waitActivated(ctx, tempActivePath, {
-      expectedUuid: attemptUuid, expectedConnectionPath: tempPath, stage: "activate-temp",
-    });
-
-    return this.#promote(ctx, {
-      tempPath, attemptUuid, ssid, password, interfaceName, device,
-      fallbackIpv4: tempWait.ipv4Address,
-    });
   }
 
   async #promote(ctx, { tempPath, attemptUuid, ssid, password, interfaceName, device, fallbackIpv4 = null }) {
@@ -308,6 +350,7 @@ export class TryConnector {
                 {
                   tempPath,
                   permanentPath: null,
+                  attemptUuid,
                   permanentMayRemain: true,
                   permanentOutcomeUnknown: true,
                   cause: timeoutError,
@@ -355,7 +398,7 @@ export class TryConnector {
       if (error instanceof TryConnectError) throw error;
       throw new TryConnectError(error?.code ?? "connection_failed",
         permanentPath ? "activate-permanent" : "create-permanent",
-        "Promotion to a permanent profile failed", { tempPath, permanentPath, cause: error });
+        "Promotion to a permanent profile failed", { tempPath, permanentPath, attemptUuid, cause: error });
     }  }
 
   /**
@@ -370,13 +413,14 @@ export class TryConnector {
     if (!isOwnTempProfile(settings, { expectedUuid: attemptUuid, expectedSsid: ssid })
       || !ssid || typeof password !== "string" || !password) {
       throw new TryConnectError("connection_failed", "promote-existing",
-        "Temp profile settings are incomplete or do not match the attempt", { tempPath });
+        "Temp profile settings are incomplete or do not match the attempt", { tempPath, attemptUuid });
     }
     const ctx = {
       deadline: this.#now() + this.#timeoutMs,
       stage: "promote-existing",
       tempPath,
       permanentPath: null,
+      attemptUuid,
     };
     const devices = await this.#call(ctx, "find-device", () => this.#client.getDevices());
     const device = devices.find((d) => d.interfaceName === interfaceName && d.deviceType === 2)
@@ -387,7 +431,7 @@ export class TryConnector {
       && a.ipv4Addresses?.[0]?.address);
     if (!active) {
       throw new TryConnectError("connection_failed", "promote-existing",
-        "Temp profile is not Activated + IPv4", { tempPath });
+        "Temp profile is not Activated + IPv4", { tempPath, attemptUuid });
     }
     return this.#promote(ctx, {
       tempPath, attemptUuid, ssid, password, interfaceName, device,

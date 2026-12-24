@@ -15,11 +15,39 @@ const IFACE_IP4 = `${NM}.IP4Config`;
 const IFACE_AP = `${NM}.AccessPoint`;
 const SECRET_KEYS = /^(psk|password|passphrase|secret|wep-key\d|leap-password)$/i;
 
+export const DBUS_UNKNOWN_OBJECT_ERROR = "org.freedesktop.DBus.Error.UnknownObject";
+
+/**
+ * Typed D-Bus error name carried by an error (or its cause chain), if any.
+ * dbus-next rejections are DBusError instances (`name === "DBusError"`) whose
+ * `type` is the wire error name; the reply is also kept as `reply.errorName`.
+ * Exception message text is deliberately NOT consulted: only typed fields
+ * count as evidence that an object does not exist.
+ */
+export function dbusErrorNameOf(error) {
+  const seen = new Set();
+  for (let current = error; current && typeof current === "object" && !seen.has(current); current = current.cause) {
+    seen.add(current);
+    if (typeof current.dbusErrorName === "string" && current.dbusErrorName) return current.dbusErrorName;
+    if (typeof current.reply?.errorName === "string" && current.reply.errorName) return current.reply.errorName;
+    if (current.name === "DBusError" && typeof current.type === "string" && current.type) return current.type;
+    if (typeof current.name === "string" && current.name.includes(".")) return current.name;
+  }
+  return null;
+}
+
+/** True only for a confirmed UnknownObject from the bus, never for generic failures. */
+export function isUnknownObjectError(error) {
+  return dbusErrorNameOf(error) === DBUS_UNKNOWN_OBJECT_ERROR;
+}
+
 export class NmDbusUnavailableError extends Error {
   constructor(message, options) {
     super(message, options);
     this.name = "NmDbusUnavailableError";
     this.code = "network_manager_unavailable";
+    this.dbusErrorName = dbusErrorNameOf(options?.cause);
+    this.objectGone = this.dbusErrorName === DBUS_UNKNOWN_OBJECT_ERROR;
   }
 }
 

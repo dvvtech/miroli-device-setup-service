@@ -99,6 +99,14 @@ export async function deleteVerifiedTemp(client, { tempPath, expectedUuid = null
       { stage: "delete-temp", tempPath });
   }
   await client.deleteConnection(tempPath);
+  // Deletion is only done once the profile is actually gone from NM; a
+  // silently ineffective delete must abort recovery, not proceed to the AP.
+  const remaining = (await client.listProfilePaths()).map(String);
+  if (remaining.includes(String(tempPath))) {
+    throw new SetupApError("temp_profile_mismatch",
+      "Temporary profile still present after deletion; refusing to proceed",
+      { stage: "delete-temp", tempPath });
+  }
   return { tempPath, uuid: String(settings.connection.uuid) };
 }
 

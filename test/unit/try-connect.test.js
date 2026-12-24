@@ -6,7 +6,20 @@ import {
   FLAG_IN_MEMORY, FLAG_TO_DISK,
 } from "../../helper/network/try-connect.js";
 import { NetworkManagerDbusAdapter } from "../../helper/network/network-manager-dbus-adapter.js";
-import { wrapDbusSettings } from "../../helper/network/nm-dbus-client.js";
+import {
+  wrapDbusSettings, NmDbusUnavailableError, isUnknownObjectError, dbusErrorNameOf,
+  DBUS_UNKNOWN_OBJECT_ERROR,
+} from "../../helper/network/nm-dbus-client.js";
+
+/** Typed dbus-next style error: name/reply carry the wire name, message does not matter. */
+function dbusError(type, text = "bus error") {
+  const error = new Error(text);
+  error.name = "DBusError";
+  error.type = type;
+  error.text = text;
+  error.reply = { errorName: type };
+  return error;
+}
 
 const OLD_UUID = "11111111-1111-4111-8111-111111111111";
 const FOREIGN_UUID_IN_ID = "22222222-2222-4222-8222-222222222222";
@@ -91,6 +104,19 @@ class FakeNmClient {
     const n = (this.pollCounts.get(path) ?? 0) + 1;
     this.pollCounts.set(path, n);
     const base = { path, connection: rec.connection, uuid: rec.uuid, devices: ["/Devices/3"] };
+    if (rec.behavior === "object-gone") {
+      if (n < 2) return { ...base, state: 1, ipv4Addresses: [] };
+      // Real NM 1.52 behaviour: the object is removed, not left at Deactivated.
+      this.actives.delete(path);
+      throw new NmDbusUnavailableError("NetworkManager properties is unavailable",
+        { cause: dbusError(DBUS_UNKNOWN_OBJECT_ERROR, "No such object") });
+    }
+    if (rec.behavior === "dbus-error") {
+      if (n < 2) return { ...base, state: 1, ipv4Addresses: [] };
+      const error = new Error("properties unavailable (transient)");
+      error.code = "network_manager_unavailable";
+      throw error;
+    }
     if (rec.behavior === "wrong-password") return { ...base, state: 4, ipv4Addresses: [] };
     if (rec.behavior === "no-ipv4") return { ...base, state: 2, ipv4Addresses: [] };
     if (rec.behavior === "timeout") return { ...base, state: 1, ipv4Addresses: [] };
@@ -148,6 +174,69 @@ test("wrong password: temp activation deactivates, no permanent created, temp ke
   const muts = client.mutations();
   assert.equal(muts.filter((c) => c.m === "add").length, 1, "only the temp profile was created");
   assert.deepEqual(muts.filter((c) => c.m === "delete").map((c) => c.path), ["/Settings/90"]);
+});
+
+test("Gate 1C regression: ActiveConnection object vanishes mid-activation (UnknownObject)", async () => {
+  const client = new FakeNmClient({ tempBehavior: "object-gone" });
+  await assert.rejects(
+    makeConnector(client).run({ ssid: "HomeNet", password: "wrong-pw-123" }),
+    (e) => {
+      assert.equal(e instanceof TryConnectError, true);
+      assert.equal(e.code, "connection_failed");
+      assert.equal(e.stage, "activate-temp");
+      assert.equal(e.activeConnectionGone, true);
+      assert.ok(e.tempPath, "tempPath preserved for recovery");
+      assert.equal(e.attemptUuid, "attempt-uuid-1");
+      assert.equal(e.cause?.objectGone, true);
+      return true;
+    },
+  );
+  // The fake really removed the object (not merely left it Deactivated).
+  assert.equal(client.actives.size, 0);
+  const muts = client.mutations();
+  assert.equal(muts.filter((c) => c.m === "add").length, 1, "only the temp profile was created");
+  assert.deepEqual(muts.filter((c) => c.m === "delete").map((c) => c.path), ["/Settings/90"],
+    "connector itself does not delete temp; adapter recovery owns that");
+  const remainingIds = [...client.profiles.values()].map((s) => s.connection.id);
+  assert.ok(remainingIds.includes("miroli-setup-attempt-uuid-1"), "temp kept for AP recovery");
+  assert.ok(!remainingIds.some((id) => id.startsWith("miroli-permanent-")), "no permanent profile");
+});
+
+test("undefined D-Bus read error is not relabelled as gone/deactivated, but keeps tempPath", async () => {
+  const client = new FakeNmClient({ tempBehavior: "dbus-error" });
+  await assert.rejects(
+    makeConnector(client).run({ ssid: "HomeNet", password: "secret-home-pw" }),
+    (e) => {
+      assert.equal(e.code, "network_manager_unavailable", "original code preserved, not connection_failed");
+      assert.equal(e.stage, "activate-temp");
+      assert.equal(e.activeConnectionGone, undefined);
+      assert.ok(e.tempPath, "tempPath preserved so recovery can fail closed visibly");
+      assert.equal(e.attemptUuid, "attempt-uuid-1");
+      assert.ok(e.cause);
+      return true;
+    },
+  );
+  const remainingIds = [...client.profiles.values()].map((s) => s.connection.id);
+  assert.ok(remainingIds.includes("miroli-setup-attempt-uuid-1"), "temp kept; connector never deletes it");
+  assert.ok(!remainingIds.some((id) => id.startsWith("miroli-permanent-")), "no permanent profile");
+});
+
+test("UnknownObject classification is typed (cause/reply/type), never message text", () => {
+  assert.equal(isUnknownObjectError(dbusError(DBUS_UNKNOWN_OBJECT_ERROR)), true);
+  assert.equal(isUnknownObjectError(new NmDbusUnavailableError("properties is unavailable",
+    { cause: dbusError(DBUS_UNKNOWN_OBJECT_ERROR) })), true);
+  assert.equal(isUnknownObjectError(new Error("wrapper", { cause: dbusError(DBUS_UNKNOWN_OBJECT_ERROR) })), true);
+  assert.equal(dbusErrorNameOf(dbusError(DBUS_UNKNOWN_OBJECT_ERROR)), DBUS_UNKNOWN_OBJECT_ERROR);
+  // Other wire errors and plain message text are NOT evidence of disappearance.
+  assert.equal(isUnknownObjectError(dbusError("org.freedesktop.DBus.Error.NoReply", "timeout")), false);
+  assert.equal(isUnknownObjectError(new NmDbusUnavailableError("NetworkManager properties is unavailable",
+    { cause: dbusError("org.freedesktop.DBus.Error.ServiceUnknown") })), false);
+  assert.equal(isUnknownObjectError(new Error("org.freedesktop.DBus.Error.UnknownObject mentioned in text")), false);
+  assert.equal(isUnknownObjectError(new Error("boom")), false);
+  assert.equal(isUnknownObjectError(null), false);
+  const unavailable = new NmDbusUnavailableError("x", { cause: dbusError(DBUS_UNKNOWN_OBJECT_ERROR) });
+  assert.equal(unavailable.objectGone, true);
+  assert.equal(unavailable.dbusErrorName, DBUS_UNKNOWN_OBJECT_ERROR);
 });
 
 test("no IPv4 after activation: ipv4_not_obtained, temp kept, no permanent", async () => {

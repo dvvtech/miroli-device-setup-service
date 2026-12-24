@@ -7,6 +7,18 @@ import {
   readApUuidAnchor, findSetupApProfile, restoreSetupAp, reconcileStartup, SetupApError,
 } from "../../helper/network/setup-ap.js";
 import { NetworkManagerDbusAdapter } from "../../helper/network/network-manager-dbus-adapter.js";
+import {
+  NmDbusUnavailableError, DBUS_UNKNOWN_OBJECT_ERROR,
+} from "../../helper/network/nm-dbus-client.js";
+
+/** Typed dbus-next style UnknownObject, as thrown by the real client wrapper. */
+function unknownObjectError() {
+  const cause = new Error("No such object");
+  cause.name = "DBusError";
+  cause.type = DBUS_UNKNOWN_OBJECT_ERROR;
+  cause.reply = { errorName: DBUS_UNKNOWN_OBJECT_ERROR };
+  return new NmDbusUnavailableError("NetworkManager properties is unavailable", { cause });
+}
 import { buildConnectionSettings } from "../../helper/network/try-connect.js";
 
 const AP_UUID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
@@ -95,7 +107,17 @@ class FakeClient {
     });
     return p;
   }
-  async getActiveConnection(path) { return this.#shape(this.actives.get(path)); }
+  async getActiveConnection(path) {
+    const rec = this.actives.get(path);
+    if (rec?.behavior === "gone") {
+      rec.polls = (rec.polls ?? 0) + 1;
+      if (rec.polls < 2) return { ...rec, state: 1, ipv4Addresses: [] };
+      // Real NM 1.52: the object is removed from the bus, not left Deactivated.
+      this.actives.delete(path);
+      throw unknownObjectError();
+    }
+    return this.#shape(rec);
+  }
   async getActiveConnections() {
     // Like real NM, deactivated connections disappear from the active list.
     return [...this.actives.values()].map((r) => this.#shape(r)).filter((r) => r.state !== 4);
@@ -342,4 +364,81 @@ test("failed tryConnect triggers AP recovery: temp deleted first, AP confirmed",
   const status = await adapter.getStatus();
   assert.equal(status.apActive, true);
   assert.equal(status.connecting, false);
+});
+
+test("Gate 1C regression: vanished ActiveConnection still triggers verified AP recovery", async () => {
+  const client = new FakeClient({ tempBehavior: "gone" });
+  let i = 0;
+  const uuids = ["gone-attempt-uuid", "gone-perm-uuid", "gone-attempt-uuid-2", "gone-perm-uuid-2"];
+  const adapter = new NetworkManagerDbusAdapter({
+    client,
+    enableTryConnect: true,
+    setupAp: { expectedApUuid: AP_UUID, restoreOptions: FAST },
+    tryConnectOptions: { timeoutMs: 2000, pollIntervalMs: 1, uuidFactory: () => uuids[i++] },
+  });
+  assert.deepEqual(adapter.tryConnect({ ssid: "HomeNet", password: "wrong-pw-123456" }), { accepted: true });
+  let errorTempPath = null;
+  await assert.rejects(adapter.waitForCurrentAttempt(), (e) => {
+    errorTempPath = e.tempPath;
+    assert.equal(e.stage, "activate-temp");
+    assert.equal(e.code, "connection_failed");
+    assert.equal(e.activeConnectionGone, true);
+    assert.ok(e.tempPath, "tempPath preserved through the vanished object");
+    assert.equal(e.attemptUuid, "gone-attempt-uuid");
+    return true;
+  });
+  const tempPath = client.mutations().find((c) => c.m === "add")?.path;
+  assert.ok(tempPath, "temp profile created");
+  assert.equal(errorTempPath, tempPath);
+  // The fake really removed the ActiveConnection object (no Deactivated record).
+  assert.ok(![...client.actives.values()].some((r) => r.connection === tempPath));
+  const recovery = await adapter.waitForCurrentRecovery();
+  assert.equal(recovery.restored, true, "AP recovery ran despite the vanished object");
+  assert.equal(recovery.apPath, "/Settings/50", "restored by exact Settings object path");
+  assert.equal(recovery.ipv4Address, "192.168.4.1");
+  assert.equal(recovery.tempDeleted, true);
+  // Temp actually gone; no permanent candidate; foreign/home/AP untouched.
+  const remainingPaths = await client.listProfilePaths();
+  assert.ok(!remainingPaths.includes(tempPath), "temp path really gone from NM");
+  assert.ok(!remainingPaths.includes("/Settings/90"), "precleaned old temp also gone");
+  assert.deepEqual(new Set(remainingPaths), new Set(["/Settings/91", "/Settings/1", "/Settings/50"]));
+  const remainingIds = [...client.profiles.values()].map((s) => s.connection.id);
+  assert.ok(!remainingIds.some((id) => id.startsWith("miroli-permanent-")), "no permanent profile");
+  assert.ok(!remainingIds.some((id) => id === "miroli-setup-gone-attempt-uuid"), "temp profile deleted");
+  assert.ok(client.profiles.has("/Settings/91"), "foreign lookalike untouched");
+  assert.ok(client.profiles.has("/Settings/1"), "home profile untouched");
+  // Delete-verified-temp happened before AP activation, by exact path.
+  const muts = client.mutations();
+  const deleteIdx = muts.findIndex((c) => c.m === "delete" && c.path === tempPath);
+  const apActivateIdx = muts.findIndex((c) => c.m === "activate" && c.path === "/Settings/50");
+  assert.ok(deleteIdx > -1 && apActivateIdx > deleteIdx);
+  // AP confirmed Activated on wlan0 with IPv4 (adapter status reads the same facts).
+  const status = await adapter.getStatus();
+  assert.equal(status.apActive, true);
+  assert.equal(status.ipv4Address, "192.168.4.1");
+  assert.equal(status.connecting, false, "mutex released only after recovery settled");
+  // Retry is allowed after successful recovery (fails the same way, recovers again).
+  assert.deepEqual(adapter.tryConnect({ ssid: "HomeNet", password: "wrong-pw-123456" }), { accepted: true });
+  await assert.rejects(adapter.waitForCurrentAttempt(), (e) => e.stage === "activate-temp" && Boolean(e.tempPath));
+  const retryRecovery = await adapter.waitForCurrentRecovery();
+  assert.equal(retryRecovery.restored, true);
+  assert.equal(adapter.waitForCurrentAttempt(), null);
+});
+
+test("restore: deletion that does not remove the temp profile aborts recovery, AP untouched", async () => {
+  const client = new FakeClient();
+  const originalDelete = client.deleteConnection.bind(client);
+  client.deleteConnection = async (path) => {
+    client.calls.push({ m: "delete", path });
+    if (path !== "/Settings/90") await originalDelete(path);
+    // /Settings/90 silently remains: delete must not be taken on faith.
+  };
+  await assert.rejects(restoreSetupAp({
+    client, expectedApUuid: AP_UUID,
+    temp: { path: "/Settings/90", expectedUuid: OLD_UUID, expectedSsid: "OldNet" },
+    ...FAST,
+  }), (e) => e.code === "setup_ap_recovery_failed" && e.stage === "delete-temp" && e.tempDeleted === false);
+  assert.ok(client.profiles.has("/Settings/90"));
+  assert.equal(client.mutations().filter((c) => c.m === "activate").length, 0,
+    "AP activation must not proceed when temp deletion did not take effect");
 });
