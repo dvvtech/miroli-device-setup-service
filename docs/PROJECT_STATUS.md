@@ -1,6 +1,7 @@
 # Статус проекта
 
-Снимок на HEAD `2ce8b11` («Stage 2C-R5», 2026-12-25). Этот документ — статусная сводка;
+Снимок кода на `2ce8b11` («Stage 2C-R5»); документация перехода в Codex — `bdab72b` и новее.
+Этот документ — статусная сводка;
 канонические детали этапов живут в связанных документах (ссылки в тексте), а не дублируются здесь.
 
 ## Реализованные этапы
@@ -31,20 +32,27 @@ Stage 2C принят по результатам архитектурного �
 | `npm test` (Windows, HEAD `2ce8b11`) | **571 pass / 0 fail / 43 skipped** (всего 614) |
 | Linux Docker `node:22` (root): `test/integration-helper` | **39/39** (native additive + legacy socket + e2e) |
 | Linux Docker: web/smc suites (`setup-controller-web`, `api-server`, acceptance, dynamic-listener) | **52/52** |
-| GitHub Actions `linux-integration.yml` job `linux` | ⚠️ Существование job подтверждено в репозитории; факт зелёного прогона на GitHub **ТРЕБУЕТ ПОДТВЕРЖДЕНИЯ ВЛАДЕЛЬЦЕМ** (push в рамках этих этапов не выполнялись) |
-| GitHub Actions job `control-ipc-root` (native тесты от root) | ⚠️ **ТРЕБУЕТ ПОДТВЕРЖДЕНИЯ ВЛАДЕЛЬЦЕМ** (конфигурация готова, прогон на GH не подтверждён) |
+| GitHub Actions `linux-integration.yml` job `linux` (run для `2ce8b11`) | **SUCCESS** (run `51842872594`, подтверждено владельцем) |
+| GitHub Actions job `control-ipc-root` (native тесты от root, run для `2ce8b11`) | **SUCCESS** (run `51842872594`, подтверждено владельцем) |
 
 ## Состояние deployment
 
-- Production-артефакты в репозитории готовы: systemd units, provisioning, план Stage 4O,
-  механизм обновления (`docs/deployment/production-update.md`, локально покрыт mock-тестами).
-- ⚠️ **Фактическое состояние на Raspberry Pi ТРЕБУЕТ ПОДТВЕРЖДЕНИЯ ВЛАДЕЛЬЦЕМ.**
-  В репозитории нет записи о выполненном Closeout Stage 4O; документы описывают план и
-  механизм, а первый боевой прогон обновления по production-update.md — отдельный
-  разрешённый этап владельца. Этапы 2B/2C (включая R1–R5) выполнялись только локально:
-  SSH, deployment, изменения env/systemd на устройстве и реальные радиооперации не выполнялись.
-- Capability-гейты в репозиторных unit-файлах не заданы (default-off везде); включение
-  `MIROLI_SETUP_CONTROLLER_GATE` в `/etc/miroli/*.env` на устройстве — отдельное решение владельца.
+Подтверждено владельцем (Stage 2C-R1, 2026-12-25):
+
+- **Production deployment Stage 4O/4P/4Q выполнен успешно.** Юниты
+  `miroli-helper.service` и `miroli-setup-web.service` установлены и `enabled`.
+- **Reboot-проверка PASS:** Helper запускается, reconciliation с NetworkManager работает,
+  домашняя Wi-Fi подключается, Setup AP автоматически не включается.
+- Web с закрытыми gates ожидаемо завершается с кодом 78 без listener (штатное поведение).
+- После Closeout выполнялись успешные production-обновления по
+  `docs/deployment/production-update.md`.
+- ⚠️ Точный актуальный SHA, развёрнутый на Pi, в документы не вписывается и из HEAD
+  репозитория не выводится — брать только из подтверждённых отчётов обновления.
+  Значения env/gates на устройстве здесь также не утверждаются.
+- **Stage 2B/2C и исправления R1–R5 на Pi НЕ развёрнуты.** Развёрнутый контур — пре-2B
+  архитектура Stage 4 (legacy gates, exit 78). Деплой новой архитектуры — отдельный будущий
+  этап владельца (см. `docs/ROADMAP.md` §4); этапы 2B/2C выполнялись только локально.
+- В репозиторных unit-файлах capability-гейты не заданы (default-off везде).
 
 ## Известные остаточные риски (не блокеры приёмки Stage 2C)
 

@@ -29,7 +29,7 @@
 
 1. Developer получает задачу (формат — `docs/tasks/CURRENT_TASK.md`) и изучает
    `docs/PROJECT_CONTEXT.md`, `docs/architecture/DECISIONS.md`, `docs/PROJECT_STATUS.md`.
-2. Architect проверяет план/ре реализацию независимо: код, тесты, gates, угрозы, регрессии.
+2. Architect проверяет план/реализацию независимо: код, тесты, gates, угрозы, регрессии.
 3. Замечания фиксируются отдельными ревью-этапами (как R1–R5 в Stage 2C) до приёмки.
 4. Решения владельца вносятся в `docs/architecture/DECISIONS.md` со ссылкой на источник;
    статус этапов — в `docs/PROJECT_STATUS.md`; дальнейшие этапы — в `docs/ROADMAP.md`.

@@ -17,17 +17,17 @@ Setup AP зеркала, открывает локальную страницу 
 
 | Элемент | Значение | Источник |
 |---|---|---|
-| Аппаратная платформа | Raspberry Pi (ARM64), Debian 13 (Trixie), ядро 6.18.65+rpt-rpi-v8 | `README.md` «Результаты Stage 1» |
+| Аппаратная платформа | Raspberry Pi 3 Model B Rev 1.2, Debian 13 (Trixie) ARM64, ядро 6.18.65+rpt-rpi-v8 | Подтверждено владельцем; `README.md` «Результаты Stage 1» |
 | Wi-Fi | `wlan0`, драйвер `brcmfmac`; один радиоканал (managed+AP одновременно на разных каналах не гарантируется); поддержка AP подтверждена `iw list` | `README.md` Stage 1/1.1 |
 | NetworkManager | 1.52.1, профили system-wide; домашний профиль устройства создаётся не сервисом (Netplan — источник текущего профиля) | `README.md` Stage 1.1 |
 | Node.js | 22.x (engines `>=22 <23`), встроенные модули; на Pi — системный v22.24.0 | `package.json`, `README.md` |
 | Native binding | `native/peer_credentials.cc` (`accept4` + `SO_PEERCRED`, N-API), собирается на устройстве (`node-gyp`) | D5, `docs/deployment/` |
 | MagicMirror | запускается через labwc autostart; Device Setup Service его не трогает | `README.md` Stage 1 |
 
-⚠️ Точная модель Pi, версия прошивки/процессора, схема GPIO и фактическая страна
-радиорегулирования (канал) — **ТРЕБУЮТ ПОДТВЕРЖДЕНИЯ ВЛАДЕЛЬЦЕМ** (в репозитории
-зафиксировано лишь: глобальная страна в `iw` — DE, для phy — world/unset; каналы
-1/6/11 по D6).
+⚠️ Схема GPIO и фактический выбранный канал/страна радиорегулирования —
+**ТРЕБУЮТ ПОДТВЕРЖДЕНИЯ ВЛАДЕЛЬЦЕМ** (в репозитории зафиксировано лишь: глобальная
+страна в `iw` — DE, для phy — world/unset; каналы 1/6/11 по D6; deployment Stage 4O
+на устройстве выполнен, см. `docs/PROJECT_STATUS.md`).
 
 ## Компоненты и границы привилегий
 
