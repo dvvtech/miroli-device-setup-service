@@ -155,10 +155,14 @@ Rules embodied in the table:
   inactive. No profile is ever deleted by any operation.
 - `connectWifi(credentials)` — from `SETUP_ACTIVE` with a confirmed
   active AP only. Credentials are forwarded to the port and never
-  stored, logged, or placed in errors/status. Outcomes: confirmed
-  connect + AP displaced → `NORMAL`; failure with AP recovery confirmed
-  → `SETUP_ACTIVE`; failure with recovery unconfirmed or latched →
-  `RECOVERY_FAILED`.
+  stored, logged, or placed in errors/status. Only `beginConnect()`
+  returning `accepted === true` counts as a begun attempt (anything
+  else is a failed begin, with no outcome wait). Outcomes: confirmed
+  connect + AP displaced → `NORMAL`; failure (or an unproven
+  `connected`/unknown claim) with a *confirmed AP recovery for the
+  current connect generation* (§12.5) → `SETUP_ACTIVE`; anything else
+  unconfirmed or latched → `RECOVERY_FAILED` (locked). A terminal
+  `recovery_failed` outcome always lands in `RECOVERY_FAILED`.
 - `getSetupModeStatus()` — synchronous snapshot `{state, changedAt,
   operation, lastErrorCode}`; contains no secrets.
 - `reconcile(facts?)` — startup/restart adoption path (§4, §12). Bumps an
@@ -310,7 +314,7 @@ Delivered in Stage 1 (local only, production untouched):
   logging hook.
 - `helper/setup-mode/mock-adapter.js` — configurable mock port with
   failure/gate injection and call counters.
-- `test/unit/setup-mode-controller.test.js` — 37 tests (see §11).
+- `test/unit/setup-mode-controller.test.js` — 73 tests (see §13).
 - This document.
 
 Not done, by design: no production entrypoint wiring, no wire-protocol
@@ -336,7 +340,7 @@ Stage 2 plan (each step separately reviewable):
 6. Only then: first-time provisioning policy (owner decision §9.3),
    GPIO, Device Agent.
 
-## 12. Stage 1R hardening (F1–F3)
+## 12. Stage 1R hardening (F1–F3, plus F2 second pass §12.5)
 
 ### 12.1 Protective checks outrank idempotency (F1)
 
@@ -396,8 +400,8 @@ equal it); facts valid; NM available; `connecting === false`; no latch;
 `staConfirmed === true`; `deviceState`, when reported, is 100; and the
 AP is inactive. The AP being inactive, or an IPv4 address being
 present, is explicitly not proof of a home-network connection. Any
-unproven "connected" claim lands where facts prove safety
-(`SETUP_ACTIVE` only with valid facts showing the AP active) or in
+unproven "connected" claim lands in `SETUP_ACTIVE` only on a
+confirmed AP recovery for the current generation (§12.5) or in
 `RECOVERY_FAILED`, with error `connect_unconfirmed`.
 
 A terminal `recovery_failed` outcome is never downgraded to a retryable
@@ -441,19 +445,75 @@ path (terminal outcome, latch adoption, unconfirmed/invalid facts,
 unreadable facts). An ordinary reconcile does **not** clear it: benign
 idle facts (no AP, no STA, no latch) are precisely the unconfirmed shape
 and leave the lock engaged. The lock is released only when reconciled
-facts *prove* a safe radio state: structurally valid, NM available,
-unlatched, and (`staConfirmed === true` or `apActive === true`). The
-other exit remains a Helper restart re-deriving from real NM facts
-(in production the adapter's own `#retryBlocked` latch, re-derived at
-startup reconciliation, still governs). The controller never clears
-the adapter latch itself.
+facts *prove* a safe radio state under the same strict conditions as
+§12.5, in one of two shapes — confirmed STA (`staConfirmed === true`, AP
+inactive) or confirmed AP recovery (`apActive === true`,
+`staConfirmed === false`) — each requiring, on the same facts read:
+structurally valid, NM available, unlatched, `connecting === false`,
+and `deviceState` 100 when reported. An active connect, contradictory
+facts (AP and STA both claimed), a non-connected device state, or
+unavailable NM never release the lock; mere AP presence is not proof
+that recovery completed. The other exit remains a Helper restart
+re-deriving from real NM facts (in production the adapter's own
+`#retryBlocked` latch, re-derived at startup reconciliation, still
+governs). The controller never clears the adapter latch itself.
 
-## 13. Test coverage (Stage 1 + Stage 1R F1–F3)
+### 12.5 Confirmed AP recovery after a connect attempt (F2, second pass)
+
+Every branch of `#settleConnectOutcome()` that may land in
+`SETUP_ACTIVE` — failed connect, unproven `connected` claim, unknown
+outcome — goes through the single `#confirmedApRecovery` predicate.
+Mere AP presence (`valid && apActive`) is not sufficient: the
+facts must have been structurally valid but could still describe an
+unavailable NetworkManager, a still-running connect, or a
+contradictory radio state. All of the following must hold on the
+same fresh facts read after the outcome:
+
+1. `facts.valid === true` and `facts.available === true`;
+2. `facts.apActive === true` and `facts.connecting === false`;
+3. `facts.staConfirmed === false` (AP + STA claimed together is
+   contradictory, not a recovery);
+4. no latch: `retryBlocked` and `startupBlocked` both absent/false;
+5. `deviceState === 100` when the field is provided;
+6. the result belongs to the current connect generation: the
+   generation `beginConnect()` returned, the outcome's generation
+   tag, and `facts.connectGeneration` all agree (all present).
+
+If any term fails, the attempt lands in `RECOVERY_FAILED` with the
+recovery lock engaged (`recovery_unconfirmed` for a failed connect).
+A terminal `recovery_failed` outcome bypasses the predicate entirely
+and always lands in `RECOVERY_FAILED`, even if the AP looks active.
+
+Two adjacent rules hardened in the same pass:
+
+- `beginConnect()` counts as a begun attempt only with
+  `accepted === true`. Any other result fails the attempt
+  (`connect_failed` at stage `connect-begin`) without waiting for an
+  outcome that no background operation will produce.
+- If `reconcile()` invalidates a connect between `beginConnect()`
+  returning `accepted === true` and `waitForConnectOutcome()`, the
+  controller still drains the accepted background attempt to
+  physical completion before its single-flight lock is released
+  (the epoch check happens after the wait, and the caller still
+  receives `stale_operation`). Reconcile, which awaits the in-flight
+  operation, therefore cannot release the lock or apply facts while
+  the radio mutation is unfinished.
+
+## 13. Test coverage (Stage 1 + Stage 1R F1–F3 + F2 second pass)
 
 Stage 1R adds explicit regression tests for each F1/F2/F3 item in §5 of
 the Stage 1R task, including assertions on the mock adapter's mutating
 call counters and `maxConcurrentMutations` (no parallel radio mutations),
-not only on final controller state. The file now contains 59 tests.
+not only on final controller state. The F2 second pass (§12.5) adds
+14 tests covering each failed term of the confirmed-AP-recovery
+predicate (NM unavailable, still connecting, `deviceState` 30, STA
+claimed, stale generation by outcome tag and by facts), unproven
+`connected`/unknown landings, `recovery_failed` with an active AP, a
+correct-generation retry, recovery-lock retention under reconcile
+(connecting / contradictory / unconfirmed facts, release only on a
+proven AP recovery), `accepted !== true` begins, and draining an
+accepted connect invalidated between begin and wait. The file now
+contains 73 tests.
 
 `test/unit/setup-mode-controller.test.js` covers: initial `NORMAL`;
 successful enter/exit round-trip; idempotent repeated enter/exit

@@ -726,3 +726,245 @@ test("F3: coalescing still works for ordinary non-invalidated operations", async
   assert.equal((await second).state, "SETUP_ACTIVE");
   assert.equal(adapter.calls.activateSetupAp, 1);
 });
+
+// --- Stage 1R F2 (second pass): confirmed AP recovery predicate ------------------
+
+// Run a "failed" connect whose post-outcome facts are patched (or whose
+// outcome result is mutated) before the controller re-reads them.
+async function failedConnectWithPatch(patch, mutateResult = null) {
+  const ctx = setupActive({ connectOutcome: "failed" });
+  const original = ctx.adapter.waitForConnectOutcome.bind(ctx.adapter);
+  ctx.adapter.waitForConnectOutcome = async () => {
+    const result = await original();
+    if (patch) ctx.adapter.setFacts(patch);
+    return mutateResult ? mutateResult(result) : result;
+  };
+  return ctx;
+}
+
+test("F2-2: failed + AP active + NM unavailable -> RECOVERY_FAILED (recovery_unconfirmed)", async () => {
+  const { adapter, controller } = await failedConnectWithPatch({ available: false });
+  await rejectsWithCode(controller.connectWifi(CREDS), "recovery_unconfirmed");
+  assert.equal(controller.getSetupModeStatus().state, "RECOVERY_FAILED");
+  await rejectsWithCode(controller.connectWifi(CREDS), "recovery_failed_latched");
+  assert.equal(adapter.calls.beginConnect, 1);
+  assert.ok(adapter.maxConcurrentMutations <= 1);
+});
+
+test("F2-2: failed + AP active + connecting=true -> RECOVERY_FAILED", async () => {
+  const { adapter, controller } = await failedConnectWithPatch({ connecting: true });
+  await rejectsWithCode(controller.connectWifi(CREDS), "recovery_unconfirmed");
+  assert.equal(controller.getSetupModeStatus().state, "RECOVERY_FAILED");
+  assert.ok(adapter.maxConcurrentMutations <= 1);
+});
+
+test("F2-2: failed + AP active + deviceState=30 -> RECOVERY_FAILED", async () => {
+  const { adapter, controller } = await failedConnectWithPatch({ deviceState: 30 });
+  await rejectsWithCode(controller.connectWifi(CREDS), "recovery_unconfirmed");
+  assert.equal(controller.getSetupModeStatus().state, "RECOVERY_FAILED");
+  assert.ok(adapter.maxConcurrentMutations <= 1);
+});
+
+test("F2-2: failed + AP active + staConfirmed=true (contradictory) -> RECOVERY_FAILED", async () => {
+  const { adapter, controller } = await failedConnectWithPatch({ staConfirmed: true });
+  await rejectsWithCode(controller.connectWifi(CREDS), "recovery_unconfirmed");
+  assert.equal(controller.getSetupModeStatus().state, "RECOVERY_FAILED");
+  assert.ok(adapter.maxConcurrentMutations <= 1);
+});
+
+test("F2-2: failed + AP active + stale generation -> RECOVERY_FAILED", async () => {
+  // Outcome tagged with the previous generation.
+  const byOutcome = await failedConnectWithPatch(null, (r) => ({
+    ...r,
+    generation: r.generation - 1,
+  }));
+  await rejectsWithCode(byOutcome.controller.connectWifi(CREDS), "recovery_unconfirmed");
+  assert.equal(byOutcome.controller.getSetupModeStatus().state, "RECOVERY_FAILED");
+  assert.ok(byOutcome.adapter.maxConcurrentMutations <= 1);
+  // Facts carrying the previous generation.
+  const byFacts = await failedConnectWithPatch({ connectGeneration: 0 });
+  await rejectsWithCode(byFacts.controller.connectWifi(CREDS), "recovery_unconfirmed");
+  assert.equal(byFacts.controller.getSetupModeStatus().state, "RECOVERY_FAILED");
+  assert.ok(byFacts.adapter.maxConcurrentMutations <= 1);
+});
+
+test("F2-2: connected with unconfirmed STA and unreliable AP facts -> RECOVERY_FAILED", async () => {
+  const { adapter, controller } = setupActive({ connectStaConfirmed: false });
+  const original = adapter.waitForConnectOutcome.bind(adapter);
+  adapter.waitForConnectOutcome = async () => {
+    const result = await original();
+    // AP claims to be back, but NM is unavailable and the device is
+    // not in the connected state: not a confirmed recovery either.
+    adapter.setFacts({ apActive: true, available: false, deviceState: 30 });
+    return result;
+  };
+  await rejectsWithCode(controller.connectWifi(CREDS), "connect_unconfirmed");
+  assert.equal(controller.getSetupModeStatus().state, "RECOVERY_FAILED");
+  assert.ok(adapter.maxConcurrentMutations <= 1);
+});
+
+test("F2-2: unknown outcome with unconfirmed AP facts -> RECOVERY_FAILED", async () => {
+  const { adapter, controller } = setupActive({ connectOutcome: "unknown" });
+  const original = adapter.waitForConnectOutcome.bind(adapter);
+  adapter.waitForConnectOutcome = async () => {
+    const result = await original();
+    adapter.setFacts({ apActive: true, deviceState: 30 });
+    return result;
+  };
+  await rejectsWithCode(controller.connectWifi(CREDS), "connect_outcome_unknown");
+  assert.equal(controller.getSetupModeStatus().state, "RECOVERY_FAILED");
+  assert.ok(adapter.maxConcurrentMutations <= 1);
+});
+
+test("F2-2: recovery_failed + AP active (otherwise fully confirmed) -> RECOVERY_FAILED", async () => {
+  const { adapter, controller } = setupActive({
+    connectOutcome: "recovery_failed",
+    connectSetsRetryBlocked: false,
+  });
+  const original = adapter.waitForConnectOutcome.bind(adapter);
+  adapter.waitForConnectOutcome = async () => {
+    const result = await original();
+    adapter.setFacts({
+      apActive: true,
+      available: true,
+      connecting: false,
+      staConfirmed: false,
+      retryBlocked: false,
+      startupBlocked: false,
+      deviceState: 100,
+    });
+    return { ...result, apActive: true };
+  };
+  await rejectsWithCode(controller.connectWifi(CREDS), "recovery_failed");
+  assert.equal(controller.getSetupModeStatus().state, "RECOVERY_FAILED");
+  // Lock retained despite the active AP: ordinary ops stay rejected.
+  await rejectsWithCode(controller.connectWifi(CREDS), "recovery_failed_latched");
+  assert.equal(adapter.calls.beginConnect, 1);
+  assert.ok(adapter.maxConcurrentMutations <= 1);
+});
+
+test("F2-2: correct failed connect (current generation, confirmed AP) -> SETUP_ACTIVE, retry allowed", async () => {
+  const { adapter, controller } = setupActive({ connectOutcome: "failed" });
+  await rejectsWithCode(controller.connectWifi(CREDS), "connect_failed");
+  assert.equal(controller.getSetupModeStatus().state, "SETUP_ACTIVE");
+  assert.equal(adapter.snapshot().connectGeneration, 1);
+  // A retry is a fresh attempt in a new generation, not latched out.
+  await rejectsWithCode(controller.connectWifi(CREDS), "connect_failed");
+  assert.equal(controller.getSetupModeStatus().state, "SETUP_ACTIVE");
+  assert.equal(adapter.calls.beginConnect, 2);
+  assert.equal(adapter.calls.waitForConnectOutcome, 2);
+  assert.equal(adapter.snapshot().connectGeneration, 2);
+  assert.ok(adapter.maxConcurrentMutations <= 1);
+});
+
+async function lockedController() {
+  const ctx = setupActive({
+    connectOutcome: "recovery_failed",
+    connectSetsRetryBlocked: false,
+  });
+  await rejectsWithCode(ctx.controller.connectWifi(CREDS), "recovery_failed");
+  assert.equal(ctx.controller.getSetupModeStatus().state, "RECOVERY_FAILED");
+  return ctx;
+}
+
+const PROVEN_AP_FACTS = {
+  apActive: true,
+  available: true,
+  connecting: false,
+  staConfirmed: false,
+  retryBlocked: false,
+  startupBlocked: false,
+  deviceState: 100,
+};
+
+test("F2-2: reconcile with connecting=true does not release the recovery lock", async () => {
+  const { adapter, controller } = await lockedController();
+  adapter.setFacts({ ...PROVEN_AP_FACTS, connecting: true });
+  assert.equal((await controller.reconcile()).state, "RECOVERY_FAILED");
+  await rejectsWithCode(controller.enterSetupMode(), "recovery_failed_latched");
+});
+
+test("F2-2: reconcile does not release the lock on contradictory or unconfirmed AP facts", async () => {
+  const cases = [
+    { staConfirmed: true }, // AP + STA both claimed
+    { deviceState: 30 }, // AP up but device not connected
+    { available: false }, // NM unavailable
+    { retryBlocked: true }, // latched
+  ];
+  for (const patch of cases) {
+    const { adapter, controller } = await lockedController();
+    adapter.setFacts({ ...PROVEN_AP_FACTS, ...patch });
+    assert.equal(
+      (await controller.reconcile()).state,
+      "RECOVERY_FAILED",
+      JSON.stringify(patch),
+    );
+    await rejectsWithCode(controller.enterSetupMode(), "recovery_failed_latched");
+    assert.ok(adapter.maxConcurrentMutations <= 1);
+  }
+});
+
+test("F2-2: reconcile releases the lock only on a confirmed AP recovery", async () => {
+  const { adapter, controller } = await lockedController();
+  adapter.setFacts({ ...PROVEN_AP_FACTS });
+  assert.equal((await controller.reconcile()).state, "SETUP_ACTIVE");
+  // And setup can continue from there.
+  assert.equal((await controller.enterSetupMode()).state, "SETUP_ACTIVE");
+  assert.ok(adapter.maxConcurrentMutations <= 1);
+});
+
+test("F2-2: beginConnect with accepted!==true is not an accepted attempt (no wait)", async () => {
+  for (const begun of [{ accepted: false, generation: 1 }, {}, null]) {
+    const { adapter, controller } = setupActive();
+    adapter.beginConnect = async () => {
+      adapter.calls.beginConnect += 1;
+      return begun;
+    };
+    await rejectsWithCode(controller.connectWifi(CREDS), "connect_failed");
+    assert.equal(adapter.calls.beginConnect, 1);
+    assert.equal(adapter.calls.waitForConnectOutcome, 0);
+    // No background attempt ran; facts still prove the AP, so the
+    // controller lands back in SETUP_ACTIVE via failure settling.
+    assert.equal(controller.getSetupModeStatus().state, "SETUP_ACTIVE");
+    assert.ok(adapter.maxConcurrentMutations <= 1);
+  }
+});
+
+test("F2-2: reconcile between accepted beginConnect and wait does not release the lock before drain", async () => {
+  const beginGate = createDeferred();
+  const outcomeGate = createDeferred();
+  const { adapter, controller } = setupActive({ connectOutcomeGate: outcomeGate.promise });
+  const originalBegin = adapter.beginConnect.bind(adapter);
+  adapter.beginConnect = async (creds) => {
+    const result = await originalBegin(creds);
+    await beginGate.promise;
+    return result;
+  };
+  const connecting = controller.connectWifi(CREDS);
+  await until(() => adapter.calls.beginConnect === 1, "connect begun");
+  const reconciling = controller.reconcile();
+  let reconcileSettled = false;
+  reconciling.then(
+    () => { reconcileSettled = true; },
+    () => { reconcileSettled = true; },
+  );
+  // Let reconcile invalidate the in-flight result (epoch bump) while
+  // beginConnect has not returned to the controller yet.
+  for (let i = 0; i < 10; i += 1) await new Promise((r) => setImmediate(r));
+  beginGate.resolve();
+  // Despite invalidation, the accepted background attempt is drained:
+  // waitForConnectOutcome is entered and reconcile stays pending.
+  await until(() => adapter.calls.waitForConnectOutcome === 1, "outcome wait entered");
+  assert.equal(reconcileSettled, false);
+  await rejectsWithCode(controller.exitSetupMode(), "operation_busy");
+  assert.equal(reconcileSettled, false);
+  outcomeGate.resolve();
+  await rejectsWithCode(connecting, "stale_operation");
+  // Only after physical completion does reconcile apply fresh facts.
+  assert.equal((await reconciling).state, "NORMAL");
+  assert.equal(adapter.calls.beginConnect, 1);
+  assert.equal(adapter.calls.waitForConnectOutcome, 1);
+  assert.ok(adapter.maxConcurrentMutations <= 1);
+  // Lock released now that the background operation has finished.
+  assert.equal((await controller.enterSetupMode()).state, "SETUP_ACTIVE");
+});

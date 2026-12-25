@@ -11,13 +11,21 @@
 //  - A successful connect is NORMAL only with adapter-confirmed STA
 //    facts for the current connect generation; absence of the AP or an
 //    IPv4 address alone never proves a home-network connection.
+//  - A failed/unknown connect returns to SETUP_ACTIVE only with a
+//    *confirmed AP recovery* for the current connect generation
+//    (#confirmedApRecovery): valid, available, AP active, no connect
+//    running, no STA claim, unlatched, connected device state when
+//    reported. Mere AP presence never proves recovery completed.
 //  - reconcile() invalidates an in-flight operation's *result* (epoch)
 //    but never releases its single-flight lock: new operations stay
 //    rejected until the old operation has physically finished and fresh
-//    facts have been re-read and applied.
+//    facts have been re-read and applied. A connect accepted by the
+//    adapter is always drained (waitForConnectOutcome) before the
+//    lock is released, even if its result was invalidated meanwhile.
 //  - Once the controller enters RECOVERY_FAILED lock, an ordinary
 //    reconcile cannot clear it; only facts proving a safe radio state
-//    (confirmed STA or confirmed AP, valid, available, unlatched) can.
+//    (confirmed STA or confirmed AP recovery under the same strict
+//    conditions, valid, available, unlatched, not connecting) can.
 //
 // Stage 1 boundary: this module is NOT wired into the production Helper
 // entrypoint and performs no real radio operations. It depends only on
@@ -163,22 +171,62 @@ export class SetupModeController {
   }
 
   // Apply reconciled facts, honoring the recovery lock: once locked in
-  // RECOVERY_FAILED, only facts that *prove* a safe radio state — valid,
-  // available, unlatched, and either a confirmed STA connection or a
-  // confirmed active AP — release it. Benign-looking idle facts (no AP,
-  // no STA) explicitly do not: that is exactly the unconfirmed shape.
+  // RECOVERY_FAILED, only facts that *prove* a safe radio state release
+  // it. Proof is strict in both shapes (F2):
+  //  - STA: valid, available, unlatched, not connecting, staConfirmed,
+  //    AP inactive, deviceState 100 when reported;
+  //  - AP recovery: same base conditions plus apActive, staConfirmed
+  //    false, deviceState 100 when reported (#confirmedApRecovery with
+  //    no connect generation in scope — see below).
+  // An active connect, contradictory facts (e.g. AP and STA both
+  // claimed, or a device state other than connected), unavailable NM,
+  // a latch, or benign idle facts (no AP, no STA) never release the
+  // lock. Mere AP presence is not proof that recovery completed.
   #applyReconciledFacts(confirmed) {
     if (this.#recoveryLock) {
-      const provenSafe =
-        confirmed.valid &&
-        confirmed.available &&
+      const provenSta =
+        confirmed.valid === true &&
+        confirmed.available === true &&
         !isLatched(confirmed) &&
-        (confirmed.staConfirmed === true || confirmed.apActive === true);
-      if (!provenSafe) return;
+        confirmed.connecting === false &&
+        confirmed.staConfirmed === true &&
+        confirmed.apActive === false &&
+        (confirmed.deviceState === null ||
+          confirmed.deviceState === DEVICE_STATE_CONNECTED);
+      // No connect attempt is in scope during a plain reconcile (an
+      // in-flight one is awaited to physical completion above and its
+      // outcome discarded), so the generation term is satisfied by
+      // construction; every other AP-recovery condition still applies.
+      const provenAp = this.#confirmedApRecovery(confirmed, true);
+      if (!provenSta && !provenAp) return;
       this.#recoveryLock = false;
     }
     const next = deriveStateFromFacts(confirmed);
     this.#setState(next, { viaReconcile: true });
+  }
+
+  // The single predicate for a confirmed Setup AP recovery. All terms
+  // must hold on the same fresh facts read:
+  //  - structurally valid facts and NM available;
+  //  - the AP is the active connection, no connect is still running,
+  //    and no STA connection is claimed (AP + STA is contradictory);
+  //  - no latch (retryBlocked / startupBlocked);
+  //  - deviceState is the connected state (100) when reported;
+  //  - the result belongs to the current connect generation: the
+  //    generation this call began, the outcome's generation tag, and
+  //    the facts' connectGeneration all agree. `generationOk === true`
+  //    is passed only where no generation is in scope (reconcile).
+  #confirmedApRecovery(facts, generationOk) {
+    return (
+      generationOk === true &&
+      facts.valid === true &&
+      facts.available === true &&
+      facts.apActive === true &&
+      facts.connecting === false &&
+      facts.staConfirmed === false &&
+      !isLatched(facts) &&
+      (facts.deviceState === null || facts.deviceState === DEVICE_STATE_CONNECTED)
+    );
   }
 
   enterSetupMode() {
@@ -271,10 +319,23 @@ export class SetupModeController {
       this.#transition("CONNECTING");
       try {
         const begun = await this.#adapter.beginConnect(credentials);
-        this.#assertCurrent(epoch);
-        const expectedGeneration = Number.isInteger(begun?.generation)
+        // Only an explicitly accepted attempt counts as begun. Anything
+        // else (accepted !== true, missing/garbled result) started no
+        // background operation to wait for and is not a success path;
+        // #settleAfterFailure lands on facts-proven state as usual.
+        if (begun?.accepted !== true) {
+          throw new SetupModeError("connect_failed", { stage: "connect-begin" });
+        }
+        const expectedGeneration = Number.isInteger(begun.generation)
           ? begun.generation
           : null;
+        // Deliberately no epoch check between beginConnect() and
+        // waitForConnectOutcome(): if reconcile() invalidated this
+        // result meanwhile, the background attempt it accepted is
+        // still physically running and must be drained to completion
+        // before the single-flight lock is released. The stale check
+        // after the wait discards the outcome for this caller, while
+        // reconcile (awaiting this operation) re-reads fresh facts.
         const outcome = await this.#adapter.waitForConnectOutcome();
         this.#assertCurrent(epoch);
         const confirmed = normalizeFacts(await this.#adapter.getFacts());
@@ -303,10 +364,17 @@ export class SetupModeController {
   //     its reported device state, when present, is "connected";
   //   - the AP no longer owns the radio.
   // Absence of the AP, or an IPv4 address in facts, proves nothing here.
+  //
+  // Every branch that may land in SETUP_ACTIVE goes through the single
+  // #confirmedApRecovery predicate (current generation included): a
+  // structurally valid-but-unavailable NM, a still-running connect, a
+  // claimed STA connection, a latch, a non-connected device state, or
+  // a stale generation all fail closed to RECOVERY_FAILED (locked).
   #settleConnectOutcome(outcome, facts, { expectedGeneration, outcomeGeneration }) {
     if (outcome === "recovery_failed") {
-      // Terminal for this controller lock: never downgraded to a
-      // retryable failure merely because an AP happens to be active.
+      // Terminal for this controller lock: always RECOVERY_FAILED,
+      // never downgraded to a retryable failure merely because an AP
+      // happens to be active — even a fully confirmed-looking one.
       this.#transition("RECOVERY_FAILED");
       throw new SetupModeError("recovery_failed", { stage: "connect-outcome" });
     }
@@ -314,11 +382,12 @@ export class SetupModeController {
       this.#transition("RECOVERY_FAILED");
       throw new SetupModeError("recovery_failed", { stage: "connect-outcome" });
     }
+    const generationOk =
+      expectedGeneration !== null &&
+      outcomeGeneration === expectedGeneration &&
+      facts.connectGeneration === expectedGeneration;
+    const apRecovery = this.#confirmedApRecovery(facts, generationOk);
     if (outcome === "connected") {
-      const generationOk =
-        expectedGeneration !== null &&
-        outcomeGeneration === expectedGeneration &&
-        facts.connectGeneration === expectedGeneration;
       const deviceOk =
         facts.deviceState === null || facts.deviceState === DEVICE_STATE_CONNECTED;
       const staProven =
@@ -332,22 +401,23 @@ export class SetupModeController {
         this.#transition("NORMAL");
         return this.getSetupModeStatus();
       }
-      // A "connected" claim we cannot prove: land only where facts
-      // prove safety, otherwise fail closed.
-      this.#transition(facts.apActive === true && facts.valid ? "SETUP_ACTIVE" : "RECOVERY_FAILED");
+      // A "connected" claim we cannot prove: land in SETUP_ACTIVE only
+      // on a confirmed AP recovery for this generation, else fail closed.
+      this.#transition(apRecovery ? "SETUP_ACTIVE" : "RECOVERY_FAILED");
       throw new SetupModeError("connect_unconfirmed", { stage: "connect-outcome" });
     }
     if (outcome === "failed") {
-      if (facts.valid && facts.apActive === true) {
-        // Recovery confirmed the AP is active again; setup continues.
+      if (apRecovery) {
+        // Recovery confirmed the AP is active again for this
+        // generation; setup continues and a retry is permitted.
         this.#transition("SETUP_ACTIVE");
         throw new SetupModeError("connect_failed", { stage: "connect-outcome" });
       }
       this.#transition("RECOVERY_FAILED");
       throw new SetupModeError("recovery_unconfirmed", { stage: "connect-outcome" });
     }
-    // Unknown outcome: fail closed.
-    this.#transition(facts.valid && facts.apActive === true ? "SETUP_ACTIVE" : "RECOVERY_FAILED");
+    // Unknown outcome: SETUP_ACTIVE only on confirmed AP recovery.
+    this.#transition(apRecovery ? "SETUP_ACTIVE" : "RECOVERY_FAILED");
     throw new SetupModeError("connect_outcome_unknown", { stage: "connect-outcome" });
   }
 
