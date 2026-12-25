@@ -51,5 +51,11 @@ jobs:
       - name: Install dependencies (builds the native SO_PEERCRED addon)
         run: npm ci
 
+      # setfacl lets the isolated UID-mismatch test grant the probe
+      # process filesystem connect() access to the 0600 test socket, so
+      # the refusal observed is SO_PEERCRED itself — not EACCES.
+      - name: Install ACL tools
+        run: sudo -n apt-get update -qq && sudo -n apt-get install -y -qq acl
+
       - name: Run native control IPC tests as root
         run: sudo -n env PATH="$PATH" node --test test/integration-helper/setup-control-socket.test.js

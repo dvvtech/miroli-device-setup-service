@@ -6,7 +6,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import net from "node:net";
-import { spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
 import { chmod, lstat, mkdtemp, rm } from "node:fs/promises";
@@ -445,62 +445,179 @@ test("F2 native: mismatched GID is closed by SO_PEERCRED before dispatch, SMC un
   assert.equal(adapter.calls.activateSetupAp, 0);
 });
 
-// Child-side probe: exits 3 if any response data arrives, 0 on
-// close/error/timeout (i.e. the server refused the connection).
-const CHILD_PROBE = `
-const net = require("node:net");
-const socket = net.createConnection(process.argv[1], () => {
-  socket.write(Buffer.from(process.argv[2], "hex"));
-});
-let answered = false;
-socket.on("data", () => { answered = true; });
-const finish = () => process.exit(answered ? 3 : 0);
-socket.once("error", finish);
-socket.once("close", finish);
-setTimeout(finish, 1500);
-`;
-
-function runPrivilegedProbe({ socketPath, frameHex, reuid, regid }) {
-  const result = spawnSync("setpriv", [
-    `--reuid=${reuid}`, `--regid=${regid}`, "--clear-groups",
-    process.execPath, "-e", CHILD_PROBE, socketPath, frameHex,
-  ], { encoding: "utf8", timeout: 8000 });
-  return result;
+// Run a command WITHOUT blocking this process's event loop. The server
+// under test lives in this process: a synchronous spawn (the previous
+// probe implementation) froze its event loop, so the server could never
+// accept the probe connection — the child simply timed out and the test
+// false-passed. All probes and capability checks go through here.
+function runProcess(command, args, { timeoutMs = 8000 } = {}) {
+  return new Promise((resolve) => {
+    const child = spawn(command, args, { stdio: ["ignore", "pipe", "pipe"] });
+    let stdout = "";
+    let stderr = "";
+    let settled = false;
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(value);
+    };
+    const timer = setTimeout(() => {
+      child.kill("SIGKILL");
+      finish({ code: null, stdout, stderr, timedOut: true });
+    }, timeoutMs);
+    timer.unref?.();
+    child.stdout.on("data", (chunk) => { stdout += chunk; });
+    child.stderr.on("data", (chunk) => { stderr += chunk; });
+    child.once("error", (error) => finish({ code: null, stdout, stderr: stderr + String(error?.code ?? error), timedOut: false }));
+    child.once("close", (code) => finish({ code, stdout, stderr, timedOut: false }));
+  });
 }
 
-test("F2 native root config: uid0/gid0 accepted; other uid and wrong gid refused by peercreds", { skip: skipUnlessNative || !isRoot }, async (t) => {
+// Child-side probe with EXACT outcome classification — no outcome is
+// allowed to masquerade as another:
+//   answered      server sent a response            (exit 3) — admission
+//   closed        connected, then closed w/o answer (exit 0) — SO_PEERCRED refusal
+//   eacces        connect() refused by FS perms     (exit 4) — never reached peercreds
+//   connect-error other connect() failure           (exit 6)
+//   timeout       nothing happened within the bound (exit 5) — test error, never a pass
+const CHILD_PROBE = `
+const net = require("node:net");
+let connected = false;
+let settled = false;
+const EXIT = { answered: 3, eacces: 4, closed: 0, timeout: 5, "connect-error": 6 };
+function finish(outcome, errorCode = null) {
+  if (settled) return;
+  settled = true;
+  clearTimeout(timer);
+  const line = JSON.stringify({ outcome, connected, errorCode }) + "\\n";
+  process.stdout.write(line, () => process.exit(EXIT[outcome] ?? 6));
+}
+const timer = setTimeout(() => finish("timeout"), 4000);
+const socket = net.createConnection(process.argv[1], () => {
+  connected = true;
+  socket.write(Buffer.from(process.argv[2], "hex"));
+});
+socket.on("data", () => finish("answered"));
+socket.on("error", (error) => {
+  if (!connected && error.code === "EACCES") finish("eacces", error.code);
+  else if (!connected) finish("connect-error", error.code);
+  else finish("closed", error.code);
+});
+socket.on("close", () => { if (connected) finish("closed"); });
+`;
+
+async function runPrivilegedProbe({ socketPath, frameHex, reuid, regid }) {
+  const result = await runProcess("setpriv", [
+    `--reuid=${reuid}`, `--regid=${regid}`, "--clear-groups",
+    process.execPath, "-e", CHILD_PROBE, socketPath, frameHex,
+  ], { timeoutMs: 8000 });
+  let parsed = null;
+  if (!result.timedOut) {
+    try { parsed = JSON.parse(result.stdout.trim().split("\n").pop()); } catch { parsed = null; }
+  }
+  return {
+    exitCode: result.code,
+    timedOut: result.timedOut,
+    stderr: result.stderr,
+    outcome: result.timedOut ? "parent-timeout" : (parsed?.outcome ?? "probe-error"),
+    connected: parsed?.connected === true,
+    errorCode: parsed?.errorCode ?? null,
+  };
+}
+
+async function startRootControlServer(t) {
   const directory = await setupDirectory(t);
   const socketPath = path.join(directory, "helper-control.sock");
-  const { adapter, controller, service } = makeControl();
-  await service.reconcileAndNote();
-  // Exact production control policy from helper-entry.js.
+  const control = makeControl();
+  await control.service.reconcileAndNote();
+  // Exact production control policy from helper-entry.js: native
+  // SO_PEERCRED, uid 0 + gid 0 only, socket mode 0600.
   const server = await startNativeServer(t, {
-    service, socketPath, allowedUids: [0], allowedGids: [0],
+    service: control.service, socketPath, allowedUids: [0], allowedGids: [0],
   });
-  assert.equal((await lstat(socketPath)).mode & 0o777, 0o600);
+  assert.equal((await lstat(socketPath)).mode & 0o777, 0o600, "production socket mode");
+  return { directory, socketPath, server, ...control };
+}
 
-  // The test process itself is root (uid 0, gid 0 in the CI container):
-  // the production policy accepts it through real SO_PEERCRED.
+function probeFrame(operation = "exit-setup-mode") {
+  return encodeFrame(encodeControlRequest({ id: randomUUID(), operation })).toString("hex");
+}
+
+test("F2 native root: uid0/gid0 accepted through real SO_PEERCRED (positive control)", { skip: skipUnlessNative || !isRoot }, async (t) => {
+  const { adapter, server, socketPath } = await startRootControlServer(t);
+  // In-process root client against the production [0]/[0] policy.
   assert.equal((await controlCall(server.path, "enter-setup-mode")).state, "SETUP_ACTIVE");
   assert.equal(adapter.calls.activateSetupAp, 1);
-  assert.equal((await controlCall(server.path, "exit-setup-mode")).state, "NORMAL");
 
-  // Let unprivileged children reach connect() so the refusal under test
-  // is the SO_PEERCRED check, not directory traversal. (Production
-  // /run/miroli at 0750 is stricter still.)
+  // Positive control for the probe itself: a root child process MUST be
+  // classified "answered" — proving the probe can observe admission and
+  // that a "closed" outcome below really means server-side refusal.
+  const probe = await runPrivilegedProbe({ socketPath, frameHex: probeFrame(), reuid: 0, regid: 0 });
+  assert.deepEqual(
+    { outcome: probe.outcome, connected: probe.connected, exitCode: probe.exitCode },
+    { outcome: "answered", connected: true, exitCode: 3 },
+    probe.stderr,
+  );
+  assert.equal(adapter.calls.deactivateSetupAp, 1, "the admitted probe's exit command ran");
+});
+
+test("F2 native root: socket mode 0600 denies a Web-like user at the filesystem layer", { skip: skipUnlessNative || !isRoot }, async (t) => {
+  const { adapter, directory, socketPath } = await startRootControlServer(t);
+  // Make ONLY directory traversal pass (0751); the 0600 root-owned
+  // socket itself must still refuse connect() with EACCES — this
+  // isolates the socket mode, before SO_PEERCRED is ever consulted.
+  // (Production /run/miroli at 0750 denies even earlier.)
   await chmod(directory, 0o751);
+  const activateBefore = adapter.calls.activateSetupAp;
+  const probe = await runPrivilegedProbe({
+    socketPath, frameHex: probeFrame("enter-setup-mode"), reuid: 65534, regid: 65534,
+  });
+  assert.deepEqual(
+    { outcome: probe.outcome, connected: probe.connected, errorCode: probe.errorCode, exitCode: probe.exitCode },
+    { outcome: "eacces", connected: false, errorCode: "EACCES", exitCode: 4 },
+    probe.stderr,
+  );
+  assert.equal(adapter.calls.activateSetupAp, activateBefore, "SMC never invoked");
+});
 
-  const frameHex = encodeFrame(encodeControlRequest({ id: randomUUID(), operation: "exit-setup-mode" })).toString("hex");
-  const callsBefore = adapter.calls.deactivateSetupAp;
+test("F2 native root: SO_PEERCRED rejects mismatched UID after FS access is granted", { skip: skipUnlessNative || !isRoot }, async (t) => {
+  const capability = await runProcess("setfacl", ["--version"], { timeoutMs: 3000 });
+  if (capability.code !== 0) { t.skip("setfacl unavailable in this environment"); return; }
 
-  // Other UID (nobody): refused, no response, SMC not invoked.
-  const otherUid = runPrivilegedProbe({ socketPath, frameHex, reuid: 65534, regid: 65534 });
-  assert.equal(otherUid.status, 0, otherUid.stderr);
-  assert.equal(adapter.calls.deactivateSetupAp, callsBefore);
+  const { adapter, controller, directory, socketPath } = await startRootControlServer(t);
+  // Isolated test-only grant: let uid 65534 (nobody) pass the socket
+  // FILE permission check (connect needs write on the socket file) so
+  // the refusal under test is the SO_PEERCRED uid check itself, not
+  // EACCES. Production rights are untouched (temp dir, thrown away).
+  await chmod(directory, 0o751);
+  const grant = await runProcess("setfacl", ["-m", "u:65534:w", socketPath]);
+  assert.equal(grant.code, 0, grant.stderr);
 
-  // Root UID but wrong GID: refused by the gid half of SO_PEERCRED.
-  const wrongGid = runPrivilegedProbe({ socketPath, frameHex, reuid: 0, regid: 65534 });
-  assert.equal(wrongGid.status, 0, wrongGid.stderr);
-  assert.equal(adapter.calls.deactivateSetupAp, callsBefore);
+  const probe = await runPrivilegedProbe({
+    socketPath, frameHex: probeFrame("enter-setup-mode"), reuid: 65534, regid: 65534,
+  });
+  assert.deepEqual(
+    { outcome: probe.outcome, connected: probe.connected, exitCode: probe.exitCode },
+    { outcome: "closed", connected: true, exitCode: 0 },
+    `expected SO_PEERCRED refusal, got ${JSON.stringify(probe)}`,
+  );
+  assert.equal(adapter.calls.activateSetupAp, 0, "SMC never invoked for a refused peer");
+  assert.equal(controller.getSetupModeStatus().state, "NORMAL");
+});
+
+test("F2 native root: SO_PEERCRED rejects mismatched GID (uid 0)", { skip: skipUnlessNative || !isRoot }, async (t) => {
+  const { adapter, controller, socketPath } = await startRootControlServer(t);
+  // uid 0 bypasses filesystem permission checks by definition, so this
+  // probe reaches the peercred check unaided: gid 65534 ∉ [0] refuses it.
+  const probe = await runPrivilegedProbe({
+    socketPath, frameHex: probeFrame("enter-setup-mode"), reuid: 0, regid: 65534,
+  });
+  assert.deepEqual(
+    { outcome: probe.outcome, connected: probe.connected, exitCode: probe.exitCode },
+    { outcome: "closed", connected: true, exitCode: 0 },
+    `expected SO_PEERCRED refusal, got ${JSON.stringify(probe)}`,
+  );
+  assert.equal(adapter.calls.activateSetupAp, 0, "SMC never invoked for a refused peer");
   assert.equal(controller.getSetupModeStatus().state, "NORMAL");
 });
