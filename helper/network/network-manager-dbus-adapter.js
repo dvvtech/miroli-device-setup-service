@@ -4,7 +4,9 @@ import {
 import { TryConnector } from "./try-connect.js";
 import {
   readApUuidAnchor, restoreSetupAp, reconcileStartup as reconcileStartupWithClient,
+  findSetupApProfile, boundedCall, SETUP_AP_PROFILE_ID,
 } from "./setup-ap.js";
+import { isOwnTempProfile } from "./try-connect.js";
 import { WifiSecurity, normalizeWifiSecurity } from "../../src/setup/wifi-security.js";
 
 const WIFI_DEVICE_TYPE = 2;
@@ -226,11 +228,36 @@ export class NetworkManagerDbusAdapter {
   #nmRecoveryRerunRequested = false;
   #nmRecoveryAttemptBaseline = 0;
   #startupAttemptCount = 0;
+  // Stage 2A (Setup Mode Controller production adapter): the single
+  // in-flight explicit Setup AP activate/deactivate operation, or null.
+  // { type, physical } — `physical` settles only when the underlying
+  // NetworkManager calls have actually settled (or the bounded
+  // confirmation wait has concluded); it is never released merely because
+  // a caller-visible wait hit operationTimeoutMs. While set, tryConnect,
+  // the opposite setup operation and forced startup reconciliation are
+  // all refused/deferred, so SMC, tryConnect, AP recovery and
+  // reconciliation can never mutate the radio in parallel.
+  #setupApOperation = null;
+  // Stage 2A: physical completion record of the latest tryConnect attempt
+  // ({ generation, outcome, promise }). `promise` never rejects and
+  // resolves only after the attempt AND any AP recovery have settled and
+  // the busy slot was released — unlike waitForCurrentAttempt(), whose
+  // promise settles as soon as the connector itself finishes, before
+  // recovery runs. `outcome` is written by recordOutcome for exactly this
+  // generation, so a later attempt cannot rewrite it.
+  #attemptDone = null;
+  // Stage 2A: STA connection that owned wlan0 immediately before an
+  // explicit Setup AP activation ({ path, uuid }), restored best-effort
+  // after a later deactivation. In-memory only; never persisted.
+  #previousStaConnection = null;
+  #setupModeMutationsEnabled = false;
+  #setupModeOptions;
 
   constructor({
     client = new NmDbusClient(), interfaceName = "wlan0", enableTryConnect = false,
     tryConnectOptions = {}, setupAp = null, logger = null,
     requireStartupReconciliation = false, startupOptions = {},
+    enableSetupModeMutations = false, setupModeOptions = {},
   } = {}) {
     this.#client = client;
     this.#interfaceName = interfaceName;
@@ -249,6 +276,23 @@ export class NetworkManagerDbusAdapter {
         ? startupOptions.sleep : (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
       now: typeof startupOptions.now === "function" ? startupOptions.now : () => Date.now(),
     };
+    // Stage 2A: explicit Setup Mode primitives (activate/deactivate AP)
+    // stay inert unless enabled here. The production entrypoint does not
+    // enable them yet (Stage 2B wiring); getFacts() is read-only and
+    // always available. Bounded-call defaults mirror setup-ap.js recovery.
+    this.#setupModeMutationsEnabled = enableSetupModeMutations === true;
+    {
+      const positive = (value, fallback) => (Number.isFinite(value) && value > 0 ? value : fallback);
+      this.#setupModeOptions = {
+        callTimeoutMs: positive(setupModeOptions.callTimeoutMs, 5_000),
+        operationTimeoutMs: positive(setupModeOptions.operationTimeoutMs, 30_000),
+        waitTimeoutMs: positive(setupModeOptions.waitTimeoutMs, 10_000),
+        pollIntervalMs: positive(setupModeOptions.pollIntervalMs, 250),
+        sleep: typeof setupModeOptions.sleep === "function"
+          ? setupModeOptions.sleep : (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+        now: typeof setupModeOptions.now === "function" ? setupModeOptions.now : () => Date.now(),
+      };
+    }
     // Stage 3/4 code stays inert until explicitly enabled (gate 1B before real
     // radio use); when enabled, tryConnect is exposed over the wire protocol.
     if (enableTryConnect) {
@@ -346,7 +390,7 @@ export class NetworkManagerDbusAdapter {
 
   tryConnect(credentials) {
     if (!this.#connector) throw radioDisabled();
-    if (this.#currentAttempt || this.#currentRecovery || this.#retryBlocked || this.#startupBlocked) {
+    if (this.#currentAttempt || this.#currentRecovery || this.#setupApOperation || this.#retryBlocked || this.#startupBlocked) {
       const error = new Error("A connection attempt is already in progress");
       error.code = "connect_busy";
       throw error;
@@ -359,9 +403,17 @@ export class NetworkManagerDbusAdapter {
     // "accepted", so no later get-status can report it for this attempt.
     const generation = ++this.#connectGeneration;
     this.#lastConnectOutcome = null;
+    // Stage 2A: physical-completion record for waitForConnectOutcome().
+    // Replaces the previous attempt's record synchronously, so a waiter
+    // can never be handed the previous generation's completion.
+    let resolveDone;
+    const donePromise = new Promise((resolve) => { resolveDone = resolve; });
+    const done = { generation, outcome: null, promise: donePromise, resolve: resolveDone };
+    this.#attemptDone = done;
     const recordOutcome = (outcome) => {
       if (this.#connectGeneration !== generation) return;
       this.#lastConnectOutcome = outcome;
+      done.outcome = outcome;
       // ANY recovery_failed terminal outcome latches the retry block for
       // the lifetime of this helper process (tempDeleted=false, AP
       // restore not explicitly confirmed, restore threw, or a permanent
@@ -379,6 +431,11 @@ export class NetworkManagerDbusAdapter {
     this.#inSetupSession = true;
     const clear = () => {
       if (this.#currentAttempt === attempt) this.#currentAttempt = null;
+      // Stage 2A: the attempt slot is released only after the outcome was
+      // recorded and (in recovery branches) recovery settled — every
+      // branch calls clear() at exactly that point, so resolving the
+      // physical-completion record here never signals "done" early.
+      if (this.#attemptDone === done) done.resolve({ generation, outcome: done.outcome });
       // D10-R1: the busy slot may just have been released (attempt done,
       // no recovery running in this branch) — start a latched forced
       // reconciliation if one was requested during the attempt.
@@ -463,6 +520,331 @@ export class NetworkManagerDbusAdapter {
     return this.#currentAttempt;
   }
 
+  // =====================================================================
+  // Stage 2A: Setup Mode Controller production adapter port.
+  //
+  // These methods implement the port documented in
+  // helper/setup-mode/mock-adapter.js on top of the existing adapter
+  // state (latches, connect generation, single-flight slots) instead of
+  // a parallel NetworkManager mechanism. They are not wired into the
+  // production entrypoint or the wire protocol in Stage 2A.
+  // =====================================================================
+
+  #setupModeBusyError() {
+    const error = new Error("A radio operation is already in progress");
+    error.code = "connect_busy";
+    return error;
+  }
+
+  #setupModeError(code, stage, message = code) {
+    const error = new Error(message);
+    error.code = code;
+    error.stage = stage;
+    return error;
+  }
+
+  /**
+   * One strict radio read for SMC facts. The device must be the
+   * configured interface AND a real Wi-Fi device (deviceType 2, no legacy
+   * fallback); the Setup AP counts as active only when the Activated
+   * connection on that device is the trusted AP profile (anchored UUID +
+   * isSetupApProfile via findSetupApProfile) with an IPv4 address. An
+   * AP-shaped active connection that cannot be verified that way is
+   * ambiguous and throws (fail-closed) instead of being reported as
+   * either active or absent. Any NetworkManager/anchor failure throws;
+   * callers (SMC) land in RECOVERY_FAILED on unreadable facts.
+   */
+  async #readRadioFacts() {
+    const { callTimeoutMs } = this.#setupModeOptions;
+    const devices = await boundedCall("get-facts", () => this.#client.getDevices(), callTimeoutMs);
+    const device = (devices ?? []).find(
+      (d) => d.interfaceName === this.#interfaceName && d.deviceType === WIFI_DEVICE_TYPE,
+    );
+    if (!device?.path) {
+      throw new NmDbusUnavailableError(
+        `Wi-Fi device ${this.#interfaceName} (deviceType ${WIFI_DEVICE_TYPE}) not found`,
+      );
+    }
+    const actives = await boundedCall("get-facts", () => this.#client.getActiveConnections(), callTimeoutMs);
+    const onDevice = (actives ?? []).filter(
+      (a) => Array.isArray(a?.devices) && a.devices.includes(device.path),
+    );
+    const expectedApUuid = this.#setupAp ? await this.#expectedApUuid() : null;
+    const apProfile = expectedApUuid
+      ? await findSetupApProfile(this.#client, expectedApUuid, { callTimeoutMs })
+      : null;
+    const apUuidLc = expectedApUuid ? String(expectedApUuid).toLowerCase() : null;
+    const isApCandidate = (a) => a?.id === SETUP_AP_PROFILE_ID
+      || Boolean(apProfile && a?.connection === apProfile.path)
+      || Boolean(apUuidLc && String(a?.uuid ?? "").toLowerCase() === apUuidLc);
+    const working = (a) => a?.state === ACTIVATED && Boolean(a?.ipv4Addresses?.[0]?.address);
+    const apConn = onDevice.find((a) => apProfile && a.connection === apProfile.path
+      && apUuidLc && String(a?.uuid ?? "").toLowerCase() === apUuidLc && working(a)) ?? null;
+    const ambiguous = onDevice.find((a) => isApCandidate(a) && a !== apConn);
+    if (ambiguous) {
+      throw this.#setupModeError("setup_ap_ambiguous", "verify-ap",
+        "An AP-shaped active connection could not be verified against the anchored Setup AP UUID/device/IPv4");
+    }
+    const staCandidate = onDevice.find((a) => a?.state === ACTIVATED && !isApCandidate(a)) ?? null;
+    // Adapter-computed STA proof (mock-adapter contract): managed-mode
+    // device, Activated non-AP connection owning the device with IPv4,
+    // and connected device state. Absence of the AP or an IPv4 address
+    // alone never counts.
+    const staConfirmed = Boolean(staCandidate && working(staCandidate)
+      && device.mode !== 3 && device.state === 100);
+    const facts = {
+      available: true,
+      apActive: Boolean(apConn),
+      connecting: this.#currentAttempt !== null
+        || this.#currentRecovery !== null
+        || this.#setupApOperation !== null,
+      staConfirmed,
+      retryBlocked: this.#retryBlocked,
+      startupBlocked: this.#startupBlocked,
+      connectGeneration: this.#connectGeneration,
+      ...(Number.isInteger(device.state) ? { deviceState: device.state } : {}),
+      ipv4Address: (apConn ?? staCandidate)?.ipv4Addresses?.[0]?.address
+        ?? (onDevice.find((a) => a?.state === ACTIVATED)?.ipv4Addresses?.[0]?.address ?? null),
+    };
+    return {
+      facts, device, apProfile, expectedApUuid, apConn,
+      staCandidate: working(staCandidate) ? staCandidate : null,
+    };
+  }
+
+  /** SMC port: confirmed radio facts (see #readRadioFacts). */
+  async getFacts() {
+    return (await this.#readRadioFacts()).facts;
+  }
+
+  /**
+   * Run one explicit Setup AP mutation under the adapter-wide radio
+   * serialization. The entry is reserved synchronously; a same-type call
+   * joins the in-flight physical operation, the opposite type is refused
+   * with connect_busy (never queued). The slot is cleared only when the
+   * physical operation settles — the caller-visible promise races it
+   * against operationTimeoutMs, so a timeout rejects that caller without
+   * ever claiming the radio operation finished.
+   */
+  #runSetupApOperation(type, physicalFactory) {
+    if (this.#setupApOperation) {
+      if (this.#setupApOperation.type === type) {
+        return this.#withOperationTimeout(this.#setupApOperation);
+      }
+      throw this.#setupModeBusyError();
+    }
+    if (this.#currentAttempt || this.#currentRecovery
+      || this.#startupReconciliation || this.#nmRecovery) {
+      throw this.#setupModeBusyError();
+    }
+    const entry = { type, physical: null };
+    this.#setupApOperation = entry;
+    entry.physical = (async () => physicalFactory())();
+    // NOTE: .then(clear, clear), not .finally(): the promise returned by
+    // finally() would reject unhandled when the physical operation fails;
+    // this derived promise always resolves (clear never throws).
+    const clearEntry = () => {
+      if (this.#setupApOperation === entry) this.#setupApOperation = null;
+    };
+    entry.physical.then(clearEntry, clearEntry);
+    return this.#withOperationTimeout(entry);
+  }
+
+  #withOperationTimeout(entry) {
+    const { operationTimeoutMs } = this.#setupModeOptions;
+    let timer = null;
+    const timeout = new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        const error = this.#setupModeError("operation_timeout", entry.type,
+          "Setup AP operation did not settle within its caller-visible bound; the physical operation may still be running");
+        error.callTimeout = true;
+        reject(error);
+      }, operationTimeoutMs);
+    });
+    return Promise.race([entry.physical, timeout]).finally(() => {
+      if (timer) clearTimeout(timer);
+    });
+  }
+
+  #assertSetupModeOpen() {
+    if (this.#adapterClosed) {
+      throw new NmDbusUnavailableError("NetworkManager adapter is closed");
+    }
+    if (!this.#setupModeMutationsEnabled) throw radioDisabled();
+  }
+
+  /**
+   * SMC port: activate the trusted Setup AP on wlan0. Idempotent when the
+   * AP is already strictly active. The STA connection owning wlan0 (if
+   * any) is remembered in memory for best-effort restoration on
+   * deactivate; no profile is created, deleted or modified here — only
+   * the anchored AP profile path is activated. The raw ActivateConnection
+   * call is awaited to actual settlement before confirmation polling, so
+   * the serialization slot cannot be released while NM may still be
+   * acting on it.
+   */
+  async activateSetupAp() {
+    this.#assertSetupModeOpen();
+    if (this.#retryBlocked || this.#startupBlocked) {
+      throw this.#setupModeError("recovery_failed_latched", "activate-ap",
+        "Setup AP activation refused while a recovery/startup latch is set");
+    }
+    return this.#runSetupApOperation("activate", async () => {
+      const before = await this.#readRadioFacts();
+      if (before.apConn) {
+        this.#inSetupSession = true;
+        return before.facts;
+      }
+      if (!before.apProfile) {
+        throw this.#setupModeError("setup_ap_unavailable", "find-ap",
+          "Trusted Setup AP profile not found for the anchored UUID");
+      }
+      if (before.staCandidate) {
+        this.#previousStaConnection = {
+          path: before.staCandidate.connection, uuid: before.staCandidate.uuid,
+        };
+      }
+      const activePath = await Promise.resolve()
+        .then(() => this.#client.activateConnection(before.apProfile.path, before.device.path));
+      await this.#waitForActivated(activePath, {
+        connectionPath: before.apProfile.path,
+        devicePath: before.device.path,
+        uuid: before.apProfile.uuid,
+        stage: "activate-ap",
+      });
+      this.#inSetupSession = true;
+      return (await this.#readRadioFacts()).facts;
+    });
+  }
+
+  /**
+   * SMC port: deactivate the trusted Setup AP (and only it), then make
+   * one best-effort attempt to restore the STA connection that owned
+   * wlan0 before activation. Idempotent no-op when no trusted AP is
+   * active — foreign connections are never deactivated, and an
+   * unverifiable AP-shaped connection throws in #readRadioFacts before
+   * anything is touched. A failed STA restoration does not fail the
+   * deactivation (the AP is already gone); it is logged instead.
+   */
+  async deactivateSetupAp() {
+    this.#assertSetupModeOpen();
+    return this.#runSetupApOperation("deactivate", async () => {
+      const before = await this.#readRadioFacts();
+      if (!before.apConn) return before.facts;
+      const { callTimeoutMs, waitTimeoutMs, pollIntervalMs, sleep, now } = this.#setupModeOptions;
+      await Promise.resolve()
+        .then(() => this.#client.deactivateConnection(before.apConn.path));
+      const deadline = now() + waitTimeoutMs;
+      for (;;) {
+        const actives = await boundedCall("deactivate-ap",
+          () => this.#client.getActiveConnections(), callTimeoutMs);
+        const still = (actives ?? []).find(
+          (a) => a?.connection === before.apProfile.path && a?.state === ACTIVATED
+            && Array.isArray(a?.devices) && a.devices.includes(before.device.path),
+        );
+        if (!still) break;
+        if (now() >= deadline) {
+          throw this.#setupModeError("deactivation_unconfirmed", "deactivate-ap",
+            "Setup AP still active after deactivation within the bounded wait");
+        }
+        await sleep(Math.min(pollIntervalMs, Math.max(0, deadline - now())));
+      }
+      this.#inSetupSession = false;
+      await this.#restorePreviousSta(before);
+      return (await this.#readRadioFacts()).facts;
+    });
+  }
+
+  /** Best-effort, verified restoration of the pre-activation STA connection. Never throws. */
+  async #restorePreviousSta(before) {
+    const prev = this.#previousStaConnection;
+    if (!prev?.path) return;
+    this.#previousStaConnection = null;
+    const { callTimeoutMs } = this.#setupModeOptions;
+    try {
+      const settings = await boundedCall("restore-sta",
+        () => this.#client.getProfileSettings(prev.path), callTimeoutMs);
+      const con = settings?.connection;
+      const wireless = settings?.["802-11-wireless"];
+      const anchorLc = before.expectedApUuid ? String(before.expectedApUuid).toLowerCase() : null;
+      const prevUuidLc = String(prev.uuid ?? "").toLowerCase();
+      if (!con || con.type !== "802-11-wireless" || wireless?.mode !== "infrastructure"
+        || !prevUuidLc || String(con.uuid ?? "").toLowerCase() !== prevUuidLc
+        || (anchorLc && prevUuidLc === anchorLc)
+        || con.id === SETUP_AP_PROFILE_ID
+        || (con["interface-name"] && con["interface-name"] !== this.#interfaceName)
+        || isOwnTempProfile(settings, { expectedUuid: prev.uuid })) {
+        this.#logger?.warn?.("previous STA connection not restored: profile no longer verifies as the remembered STA connection",
+          { stage: "restore-sta" });
+        return;
+      }
+      const activePath = await boundedCall("restore-sta",
+        () => this.#client.activateConnection(prev.path, before.device.path), callTimeoutMs);
+      await this.#waitForActivated(activePath, {
+        connectionPath: prev.path, devicePath: before.device.path,
+        uuid: prev.uuid, stage: "restore-sta",
+      });
+    } catch (error) {
+      this.#logger?.warn?.("previous STA connection could not be restored; Setup AP deactivation already completed",
+        { code: error?.code, stage: error?.stage ?? "restore-sta" });
+    }
+  }
+
+  /** Poll one ActiveConnection until Activated+IPv4 on the expected device (bounded). */
+  async #waitForActivated(activePath, { connectionPath, devicePath, uuid, stage }) {
+    const { callTimeoutMs, waitTimeoutMs, pollIntervalMs, sleep, now } = this.#setupModeOptions;
+    const deadline = now() + waitTimeoutMs;
+    for (;;) {
+      const active = await boundedCall(stage,
+        () => this.#client.getActiveConnection(activePath), callTimeoutMs);
+      const identityOk = active?.connection === connectionPath
+        && (!uuid || !active?.uuid || String(active.uuid).toLowerCase() === String(uuid).toLowerCase());
+      const onDevice = Array.isArray(active?.devices) && active.devices.includes(devicePath);
+      if (identityOk && onDevice && active?.state === ACTIVATED) {
+        const address = active?.ipv4Addresses?.[0]?.address;
+        if (address) return address;
+      } else if (identityOk && active?.state === 4) {
+        throw this.#setupModeError("setup_ap_activation_failed", stage,
+          "Activation ended in deactivated state");
+      }
+      if (now() >= deadline) {
+        throw this.#setupModeError("setup_ap_activation_unconfirmed", stage,
+          "Timed out waiting for Activated + IPv4");
+      }
+      await sleep(Math.min(pollIntervalMs, Math.max(0, deadline - now())));
+    }
+  }
+
+  /**
+   * SMC port: begin a background connect via the existing tryConnect()
+   * path (security verification, TryConnector, AP recovery, latches).
+   * The generation is captured synchronously from the adapter's existing
+   * counter, which tryConnect() increments before accepting — the wire
+   * return value of tryConnect() itself is unchanged.
+   */
+  async beginConnect(credentials) {
+    if (this.#setupApOperation) throw this.#setupModeBusyError();
+    this.tryConnect(credentials);
+    return { accepted: true, generation: this.#connectGeneration };
+  }
+
+  /**
+   * SMC port: wait for the physical end of the latest attempt, INCLUDING
+   * any AP recovery and busy-slot release. Unlike
+   * waitForCurrentAttempt() (the raw connector promise, which settles
+   * before recovery runs), this resolves only from the per-generation
+   * completion record, so its resolution always means the radio is
+   * actually idle again. The underlying attempt/recovery operations are
+   * themselves bounded, so this wait terminates through their settlement
+   * — never through a timeout pretending completion.
+   */
+  async waitForConnectOutcome() {
+    const done = this.#attemptDone;
+    if (!done) return { outcome: null, generation: this.#connectGeneration };
+    const settled = await done.promise;
+    return { outcome: settled.outcome, generation: settled.generation };
+  }
+
   async #wifiDevice() {
     const devices = await this.#client.getDevices();
     const device = devices.find(
@@ -532,7 +914,7 @@ export class NetworkManagerDbusAdapter {
       // forced run confirms a safe state. Never while a connect attempt
       // or its AP recovery is running — those own the client right now;
       // and #retryBlocked above is still never touched.
-      if (this.#currentAttempt || this.#currentRecovery) {
+      if (this.#currentAttempt || this.#currentRecovery || this.#setupApOperation) {
         // D10-R1: never lose the signal. Latch one pending forced run
         // (repeated signals coalesce onto this single flag); it starts
         // from #runPendingForcedReconciliationIfIdle once the attempt
@@ -745,7 +1127,7 @@ export class NetworkManagerDbusAdapter {
       this.#pendingForcedReconciliation = false;
       return null;
     }
-    if (this.#currentAttempt || this.#currentRecovery || this.#startupReconciliation) return null;
+    if (this.#currentAttempt || this.#currentRecovery || this.#setupApOperation || this.#startupReconciliation) return null;
     this.#pendingForcedReconciliation = false;
     if (this.#retryBlocked) return null;
     const run = this.reconcileStartupOnce({ force: true });
@@ -929,7 +1311,9 @@ export class NetworkManagerDbusAdapter {
       activeConnection: activated?.uuid ?? null,
       ipv4Address: activated?.ipv4Addresses?.[0]?.address ?? null,
       deviceState: device.state,
-      connecting: this.#currentAttempt !== null,
+      connecting: this.#currentAttempt !== null
+        || this.#currentRecovery !== null
+        || this.#setupApOperation !== null,
       connectGeneration: this.#connectGeneration,
       connectOutcome: this.#lastConnectOutcome,
       apActive: activated?.id === "miroli-setup-ap",
@@ -954,7 +1338,6 @@ export class NetworkManagerDbusAdapter {
   }
 
   async ensureSetupProfile() { throw radioDisabled(); }
-  async beginConnect() { throw radioDisabled(); }
   async getOperationStatus() { throw radioDisabled(); }
   async rollback() { throw radioDisabled(); }
 }

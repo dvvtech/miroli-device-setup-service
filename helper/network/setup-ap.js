@@ -55,7 +55,7 @@ export class SetupApError extends Error {
  * A timeout is always a fail-closed SetupApError (callTimeout: true), never
  * a success; callers must not blindly retry the timed-out operation.
  */
-async function boundedCall(stage, operation, callTimeoutMs) {
+export async function boundedCall(stage, operation, callTimeoutMs) {
   const timeoutMs = Number.isFinite(callTimeoutMs) && callTimeoutMs > 0
     ? callTimeoutMs : DEFAULT_RECOVERY_CALL_TIMEOUT_MS;
   const operationPromise = Promise.resolve().then(operation);

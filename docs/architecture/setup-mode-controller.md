@@ -276,6 +276,12 @@ and journal checks already exist) with the SMC state probe, and keep
 
 ## 9. Questions requiring owner decisions
 
+> **Stage 2A update:** owner decisions D11–D17 (§14) resolve questions
+> 1, 3, 4, 6 and 7 below, and constrain question 2 (a new default-off
+> Helper gate) and question 5 (authorized command sources). They are
+> recorded as decisions, not implemented wholesale in Stage 2A. The
+> original questions are kept for traceability.
+
 1. Approve the capability-vs-runtime-state split (§8) and the Web
    bind/unbind behavior — including whether Web should fully unbind on
    `NORMAL` (recommended: least exposed surface) or stay bound with the
@@ -531,3 +537,98 @@ SSIDs; exact state vocabulary and transition-table prohibitions
 (including `RECOVERY_FAILED` terminality); policy unit checks.
 Existing gates and behavior are untouched — the full suite passes with
 no regressions.
+
+## 14. Owner decisions D11–D17 (Stage 2A record)
+
+These decisions are recorded here as the agreed architecture. Stage 2A
+implements only the adapter primitives they depend on (§15); Web
+listener control, the control IPC, first-time provisioning, GPIO and
+Device Agent remain Stage 2B+ work.
+
+| ID | Decision |
+|---|---|
+| **D11** | Web runs continuously when its capability is allowed. The HTTP listener opens only in confirmed Setup Mode; in `NORMAL` there is no listener. With the capability closed, the current exit-78 behavior is preserved unchanged. |
+| **D12** | A separate privileged control Unix IPC inside the Helper governs entering/leaving Setup Mode. Web may never enter or leave Setup Mode. |
+| **D13** | Static security gates define capability; the Setup Mode Controller owns runtime state. Env values are never changed dynamically at runtime. A new capability defaults to off. |
+| **D14** | Automatic first-time setup applies only to a confirmed new device. Loss of Wi-Fi is never a reason to auto-activate the AP. |
+| **D15** | First-time setup has no timeout. Repeated setup times out after 15 minutes of inactivity; background polling does not extend the timer, the timer is suspended while connecting, restarts on confirmed AP recovery, and on expiry performs a safe exit with an attempt to restore the previous Wi-Fi. (Timer and exit policy are runtime SMC/Web behavior — Stage 2B+, not Stage 2A adapter code.) |
+| **D16** | Runtime SMC state is in memory. The durable "first-time setup completed" marker lives on disk. After a restart, reconciliation runs against NetworkManager facts. |
+| **D17** | The Helper is the single source of truth for Setup Mode. Web manages the user session and the listener from the Helper's confirmed state. |
+
+## 15. Stage 2A: production adapter integration
+
+Stage 2A prepares the production adapter primitives the SMC port needs,
+inside the existing `NetworkManagerDbusAdapter` (no parallel NM
+mechanism, no entrypoint/protocol/Web wiring). Baseline:
+`cae1905bcd413cf6db3f4658d7236eb02371601b`.
+
+### 15.1 SMC ↔ production adapter contract correspondence
+
+| SMC port (mock-adapter.js) | Production implementation | Notes / gaps found |
+|---|---|---|
+| `getFacts()` | `NetworkManagerDbusAdapter.getFacts()` (new): strict `wlan0` + `deviceType 2`; `apActive` only for the anchored-UUID trusted AP profile, Activated + IPv4 on the device; `staConfirmed` computed (managed mode, Activated non-AP connection with IPv4, device state 100); `connecting` = attempt OR AP recovery OR Setup AP operation; `retryBlocked`/`startupBlocked` read-only from the existing latches; `connectGeneration`; `deviceState` only when the device reports an integer (omitted otherwise, per `normalizeFacts`) | Legacy `getStatus().apActive` is **id-based** (`id === "miroli-setup-ap"`) and must not be used for SMC decisions; `getStatus()` is unchanged for wire compatibility. Unverifiable AP-shaped active connections throw `setup_ap_ambiguous` (fail-closed) instead of reporting AP inactive. |
+| `activateSetupAp()` | New adapter method, inert unless `enableSetupModeMutations` (default off; entrypoint does not enable it in 2A). Verifies anchor + `findSetupApProfile`, remembers the STA owning `wlan0`, activates by AP profile path, confirms Activated + IPv4 by polling; idempotent when already strictly active. Refused while `retryBlocked`/`startupBlocked` | Activation displaces the current STA connection on the single radio, as NM semantics require; no profile is created/deleted/modified. |
+| `deactivateSetupAp()` | New `NmDbusClient.deactivateConnection()` (D-Bus `DeactivateConnection`) driven by a new adapter method; only the strictly verified AP active connection is deactivated; idempotent no-op when no trusted AP is active; afterwards one best-effort, re-verified restoration of the remembered previous STA (failure logged, does not fail the deactivation) | No pre-existing deactivate primitive existed. Foreign/unverified connections are never touched. |
+| `beginConnect(creds)` | Existing `tryConnect()` path (security verification, `TryConnector`, recovery, latches) wrapped by the port method; returns `{accepted: true, generation}` with the generation read synchronously from the existing counter | `tryConnect()`'s own wire return stays exactly `{accepted: true}` (existing wire tests unchanged). Throws `connect_busy` while a connect, recovery or Setup AP operation runs. |
+| `waitForConnectOutcome()` | New per-generation physical-completion record in the adapter: resolves only after the attempt **and** any AP recovery settled and the busy slot was released, with `{outcome, generation}` | `waitForCurrentAttempt()` settles with the raw connector promise **before** recovery runs and must not be used as the SMC wait. Resolution here always means the radio is idle again. |
+
+### 15.2 Serialization and race protection
+
+- One adapter-wide radio serialization domain now covers: connect
+  attempts, AP recovery, explicit activate/deactivate, startup
+  reconciliation and NM-restart recovery. `tryConnect`, forced startup
+  reconciliation (deferred via the existing pending flag) and the
+  opposite Setup AP operation all refuse/defer while another mutation
+  owns the client; a same-type Setup AP call joins the in-flight
+  physical operation instead of starting a second one.
+- The Setup AP slot is released only when the physical operation
+  settles. The caller-visible promise races the physical operation
+  against `operationTimeoutMs` (default 30 s): a timeout rejects that
+  caller with `operation_timeout`/`callTimeout` but never releases the
+  slot and never counts as completion — subsequent mutations stay
+  `connect_busy` until NM actually settles. (Exception, documented:
+  the best-effort previous-STA restoration inside deactivation uses the
+  existing bounded-call semantics and abandons a timed-out tail call;
+  it runs only after the AP is already confirmed gone.)
+- Latches are never cleared by the new primitives: `retryBlocked` /
+  `startupBlocked` are read-only in facts, activation is refused while
+  either is set, and only the existing confirmed-recovery/reconciliation
+  paths change them.
+- Generations are the existing `connectGeneration` counter: each
+  accepted attempt owns one completion record, so a stale wait can
+  never report a previous attempt's outcome for a newer generation.
+
+### 15.3 Failure and uncertainty behavior
+
+- Unreadable facts (NM gone, strict device missing/not Wi-Fi, anchor
+  unreadable, AP-shaped ambiguity) throw from `getFacts()`; the SMC
+  fails closed into `RECOVERY_FAILED` (locked) on those paths.
+- Unconfirmed activation/deactivation outcome throws from the primitive
+  after a bounded confirmation wait; the SMC re-reads facts and lands
+  only on a proven state.
+- A D-Bus timeout is never proof of physical completion (§15.2) —
+  neither for the Setup AP slot nor for `waitForConnectOutcome()`.
+
+### 15.4 Not in Stage 2A (Stage 2B+)
+
+SMC construction in the Helper entrypoint, control IPC (D12), Web
+listener control (D11/D17), the 15-minute/`no-timeout` timers (D15),
+first-time provisioning policy and its durable marker (D14/D16), GPIO,
+QR, Device Agent, systemd/env changes. The new SMC-facing mutation
+methods are additionally gated off by default
+(`enableSetupModeMutations`) so nothing changes in production until
+Stage 2B wiring explicitly enables them.
+
+### 15.5 Stage 2A tests
+
+`test/unit/setup-mode-production-adapter.test.js` (19 tests, mock
+D-Bus/NM client): confirmed STA/AP/idle facts; activate+deactivate with
+previous-STA restoration and profiles untouched; idempotent repeats;
+wrong anchor UUID; ambiguous AP-shaped connection; wrong device type;
+mutations disabled by default; D-Bus error and NM loss; parallel-op
+conflicts and same-op joining; caller-timeout slot retention; connected
+flow with generation tagging across two attempts; recovery draining
+(attempt settlement ≠ physical completion); recovery-failure latch
+preservation; failed STA restoration not failing deactivation; SMC
+end-to-end over the production adapter (enter/connect/exit, restart
+reconcile, failed-connect confirmed recovery).

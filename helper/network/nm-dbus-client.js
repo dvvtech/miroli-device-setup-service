@@ -578,4 +578,18 @@ export class NmDbusClient {
       return String(await nm.ActivateConnection(String(connectionPath), String(devicePath), "/"));
     });
   }
+
+  /**
+   * Deactivate one active connection by its ActiveConnection object path.
+   * The caller (NetworkManagerDbusAdapter setup-mode primitives) is
+   * responsible for verifying that the path is the trusted Setup AP
+   * connection on the expected device before invoking this; the client
+   * itself performs no ownership checks.
+   */
+  async deactivateConnection(activePath) {
+    return this.#guarded("connection deactivation", async () => {
+      const nm = await this.#interface(NM_PATH, IFACE_NM);
+      await nm.DeactivateConnection(String(activePath));
+    });
+  }
 }
