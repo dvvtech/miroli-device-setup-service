@@ -1,0 +1,679 @@
+# Stage 4O: Deployment Execution Plan Review — план развёртывания на Raspberry Pi 3 Model B
+
+> **Статус документа:** read-only аудит репозитория + план будущего развёртывания.
+> **Развёртывание этим документом НЕ разрешено.** Ни одна команда на Raspberry Pi
+> в Stage 4O не выполнялась; подключений по SSH, изменений units/env/NetworkManager,
+> запусков сервисов и радиоопераций не было. Команды ниже — описание будущих
+> действий одобренного deployment-этапа.
+>
+> **Проверенный снимок:** ветка `main`, HEAD
+> `ad8bc964df0a4b3aa71b95260049c63ebc48240b`, рабочее дерево чистое
+> (`git status --porcelain` пуст, untracked нет). См. §1.
+>
+> **Канонический источник операционных блоков:** часть команд (аудит переменных
+> §3.4, watcher-чек A-03/R1, provisioning, глобальный откат) уже зафиксирована в
+> [stage4g-deployment-readiness.md](stage4g-deployment-readiness.md) (§3.4, шаги
+> 2–12). Настоящий план **ссылается на эти блоки целиком и не дублирует их
+> сокращёнными копиями** — расхождение копий было источником ошибок в Stage 4M/4N.
+> Где план отклоняется от порядка Stage 4G (§6 шаг 6: `enable` до ручных стартов),
+> отклонение названо явно и вынесено на решение владельца (шаг 12, расхождение R-5).
+
+---
+
+## 1. Проверка исходного состояния (Stage 4O, read-only)
+
+### 1.1 Репозиторий
+
+| Проверка | Факт |
+|---|---|
+| HEAD | `ad8bc964df0a4b3aa71b95260049c63ebc48240b` (`feat: enhance NetworkManager watcher registration with positive observability and logging`) |
+| Ветка | `main`, `up to date with 'origin/main'` |
+| Рабочее дерево | чистое; `git status --porcelain` пуст; untracked вне ignored — нет |
+| Последние коммиты | `ad8bc96` (4N-R1) ← `ef03f1b` (env-аудит §3.4) ← `f9a7881` (Stage 4G актуализация) ← `8de00c0` (4K-F-R1) ← `19a096b` (4K-F) ← `00775be` ← `901c395` (4H актуализация) ← `4a83d56` ← `b1f330a` (4K-R2) ← `c7c748a` (4K-R1) ← `b7bdc54` (4K) |
+| Устройство | не проверялось и не предполагалось (SSH запрещён заданием Stage 4O) |
+
+### 1.2 Наличие и актуальность документации этапов
+
+- [stage4g-deployment-readiness.md](stage4g-deployment-readiness.md) — есть, актуализирован
+  Stage 4K-E (`b1f330a`-линия), Stage 4M/A-01/A-02/A-03/A-12 и Stage 4N-R1 (шапка,
+  §1.1, §3.4, шаги 7/12 с watcher-маркером Stage 4N-R1). Исторические снимки
+  (HEAD `908bace`, блокеры B1–B9) сохранены и помечены, не переписаны.
+- [stage4h-owner-decisions.md](stage4h-owner-decisions.md) — есть; D1–D10 `APPROVED`;
+  «Дополнение Stage 4K» + продолжение 4K-R1/R2/4K-F/4K-F-R1/4N-R1 в конце документа.
+- Отдельного документа Stage 4K-F и отдельного документа Stage 4N-R1 **нет**: оба
+  этапа зафиксированы секциями в Stage 4G/4H, `systemd/README.md`, кодом
+  (`helper/network/network-manager-dbus-adapter.js`) и тестами
+  (`test/unit/setup-ap.test.js` — 4K-F-R1-1..5, 4N-R1-1..6; `production-main.test.js`,
+  `network-manager-dbus-adapter.test.js` — 4K-F). См. расхождение R-2.
+- Соответствие deployment-процедуры units/helper/Web сверено по файлам
+  `systemd/miroli-helper.service`, `systemd/miroli-setup-web.service`,
+  `systemd/README.md`, `helper/service/helper-entry.js`,
+  `src/server/production-main.js`, `helper/provisioning/setup-ap-provisioning.js`,
+  `scripts/build-native.js`, `package.json` — расхождений поведения не найдено
+  (таблица сверки — §1.4). Расхождения документальные перечислены в §1.3 и не
+  исправлялись в Stage 4O (read-only).
+
+### 1.3 Расхождения (не исправлялись автоматически)
+
+| ID | Расхождение | Влияние на план |
+|---|---|---|
+| R-1 | Шапка Stage 4G: «Актуализация Stage 4N-R1 (HEAD после `b1f330a`)» не называет точный SHA HEAD `ad8bc96`; коммит `ad8bc96` в subject не содержит «4N-R1» (соответствие устанавливается по коду `network-manager-dbus-adapter.js:598-601`, тестам `4N-R1-*` и правкам Stage 4G/4H в том же коммите). | План фиксирует deployment-SHA только через placeholder `<EXPECTED_COMMIT_SHA>` (§6 preamble Stage 4G): владелец обязан записать полный 40-символьный SHA в запись deployment до начала; «HEAD после 4N-R1» сам по себе SHA не фиксирует. |
+| R-2 | Нет отдельных файлов документации Stage 4K-F, 4K-F-R1, 4N-R1 — этапы описаны секциями в Stage 4G (§1.1, шаги 7/12), Stage 4H (дополнение) и `systemd/README.md`. | План ссылается на эти секции как на канонические; создание отдельных документов — вне Stage 4O. |
+| R-3 | Stage 4H основной snapshot (HEAD `7e1b2c4`) содержит утверждения «D3/D9/D10 не реализованы», противоречащие дополнению Stage 4K в том же файле. Текст прямо предписывает читать snapshot вместе с дополнением. | План опирается только на дополнение Stage 4K/4K-R1/R2/4K-F/4K-F-R1/4N-R1 и фактические units. При коллизии приоритет — дополнение + код. |
+| R-4 | `gate3-stage4-audit-report.md` (исторический аудит) в рекомендациях упоминает включение gates (`MIROLI_ENABLE_TRY_CONNECT=1` и др.) как подготовку deployment — устарело относительно D1/D8–D10 и Stage 4G §3.4. | В план не включено; gates на первом запуске запрещены (§4). Файл — исторический, править вне Stage 4O. |
+| R-5 | Порядок `enable`: Stage 4G §6 шаг 6 выполняет `systemctl enable` **до** ручных стартов (шаги 7/10). Настоящий план (шаги 11–12) разносит установку юнитов и включение автозапуска и требует отдельного разрешения на `enable` после PASS шагов 14–16. | Сознательное отклонение ради fail-closed: reboot между установкой и ручными проверками не должен стартовать ещё не проверенные сервисы. Требует подтверждения владельца при ревью; до подтверждения — следовать более строгому порядку (enable последним). |
+| R-6 | Stage 4G §1.2/исторический §0 местами говорит «`Restart=no`, `[Install]` нет» о снимке `908bace`; актуальные юниты (`ad8bc96`) имеют `[Install]`, `Restart=on-failure`, `StartLimit*`. Помечено в документе как история. | План использует только актуальные значения юнитов (§1.4). |
+| R-7 | `README.md` частично описывает ранние этапы (статус helper/NM); Stage 4K-E добавил пометку об актуальности. | Для deployment не используется как источник; источники — Stage 4G/4H + units + код. |
+
+### 1.4 Сверка процедуры с текущими units, helper и Web (факты на `ad8bc96`)
+
+| Утверждение плана | Файл / факт |
+|---|---|
+| Helper: `User=root`, `Group=miroli-helper`, `/usr/bin/node …/helper-entry.js`, `EnvironmentFile=/etc/miroli/helper.env`, `Environment=MIROLI_HELPER_SOCKET=/run/miroli/helper.sock`, `MIROLI_NM_ADAPTER=dbus-next`, try-connect в юните не выставлен | `systemd/miroli-helper.service` |
+| Helper ordering/restart: `After=network.target dbus.service NetworkManager.service`, `Wants=NetworkManager.service`, `Requires=dbus.service`, `Restart=on-failure`, `RestartSec=5s`, `StartLimitIntervalSec=60s`, `StartLimitBurst=5`, `[Install] WantedBy=multi-user.target`, `RuntimeDirectory=miroli` `0750` | тот же |
+| Web: `User=miroli-web`, `Group=miroli-helper`, только `AmbientCapabilities=CAP_NET_BIND_SERVICE`, `NoNewPrivileges`, `PrivateTmp`, `ProtectSystem=strict`, `ReadOnlyPaths=/opt/miroli/device-setup-service`, `RestartPreventExitStatus=78`, `[Install]` | `systemd/miroli-setup-web.service` |
+| Web ordering: `After/Wants=miroli-helper.service` (не `Requires/BindsTo`) | тот же |
+| Helper до сокета: bounded ожидание NM → `reconcileStartupOnce()` → `listen()`; провал латчится (`startupBlocked`/`connect_busy`), сокет всё равно открывается | `helper/service/helper-entry.js:44-62` |
+| Watcher: `startNmRestartWatch()` до reconciliation (D10); при (пере)появлении NM — сброс D-Bus/прокси + forced re-reconciliation; сам AP не активирует | `helper-entry.js:44-52`, `network-manager-dbus-adapter.js` |
+| Stage 4N-R1: строка `NetworkManager restart watcher registered` только после фактического завершения async-регистрации, актуальное поколение, незакрытый адаптер; отказ — `could not watch for NetworkManager restarts; will retry…` | `network-manager-dbus-adapter.js:579,598-607` |
+| `MIROLI_SETUP_AP_UUID` env обходит anchor полностью (без валидации); `MIROLI_SETUP_AP_ANCHOR_PATH` — вторая точка того же риска | `helper-entry.js:26-29` + адаптер (Stage 4G §4.1) |
+| Anchor-reader: `O_NOFOLLOW`, regular file, `root:root 0600` для root-helper независимо от primary GID (`expectedApUuidAnchorOwner`, Stage 4G-R1/B9), размер ≤37, каноничный UUID | `helper/network/setup-ap.js` |
+| Provisioning: каталог `root:root 0700` без авторемонта существующего; профиль `autoconnect=false`, mode `ap`, `192.168.4.1/24`, каналы только 1/6/11 (`ALLOWED_AP_CHANNELS`), PSK только в профиле NM, скрипт PSK не печатает | `helper/provisioning/setup-ap-provisioning.js:40-97,181-268,313-315`; `scripts/provision-setup-ap.js` |
+| Web fail-closed: дефолты `192.168.4.1:80`, все gates off; закрытые gates → `listener_gate_closed`, exit **78**; открытые gates без адреса `192.168.4.1` → deferred bind (1s→5s cap), без радио/NM-операций; прочие bind-ошибки не маскируются | `src/server/production-main.js:15-25,45-65,96-121,249-254` |
+| Node только `>=22 <23`; `build-native.js` жёстко требует major 22 и Linux; `npm ci` без `--omit=dev` нужен `node-gyp` (lifecycle `install` → `build-native.js`) | `package.json`, `scripts/build-native.js:5-8` |
+| `better-sqlite3`/`helper/ledger/*` отсутствуют (D3 закрыт Stage 4I `5b7e025`) | `package.json` (зависимости только `dbus-next`) |
+
+### 1.5 Отражение решений D1–D10 в плане
+
+| ID | Решение (Stage 4H, APPROVED) | Где отражено в плане |
+|---|---|---|
+| D1 | Первый запуск — fail-closed проверка Web (exit 78, не работающий сервис); UI — только после ручной активации Setup AP и включения gates отдельным этапом | Шаги 13, 15; UI/bind — только шаг 17 (этап A) |
+| D2 | `MIROLI_SETUP_AP_UUID` отсутствует; единственный источник — anchor; env-override в коде сохраняется как остаточный риск | Шаги 9, 10, 13, 18; аудит Stage 4G §3.4 |
+| D3 | `better-sqlite3` и ledger удалены Stage 4I; runtime БД не использует | Шаг 8 (появление в манифестах = расхождение с коммитом) |
+| D4 | `/etc/miroli` `root:root 0700`; env `root:root 0600`; Web секреты напрямую не читает | Шаги 4, 5, 9, 10; §4 |
+| D5 | Native addon собирается на Pi; Node headers/компилятор/Python/make обеспечены; Windows-артефакты не переносятся | Шаги 2, 6, 8 |
+| D6 | Каналы 1/6/11; перед provisioning — эффективный regulatory domain по `iw reg get` (global+phy); региональные настройки автоматически не менять | Шаги 2, 10; расхождение уровней = STOP |
+| D7 | Уникальный случайный PSK при provisioning; только в root-only профиле NM `0600`; показывается владельцу один раз локально; не в логах/репозитории | Шаг 10 (PSK не извлекать в план/журнал), шаг 17 этап A |
+| D8 | Ethernet/локальная консоль не обязательны; радиооперации без независимого канала допускаются с расчётом на автовосстановление AP; принятый риск потери удалённого доступа зафиксирован | Шаги 1, 17–18; независимый канал предпочтителен, но не условие PASS шагов 1–16 |
+| D9 | Ожидание готовности NM (ограниченно), ограниченные retry reconciliation, окончательная ошибка — fail-closed с диагностикой; без ручного обслуживания Helper в обычной эксплуатации | Шаги 2, 14, 16 (watcher + reconciliation из Stage 4J/4K/4K-F/4N-R1) |
+| D10 | Автозапуск Helper/Web и восстановление после сбоев; автозапуск ≠ активация Setup AP (`autoconnect=false`); reboot-проверка — отдельный этап на устройстве | Шаги 11, 12, 18; активация AP автозапуском не вызывается |
+
+---
+
+## 2. Общие правила исполнения плана
+
+- **Preamble до шага 1 (обязателен, Stage 4G §6/A-12):** владелец фиксирует в записи
+  deployment полный 40-символьный hex `<EXPECTED_COMMIT_SHA>` утверждённого коммита.
+  Без него deployment не начинается. Кандидат на момент ревью — `ad8bc96…`, но
+  подстановка его как `<EXPECTED_COMMIT_SHA>` — решение владельца, а не плана.
+- Placeholders, которые план не выдумывает: `<EXPECTED_COMMIT_SHA>`, `<operator>`,
+  `<pi-address>`, `<WEB_UID>`, `<WEB_GID>`, `<1|6|11>`. Значения UUID, PSK, паролей
+  Wi-Fi и сетевых параметров в плане отсутствуют по дизайну.
+- Каждый шаг: при FAIL/STOP — **остановиться**, зафиксировать вывод, не «чинить»
+  вслепую и не переходить к следующему шагу. Большинство шагов идемпотентны только
+  в read-only части; мутирующие шаги помечены.
+- Разрешение на deployment (шаги 1–16, 18) не покрывает шаг 17 (радио) и не
+  покрывает `enable`/reboot-тест — для них отдельные разрешения (§7).
+- Секреты: PSK и значения переменных в журнал/отчёты не выводятся; env-аудит
+  (§3.4 Stage 4G) печатает только имена переменных.
+
+---
+
+## 3. Последовательность развёртывания (шаги 1–18)
+
+Формат каждого шага: **Где** · предусловия · команды/ожидаемый результат ·
+**PASS** · **FAIL** · **STOP** · повторяемость · уже произошедшие изменения.
+Команды — будущие (не выполнялись); блоки Stage 4G приводятся по ссылке, чтобы не
+множить расходящиеся копии.
+
+### Шаг 1. Предварительные проверки Raspberry Pi и доступности Ethernet
+
+- **Где:** Raspberry Pi (root shell; локально или по независимому каналу, если есть).
+- **Предусловия:** запись deployment с `<EXPECTED_COMMIT_SHA>`; доступ к shell на Pi.
+  По D8 Ethernet/консоль не обязательны, но при наличии — предпочтителен независимый
+  от `wlan0` канал; его наличие/отсутствие фиксируется словами в записи deployment.
+- **Команды:** `hostname; ip -br addr; ls -l /sys/class/net` (факт каналов связи —
+  только наблюдение; никаких `ip link set`/NM-операций).
+- **Ожидаемо:** Pi идентифицирован; список интерфейсов зафиксирован; способ доступа
+  к shell известен и записан.
+- **PASS:** доступ к shell есть; канал зафиксирован (независимый — если доступен).
+- **FAIL:** нет доступа к shell; устройство не идентифицировано как целевое.
+- **STOP:** нет рабочего shell-доступа → deployment не начинать.
+- **Повтор:** безопасно многократно (read-only).
+- **Уже изменено:** ничего.
+
+### Шаг 2. Проверка ОС, архитектуры, Node.js и NetworkManager
+
+- **Где:** Raspberry Pi.
+- **Предусловия:** шаг 1 PASS.
+- **Команды (Stage 4G §6 шаг 1):** `cat /etc/os-release; uname -m; hostname`,
+  `/usr/bin/node -v; command -v node; npm -v`, `python3 --version; g++ --version; make --version`,
+  `systemctl is-active NetworkManager dbus.service; nmcli general status`,
+  `nmcli device status; iw dev wlan0 info; iw reg get`,
+  `nmcli -t -f NAME,UUID,TYPE connection show`,
+  `nmcli -t -f GENERAL.STATE,GENERAL.CONNECTION device show wlan0`,
+  `ss -tlnp | grep ':80 '; ip -br addr`.
+- **Ожидаемо:** 64-битная ОС (на Pi ожидается arm64 — подтвердить, не предполагать);
+  `node` ровно `/usr/bin/node` версии `22.x`; NM и dbus активны; `wlan0` managed с
+  активным домашним соединением; порт 80 свободен; `192.168.4.1` на интерфейсах отсутствует;
+  профилей `miroli-setup-ap`/`miroli-setup-*`/`miroli-permanent-*` нет (или ровно
+  provisioned-пара — тогда шаг 10 идёт веткой `already-provisioned`).
+- **PASS:** всё перечисленное; уровни regulatory (`iw reg get` global и phy) не
+  противоречат однозначно — при расхождении фиксируется как стоп-фактор выбора канала
+  (D6), а не как повод «чинить» (см. STOP).
+- **FAIL:** Node ≠ `/usr/bin/node` или ≠ 22.x; NM неактивен (для инвентаризации);
+  неожиданные miroli-профили; порт 80 занят.
+- **STOP:** любой FAIL выше; расхождение global/phy regulatory без понятного
+  эффективного домена для `wlan0` → выбор канала (шаг 10) запрещён до решения владельца.
+- **Повтор:** безопасно (read-only).
+- **Уже изменено:** ничего.
+
+### Шаг 3. Проверка пользователей, групп и прав (инвентаризация «до»)
+
+- **Где:** Raspberry Pi.
+- **Предусловия:** шаг 2 PASS.
+- **Команды:** `id miroli-web 2>&1; getent group miroli-helper; ls -ld /etc/miroli /opt/miroli 2>&1; ls -l /etc/NetworkManager/system-connections/ 2>&1 | head`.
+  Снимок «до» (Stage 4G/A-12) записывается в запись deployment: существовали ли
+  пользователь `miroli-web` и группа `miroli-helper` **до** deployment (нужно для
+  безопасного отката, §5).
+- **Ожидаемо:** зафиксированы факты; создание/исправление — только шаг 4–5.
+- **PASS:** снимок «до» записан.
+- **FAIL:** невозможно прочитать факты (нет прав) — нет снимка, откат будет небезопасен.
+- **STOP:** снимок «до» не зафиксирован → шаги 4–5 не выполнять.
+- **Повтор:** безопасно (read-only).
+- **Уже изменено:** ничего.
+
+### Шаг 4. Проверка существующих каталогов и конфигурационных файлов
+
+- **Где:** Raspberry Pi.
+- **Предусловия:** шаг 3 PASS.
+- **Команды:** `ls -la /etc/miroli/ 2>&1; stat -c '%U:%G %a %F %n' /etc/miroli /opt/miroli /etc/miroli/* 2>&1; ls -l /etc/systemd/system/miroli-* 2>&1; systemctl is-enabled miroli-helper.service miroli-setup-web.service 2>&1`.
+  Отдельно: существующие env-файлы (если есть) — только имена переменных, значения
+  не печатать (Stage 4G §3.4 часть 1 применяется к существующим файлам как есть).
+- **Ожидаемо:** зафиксированы: есть/нет `/etc/miroli`, `/opt/miroli`, env-файлов,
+  юнитов, anchor; режимы/владельцы; профили NM из шага 2 не противоречат.
+- **PASS:** полная инвентаризация записана; неизвестное состояние не «починено» молча.
+- **FAIL:** `/etc/miroli` — symlink или не `root:root 0700` при существовании;
+  env-файлы с запрещёнными переменными (Stage 4G §3.4); юниты уже установлены с
+  неизвестной конфигурацией.
+- **STOP:** любое из FAIL — разбираться вручную по решению владельца; автоматически
+  ничего не исправлять и не перезаписывать (шаг 5 guard это закрепит).
+- **Повтор:** безопасно до мутирующих шагов.
+- **Уже изменено:** ничего.
+
+### Шаг 5. Подготовка `/opt/miroli` и `/etc/miroli`
+
+- **Где:** Raspberry Pi (root).
+- **Предусловия:** шаги 1–4 PASS; снимок «до» записан.
+- **Команды:** guard-блок Stage 4G §6 шаг 2 целиком (проверка `-L` до `-e`, dangling
+  symlink ловится STOP-веткой; завершение кодом 1 при STOP). Суть: отсутствующие
+  каталоги создаются (`/opt/miroli` `0755`; `/etc/miroli` `root:root 0700` — D4);
+  существующие принимаются только при точном соответствии, иначе STOP без авторемонта.
+- **Ожидаемо:** `/opt/miroli` — обычный каталог `0755`; `/etc/miroli` — `root:root 0700`;
+  выводов `STOP:` нет, guard завершён кодом 0.
+- **PASS:** оба каталога соответствуют; код 0.
+- **FAIL:** любой `STOP:` / код 1; существующий каталог иного владельца/режима.
+- **STOP:** FAIL guard-блока → дальше не продолжать; «чинить» `chmod` вслепую запрещено.
+- **Повтор:** guard идемпотентен при корректном состоянии; при STOP повторять только
+  после ручного разбора владельцем.
+- **Уже изменено:** могут быть созданы отсутствовавшие каталоги (только они).
+
+### Шаг 6. Доставка исходного кода с рабочей станции
+
+- **Где:** блок A — **рабочая станция**; блок B (создание каталога назначения) — Pi.
+  Не смешивать в одном shell (Stage 4G §6 шаг 3, блок A/B).
+- **Предусловия:** шаги 1–5 PASS; `<EXPECTED_COMMIT_SHA>` зафиксирован; способ
+  доставки (rsync по SSH или git clone/checkout на Pi) выбран владельцем (D5) и
+  записан; на рабочей станции HEAD равен `<EXPECTED_COMMIT_SHA>` и дерево чистое.
+- **Команды:** блок A Stage 4G §6 шаг 3 (rsync с исключением `node_modules/`, `build/`,
+  `coverage/`, `*.log`, `.DS_Store`; `.git` не исключается) **или** git-вариант на Pi
+  (clone + checkout `<EXPECTED_COMMIT_SHA>`, блок A пропускается).
+  `--rsync-path="sudo rsync"` — только если оператор по SSH не root и не владелец
+  каталога; альтернатива — SSH под root; выбор фиксируется в записи deployment.
+- **Ожидаемо:** дерево репозитория на зафиксированном коммите в
+  `/opt/miroli/device-setup-service`; `node_modules/`/`build/` с рабочей станции не перенесены.
+- **PASS:** доставка завершена кодом 0 (подтверждается шагом 7).
+- **FAIL:** HEAD рабочей станции ≠ `<EXPECTED_COMMIT_SHA>`; rsync прерван; `.git` отсутствует.
+- **STOP:** FAIL блока A → не продолжать; на Pi ничего не «дособирать» из других источников.
+- **Повтор:** rsync поверх недоставленного дерева безопасен при том же коммите;
+  при смене коммита — только повторной доставкой того же `<EXPECTED_COMMIT_SHA>`.
+- **Уже изменено:** дерево кода на Pi (ещё не собрано, сервисы не запускались).
+
+### Шаг 7. Проверка SHA и чистоты рабочего дерева на устройстве
+
+- **Где:** Raspberry Pi (root).
+- **Предусловия:** шаг 6 завершён.
+- **Команды:** блок B Stage 4G §6 шаг 3 (часть до сборки): `install -d -m 0755
+  /opt/miroli/device-setup-service`, `git rev-parse HEAD` равен `<EXPECTED_COMMIT_SHA>`,
+  `git status --porcelain` пуст.
+- **Ожидаемо:** `OK: deployed commit matches EXPECTED_COMMIT_SHA`,
+  `OK: deployed working tree is clean`; выводов `STOP:` нет.
+- **PASS:** точное равенство SHA и чистое дерево.
+- **FAIL:** SHA не совпал; дерево грязное; `.git` отсутствует (git-вариант доставки без репозитория невалиден для этой проверки).
+- **STOP:** FAIL → сборка (шаг 8) запрещена: собирать можно только зафиксированный коммит.
+- **Повтор:** безопасно (read-only, кроме `install -d` существующего каталога).
+- **Уже изменено:** только доставленное дерево шага 6.
+
+### Шаг 8. Установка production dependencies и сборка native dependencies
+
+- **Где:** Raspberry Pi (root).
+- **Предусловия:** шаг 7 PASS; тулчейн из шага 2 (`python3`, `make`, `g++`), доступ
+  node-gyp к заголовкам Node (сеть или кэш) — иначе STOP по D5, Windows-артефакты не копировать.
+- **Команды:** блок B Stage 4G §6 шаг 3: `/usr/bin/node -v`, `npm ci` (**без**
+  `--omit=dev`: нужен `node-gyp`; lifecycle `install` уже соберёт addon),
+  `npm run build:native`, `/usr/bin/node --check` обоих entrypoints, загрузка
+  `peer_credentials.node`, `chown -R root:root`, `chmod 0755` каталогов и `*.node`.
+- **Ожидаемо:** `addon ok` на этом же Node; `peer_credentials.node` собран под
+  Linux/arm64/Node 22; дерево принадлежит root, Web писать в него не может и не должен.
+- **PASS:** все проверки блока кодом 0; в манифестах нет `better-sqlite3` (его
+  появление = расхождение с коммитом после Stage 4I/D3, а не допустимая сборка).
+- **FAIL:** node-gyp не получил заголовки (offline) → STOP, решать D5;
+  `npm ci` упал → STOP, разбирать журнал на зафиксированном коммите.
+- **STOP:** любой FAIL сборки → provisioning/юниты/старты запрещены.
+- **Повтор:** `npm ci` повторяется безопасно (переустанавливает `node_modules`);
+  `build:native --force` — штатная пересборка.
+- **Уже изменено:** `node_modules/`, `build/Release/peer_credentials.node`, права дерева.
+
+### Шаг 9. Подготовка env-файлов с корректными владельцами и правами
+
+- **Где:** Raspberry Pi (root).
+- **Предусловия:** шаги 2–5 PASS (UID/GID читаются с устройства: `id -u miroli-web`,
+  `id -g miroli-web`); приложение установлено (шаг 8).
+- **Команды:** Stage 4G §6 шаг 4: `umask 077`, `helper.env` содержит ровно
+  `MIROLI_HELPER_ALLOWED_UIDS=<WEB_UID>` и `MIROLI_HELPER_ALLOWED_GIDS=<WEB_GID>`;
+  `web.env` — ровно `MIROLI_HTTP_HOST=192.168.4.1`, `MIROLI_HTTP_PORT=80`;
+  `chown root:root`, `chmod 0600`; затем канонический аудит Stage 4G §3.4 **часть 1**
+  целиком (строгие наборы имён; значения не выводятся).
+- **Ожидаемо:** оба файла `root:root 0600`; gates, `MIROLI_SETUP_AP_UUID`,
+  `MIROLI_SETUP_AP_ANCHOR_PATH`, mock/dev и provisioning-only переменные **отсутствуют**
+  (не выключены значением, а отсутствуют).
+- **PASS:** аудит §3.4 часть 1 код 0 (`OK: env-file variable audit passed`).
+- **FAIL:** аудит ненулевой/`FAIL:`; лишний UID/GID; режим ≠ `0600`.
+- **STOP:** FAIL → шаг 10 запрещён до исправления и повторного аудита кодом 0.
+- **Повтор:** перезапись обоих файлов тем же содержимым безопасна до первого старта;
+  любое изменение после старта требует полного повторного аудита (§4.4 Stage 4G).
+- **Уже изменено:** два env-файла в `/etc/miroli`.
+
+### Шаг 10. Проверка Setup AP anchor и его соответствия provisioning
+
+- **Где:** Raspberry Pi (root). Мутирующий шаг (provisioning может создать профиль NM и anchor).
+- **Предусловия:** шаги 1–9 PASS; helper и Web **не запущены**; владелец выбрал канал
+  из `<1|6|11>` (D6) с учётом эффективного regulatory domain шага 2; пары
+  «профиль без anchor» / «anchor без профиля» нет (иначе provisioning упадёт fail-closed —
+  это корректно, вручную не «лечить»).
+- **Команды:** Stage 4G §6 шаг 5: `MIROLI_SETUP_AP_CHANNEL=<1|6|11> /usr/bin/node
+  scripts/provision-setup-ap.js`; проверка `stat -c '%U:%G %a %s %n' /etc/miroli/setup-ap-uuid`,
+  `nmcli -t -f NAME,UUID connection show id miroli-setup-ap`, полей
+  `autoconnect|interface-name|mode|channel|ipv4.method|ipv4.addresses`,
+  `iw dev wlan0 info; nmcli device status` (AP не активирована).
+- **Ожидаемо:** профиль `miroli-setup-ap` (`autoconnect=no`, mode `ap`, band `bg`,
+  выбранный канал, `ipv4.method=shared`, `192.168.4.1/24`, `ipv6=ignore`, `wlan0`),
+  anchor `root:root 0600`, UUID anchor == UUID профиля; повторный запуск —
+  `already-provisioned` без изменений. stdout JSON: `outcome/uuid/path/ssid/anchorPath`
+  (PSK не печатается; PSK в этом шаге **не извлекать** — D7, способ получения владельцем
+  фиксируется перед этапом смартфона, шаг 17).
+- **PASS:** пара сверена; AP неактивна; радио не переключилось.
+- **FAIL:** provisioning упал после создания профиля (`profileMayRemain=true` в ответе
+  кода) → STOP и ручная инвентаризация, не повторять запуск вслепую; orphan с любой стороны.
+- **STOP:** FAIL provisioning → шаги 11+ запрещены до разбора пары вручную владельцем.
+- **Повтор:** повторный provisioning идемпотентен (`already-provisioned`); после
+  частичного падения — только после инвентаризации.
+- **Уже изменено:** профиль NM `miroli-setup-ap` (TO_DISK) и/или anchor. Чужие профили не тронуты.
+
+### Шаг 11. Установка systemd units
+
+- **Где:** Raspberry Pi (root).
+- **Предусловия:** шаги 1–10 PASS; код и юниты на устройстве не редактируются.
+- **Команды:** Stage 4G §6 шаг 6 (часть установки, **без** `enable` и без `start`):
+  `install -o root -g root -m 0644` обоих юнитов в `/etc/systemd/system/`,
+  `systemctl daemon-reload`, `systemd-analyze verify` обоих юнитов.
+- **Ожидаемо:** юниты видны systemd; verify чист; сервисы не запущены и не включены
+  (автозапуск на этом шаге не включается — см. шаг 12 и расхождение R-5).
+- **PASS:** verify код 0; `systemctl is-enabled` — не `enabled` (факт зафиксирован).
+- **FAIL:** verify с ошибками; пути не совпадают с шагами 6–9.
+- **STOP:** FAIL verify → шаг 12 запрещён.
+- **Повтор:** `install` того же содержимого + `daemon-reload` безопасны; правки юнитов на устройстве запрещены — только повторная установка из зафиксированного коммита.
+- **Уже изменено:** файлы юнитов в `/etc/systemd/system/`; сервисы не запущены.
+
+### Шаг 12. Проверка конфигурации units без включения автозапуска
+
+- **Где:** Raspberry Pi (root).
+- **Предусловия:** шаг 11 PASS.
+- **Команды:** `systemctl show` обоих юнитов (поля Stage 4G §6 шаг 6: `User,Group,Environment,EnvironmentFiles,Restart,RestartSec,StartLimit*,RestartPreventExitStatus` для Web);
+  канонические аудиты Stage 4G §3.4 **часть 1 и часть 2** целиком (env-файлы и
+  эффективное окружение; ошибки чтения/`systemctl show` — FAIL/exit 1).
+- **Ожидаемо:** effective-имена helper — только `MIROLI_HELPER_SOCKET`, `MIROLI_NM_ADAPTER`
+  (`dbus-next`); web — только `MIROLI_HELPER_SOCKET`; политики `Restart=on-failure`/
+  `RestartSec=5s`/`StartLimitIntervalSec=60s`/`StartLimitBurst=5`, Web —
+  `RestartPreventExitStatus=78`; автозапуск **не включён** (`is-enabled` ≠ `enabled`).
+- **PASS:** оба аудита код 0; `show` соответствует юнитам из репозитория.
+- **FAIL:** любой `FAIL:` аудита; неожиданные `Environment`; `enabled` уже стоит.
+- **STOP:** FAIL → `enable` и старты запрещены. **`enable` — отдельное разрешение**
+  (PF-3, §7): в этом плане оно выполняется не здесь, а только после PASS шагов 13–16
+  как часть шага 18 (отклонение R-5 от Stage 4G требует подтверждения владельца).
+- **Повтор:** безопасно (read-only, кроме уже сделанной установки шага 11).
+- **Уже изменено:** ничего нового (только чтение состояния юнитов).
+
+### Шаг 13. Проверка gates и ожидаемого начального состояния
+
+- **Где:** Raspberry Pi (root).
+- **Предусловия:** шаги 9–12 PASS.
+- **Команды:** повторный аудит Stage 4G §3.4 (части 1+2, код 0 обязателен);
+  `grep -c` по именам gates в env-файлах не выполняется — только канонический блок
+  (значения не выводятся); `systemctl is-active miroli-helper.service miroli-setup-web.service`
+  (оба неактивны); `ss -tlnp | grep ':80 '` пуст; `nmcli device status` (домашнее
+  соединение на месте, AP неактивна); `cat /etc/miroli/setup-ap-uuid` сверяется с
+  UUID профиля (шаг 10) — чтение anchor оператором допустимо, в отчёт значение не копировать.
+- **Ожидаемо:** gates отсутствуют (`MIROLI_LISTENER_GATE`, `MIROLI_SETUP_MODE`,
+  `MIROLI_RADIO_GATE`, `MIROLI_ENABLE_TRY_CONNECT` — ни в env, ни в effective);
+  сервисы остановлены; `:80` свободен.
+- **PASS:** аудиты код 0; gates закрыты отсутствием; начальное состояние совпадает с D1.
+- **FAIL:** любая gate-переменная присутствует; сервис сам поднялся (значит, где-то
+  включён автозапуск); AP активна до шага 17.
+- **STOP:** FAIL → шаги 14–15 запрещены; причина разбирается до повторного шага 13.
+- **Повтор:** безопасно многократно.
+- **Уже изменено:** ничего.
+
+### Шаг 14. Контролируемый запуск Helper и проверка его readiness
+
+- **Где:** Raspberry Pi (root). **Требует отдельного разрешения PF-1** (§7) — первый старт сервиса на устройстве.
+- **Предусловия:** шаги 1–13 PASS; перед стартом повторно: `systemctl is-active NetworkManager dbus.service` оба `active` (диагностика шага 2; helper дополнительно сам ограниченно ждёт NM — D9/Stage 4J), инвентаризация профилей NM без temp-профилей.
+- **Команды:** Stage 4G §6 шаг 7: `systemctl start miroli-helper.service`,
+  `systemctl is-active`, журнал инвокации, watcher-блок A-03/R1 целиком (Stage 4G
+  шаг 7: непустой `InvocationID`, журнал текущей инвокации получен и непуст,
+  `startup reconciliation complete`, последнее событие регистрации —
+  `NetworkManager restart watcher registered`).
+- **Ожидаемо:** `action=normal` (домашняя сеть) или `action=idle` (нет рабочего
+  соединения) при `startup reconciliation complete`; watcher-подтверждение последним
+  событием (ранний `could not watch…` допустим только при последующей успешной
+  регистрации, Stage 4K-F/-R1). Сокет открылся; AP не активирована.
+- **PASS:** reconciliation complete + watcher-блок код 0 + helper `active`.
+- **FAIL:** `startup reconciliation failed closed`, `action=reconciliation-failed`,
+  неожиданные `ap-active/ap-restored/promoted` на первом запуске, последнее событие
+  watcher — отказ или отсутствует. Сокет при fail-closed всё равно открывается — это не PASS.
+- **STOP:** FAIL → `systemctl stop miroli-helper.service`, разбор по журналу
+  (коды `setup_ap_unavailable`/anchor, `wifi_device_not_found`, `setup_ap_ambiguous` и т.п.),
+  исправление причины, повторный старт с шага 13. Ручной перезапуск — запасное действие;
+  при (пере)появлении NM helper сам делает forced re-reconciliation (D10).
+- **Повтор:** штатный `stop`/`start` безопасен; wire-операции пере-reconciliation нет.
+- **Уже изменено:** запущен root-helper; reconciliation прочитала факты NM (при
+  verified temp-профилях могла их удалить/промоутить — поэтому temp-профили запрещены предусловием).
+
+### Шаг 15. Контролируемый запуск Web и проверка ожидаемого поведения
+
+- **Где:** Raspberry Pi (root). **Требует PF-1** (тот же старт-контур, что шаг 14; отдельное подтверждение перед первым стартом Web фиксируется в записи deployment).
+- **Предусловия:** шаги 13–14 PASS; helper жив; gates в `web.env` отсутствуют (D1).
+- **Команды:** Stage 4G §6 шаг 10: `systemctl start miroli-setup-web.service`,
+  `systemctl is-active` (ожидается `failed`/`inactive`, не `active`),
+  `journalctl -u miroli-setup-web.service -n 20`, `ss -tlnp | grep ':80 '` (пусто),
+  `systemctl is-active miroli-helper.service` (по-прежнему `active`).
+- **Ожидаемо:** журнал `miroli-setup-web not started: listener_gate_closed`, exit **78**,
+  `RestartPreventExitStatus=78` не перезапускает в loop; слушателя на `:80` нет.
+- **PASS:** ровно такое завершение с кодом 78 и отсутствием bind (профиль D1).
+- **FAIL:** Web остался `active` и слушает — где-то реально включены
+  `LISTENER_GATE`+`SETUP_MODE` или код не тот: немедленно
+  `systemctl stop miroli-setup-web.service`, аудит env/юнита; другой код ошибки вместо 78 — тоже FAIL.
+- **STOP:** FAIL → шаг 16 запрещён до разбора; gates не открывать «для проверки».
+- **Повтор:** старт при закрытых gates идемпотентно завершается 78; `reset-failed` — только для чистоты состояния юнита.
+- **Уже изменено:** Web-процесс завершён fail-closed; helper продолжает работать.
+
+### Шаг 16. Проверка журналов, startup reconciliation и регистрации NM watcher
+
+- **Где:** Raspberry Pi (root).
+- **Предусловия:** шаги 14–15 PASS.
+- **Команды:** watcher-блок Stage 4G §6 шаг 7/шаг 12 целиком для **текущей** инвокации
+  helper (повторно, код 0 обязателен); `journalctl -u miroli-helper.service` —
+  reconciliation/warning/registered события; Stage 4G §6 шаги 8–9: `ss -xlp`, `stat`
+  каталога/сокета (`root:miroli-helper 0750` / `0660`), позитивная SO_PEERCRED-проба
+  (`runuser -u miroli-web`, только `get-status`) и негативная проба от root
+  (обязана быть отклонена: uid 0 не в allowlist).
+- **Ожидаемо:** журнал инвокации: `startup reconciliation complete`; последнее watcher-
+  событие — `NetworkManager restart watcher registered` (Stage 4N-R1; отсутствие
+  событий или последний отказ — FAIL, отсутствие warning доказательством не является);
+  сокет слушает helper; позитивная проба возвращает статус, согласующийся с шагом 2;
+  негативная закрыта без ответа.
+- **PASS:** watcher-блок код 0 И пробы как ожидалось И helper `active`.
+- **FAIL:** любое условие выше; статус противоречит шагу 2; негативная проба получила статус.
+- **STOP:** FAIL → остановка helper, расследование; шаг 17–18 запрещены.
+- **Повтор:** проверки read-only, повторяемы; пробы `get-status` радио не трогают.
+- **Уже изменено:** ничего нового.
+
+### Шаг 17. Отдельный этап последующего разрешённого тестирования Wi-Fi
+
+- **Где:** Raspberry Pi + телефон владельца (сеть Setup AP). **Каждая подфаза — отдельное разрешение PF-2** (§7); автоматически из PASS шагов 14–16 не следует.
+- **Предусловия:** шаги 1–16 PASS; чек-лист Stage 4G §6 шаг 12 подписан (доступ к
+  shell по D8 определён — независимый канал предпочтителен, не обязателен; риск D8
+  осознаётся; канал D6 выбран; PSK получен владельцем по D7 локально вне репозитория/журнала;
+  понятно, что активация AP разорвёт текущее соединение на единственном `wlan0`).
+- **Фазы (Stage 4G §7, по порядку, не объединять):**
+  A. Ручная активация Setup AP оператором (`nmcli connection up id miroli-setup-ap`;
+  wire-операции активации в helper/Web нет), затем `web.env`: `LISTENER_GATE=1` +
+  `SETUP_MODE=1` (радио-гейт off), рестарт Web после helper; Web при отсутствующем
+  адресе сам ждёт bind повторами — радио/NM-операций при этом не выполняет.
+  B. Подключение смартфона к SSID по PSK (QR — вне репозитория).
+  C. UI/статус/скан (учитывать: scan в AP-режиме берёт кэш NM `GetAccessPoints`).
+  D. Реальная попытка подключения: только после отдельной фиксации — helper
+  `MIROLI_ENABLE_TRY_CONNECT=1` **и** Web `MIROLI_RADIO_GATE=1` (последовательно,
+  helper раньше), один `POST /api/v1/wifi/connect`.
+  E. Проверка восстановления AP после намеренной неудачи; при `recovery_failed` —
+  не retry вслепую, разбор по журналам.
+- **PASS/FAIL:** по критериям Stage 4G §7 для каждой фазы; терминальный исход фазы D
+  наблюдаем (connected либо fail-closed latch).
+- **STOP:** любая неожиданная активность AP/профилей; `recovery_failed`;
+  temp/permanent-профили вне ожидаемых; потеря управления — действия по §4.5.
+- **Повтор:** фазы C — повторяема; D — не повторять при `recovery_failed` без разбора; E — отдельный тест.
+- **Уже изменено:** к фазе D уже изменены env (gates), активирована AP, созданы/удалены
+  temp-профили попыткой — откат здесь только ручной по §5, не автоматический.
+- **Запрещено в шаге 17:** включать оба радио-гейта до фазы D; удалять чужие/неверифицированные профили «для чистоты».
+
+### Шаг 18. Проверка итогового состояния и критериев завершения
+
+- **Где:** Raspberry Pi (root) + сверка с записью deployment на рабочей станции.
+- **Предусловия:** шаги 1–16 PASS (шаг 17 — только если разрешён и выполнен).
+- **Команды:** повторные read-only проверки: `systemctl is-active/is-enabled` обоих юнитов;
+  watcher-блок текущего InvocationID (код 0); аудит Stage 4G §3.4 части 1+2;
+  `stat` `/etc/miroli` (`root:root 0700`), env (`0600`), anchor (`0600`);
+  `nmcli` инвентаризация (чужие профили не тронуты; пара AP сверена); журнал без
+  `failed closed`; сверка SHA установленного дерева с `<EXPECTED_COMMIT_SHA>`.
+- **Ожидаемо (завершение первого deployment без шага 17):** helper `active` после
+  чистой reconciliation с подтверждённым watcher; Web — штатно `failed`/exit 78 при
+  закрытых gates (D1); HTTP/UI — **не** проверены и не обещаны (B1). Автозапуск:
+  `enable` выполняется **только здесь и только по отдельному разрешению PF-3**
+  после PASS шагов 13–16; reboot-проверка D10 (этап H Stage 4G §7) — следующий
+  отдельный этап, не часть первого deployment.
+- **PASS:** все проверки код 0; расхождений с записью deployment нет.
+- **FAIL:** любое расхождение → deployment считается незавершённым; состояние
+  фиксируется как есть, дальнейшие действия — только по §5/решению владельца.
+- **STOP:** FAIL шага 18 запрещает `enable` и шаг 17.
+- **Повтор:** проверки read-only; `enable` после PASS идемпотентен.
+- **Уже изменено:** при выполнении PF-3 — симлинки автозапуска; сервисы при ближайшей
+  загрузке поднимутся сами, Setup AP при этом не активируется (`autoconnect=false`).
+
+---
+
+## 4. Безопасность и восстановление
+
+### 4.1 Права и границы доступа (инварианты, проверяемые шагами 5, 9, 10, 13, 18)
+
+- `/etc/miroli`: `root:root`, ровно `0700`, не symlink. Существующий каталог иного
+  владельца/режима — STOP, код provisioning его не чинит (`assertAnchorDirectory`).
+  Оператор останавливается и проверяет: кто создал каталог, что внутри, совпадает ли
+  со снимком шага 4.
+- Env-файлы `/etc/miroli/helper.env`, `/etc/miroli/web.env`: `root:root 0600`.
+  systemd читает `EnvironmentFile` от root до exec — Web файлы напрямую не читает.
+- Anchor `/etc/miroli/setup-ap-uuid`: `root:root 0600`, regular file, без symlink.
+- Web не получает прямого доступа к секретам и D-Bus NM: только Unix-сокет helper,
+  только `CAP_NET_BIND_SERVICE`, `ProtectSystem=strict` + `ReadOnlyPaths` дерева кода.
+  Любое расширение allowlist UID/GID (шаг 9 шлёт ровно один UID и один GID — `miroli-web`)
+  — изменение границы доверия; останавливаться и пересогласовывать.
+- Helper — отдельный root-процесс (`User=root`, `Group=miroli-helper`): единственный
+  процесс с D-Bus NM. GID helper ≠ 0 не ломает anchor после Stage 4G-R1
+  (`expectedApUuidAnchorOwner`: root-reader ждёт ровно `0:0`) — проверяется шагами
+  10/14/16 на реальном устройстве.
+
+### 4.2 Gates и автозапуск
+
+- Gates остаются закрытыми **отсутствием** переменных до отдельных разрешений:
+  helper `MIROLI_ENABLE_TRY_CONNECT`, web `MIROLI_LISTENER_GATE`/`MIROLI_SETUP_MODE`/
+  `MIROLI_RADIO_GATE`. Присутствие строки при любом значении — FAIL аудита §3.4.
+- Автозапуск Helper/Web (после PF-3/`enable`) не должен и не может активировать
+  Setup AP: профиль создаётся с `autoconnect=false`, reconciliation активируется
+  только setup-триггером, а не boot/(пере)появлением NM. Если после reboot/старта AP
+  активна без шага 17 — это FAIL/STOP, а не «побочный эффект»: остановить сервисы,
+  проверить `autoconnect`, журнал reconciliation, не активировать/деактивировать AP автоматически.
+- Web с закрытыми gates завершается 78 без restart-loop (`RestartPreventExitStatus=78`);
+  «Web не active» при gates-off — ожидаемый PASS шага 15, а не поломка, которую нужно
+  чинить открытием gates.
+
+### 4.3 Запреты на NetworkManager-профили
+
+- Неизвестные/существующие профили NM (домашняя сеть, netplan-профили `netplan-*`,
+  чужие `miroli-*`) не удаляются, не перезаписываются и не переименовываются ни на
+  одном шаге. Provisioning создаёт только свой `miroli-setup-ap`; reconciliation при
+  первом старте может удалить только **verified temp** `miroli-setup-<uuid>` и
+  промоутить активированный temp — поэтому неожиданные temp до шага 14 = STOP (шаг 2).
+- При частичном provisioning-fail (`profileMayRemain=true`) оператор останавливается,
+  инвентаризирует пару вручную; компенсация кода удаляет только свой verified-профиль
+  и свой anchor. Половинчатый ручной откат (только профиль или только anchor) запрещён (§5).
+
+### 4.4 Опасные действия: как останавливаться
+
+| Действие/признак | Немедленная остановка оператора |
+|---|---|
+| `STOP:` guard-блока (шаг 5), FAIL аудита env (§3.4), FAIL verify (шаг 11) | Не продолжать; зафиксировать вывод; состояние не «чинить» `chmod`/правкой на устройстве |
+| Provisioning упал, orphan профиля/anchor (шаг 10) | Не повторять provisioning; инвентаризация NM + anchor; решение владельца о ручном разборе пары |
+| Helper fail-closed / watcher не подтверждён (шаги 14/16) | `systemctl stop` helper; разбор журнала остановленного юнита; gates не открывать |
+| Web `active` при gates-off (шаг 15) | Немедленно `systemctl stop` Web; аудит env/effective; поиск источника gates |
+| AP активировалась сама / чужие профили изменились | Остановить helper; зафиксировать `nmcli` факты; не удалять/не активировать вручную до решения владельца |
+| `recovery_failed` (шаг 17 фаза E) | Не повторять connect; разбор по журналам NM/helper; восстановление — только ручное осознанное |
+
+### 4.5 Потеря доступа (D8)
+
+Независимый канал по D8 необязателен, и принятый риск потери удалённого доступа при
+неудачном восстановлении AP зафиксирован владельцем. Тем не менее при наличии
+Ethernet/консоли план требует предпочтителен именно он для шагов 14, 17. При потере
+управления: не выполнять вслепую радио-/NM-операций; восстановление управления —
+физический доступ к устройству (принятие риска D8, не авария процедуры).
+
+---
+
+## 5. Rollback
+
+Принципы: обратный порядок шагов; без выхода за пределы уже сделанных изменений;
+**никакой автоматический rollback не удаляет/не меняет существующие Wi-Fi-профили NM
+без отдельного подтверждения владельца**; половинчатых откатов связанных пар
+(профиль+anchor, env+юниты) не оставлять.
+
+### 5.1 Можно безопасно отменить автоматически (оператор по процедуре)
+
+- Шаги 1–4 (read-only): отмены нет.
+- Шаг 5: созданные этим deployment пустые каталоги — `rmdir` (только если пусты и
+  созданы этим шагом; существовавшие до deployment не трогать).
+- Шаг 6–8: дерево `/opt/miroli/device-setup-service` целиком (сервисы ещё не запускались,
+  профилей NM не создано).
+- Шаг 9: оба env-файла (сервисы ещё не стартовали).
+- Шаг 11: юниты — `systemctl disable` (если PF-3 был выполнен) + удаление файлов юнитов +
+  `daemon-reload` (Stage 4G §6 шаг 6 откат).
+- Шаги 14–16 (до шага 17): `systemctl stop` Web (если активен), `systemctl stop` helper;
+  штатная остановка удаляет сокет, `/run/miroli` убирает systemd. Затем при полном
+  отказе — обратный порядок по шагам 11→10→9→8→5: сначала юниты, затем env, затем пара
+  профиль+anchor целиком, затем приложение, затем пользователи (только созданные этим
+  deployment и только по снимку «до» шага 3 — A-12: предсуществовавших не удалять).
+
+### 5.2 Требуют ручного восстановления / решения владельца
+
+- Пара Setup AP (профиль + anchor): удаляется **только целиком** и только по
+  сверенному UUID (`nmcli connection delete uuid <from-anchor>` + anchor тем же UUID),
+  до любых активаций. После активаций/попыток подключения — §5.3.
+- Пользователь `miroli-web`/группа `miroli-helper`: `userdel`/`groupdel` — только если
+  снимок «до» показывает отсутствие и созданы этим deployment; иначе не трогать.
+- Любое состояние после FAIL шага 10/14 («profileMayRemain», fail-closed латч,
+  verified temp удалён reconciliation): разбирается по фактам NM вручную, автоматика не «откатывает».
+- Env-правки после старта (шаг 17): возврат gates в absent + полный аудит §3.4 + рестарты — ручная процедура с фиксацией.
+
+### 5.3 Нельзя откатывать автоматически
+
+- Существующие Wi-Fi-профили NM, включая домашнюю сеть и netplan-профили: никогда без
+  отдельного подтверждения; план их не создаёт и не удаляет.
+- Результат фазы D шага 17 (temp/permanent-профили попытки, активированная AP):
+  автоматический откат может нарушить рабочее состояние; только ручной разбор по журналам NM/helper.
+- Изменения, внесённые самим NetworkManager (например, выбор соединения после reboot):
+  план не отменяет; фиксируются фактом шага 18.
+- Автоматический rollback в виде скрипта/рестарта «как было»: запрещён — systemd сам
+  перезапустит только сервисы по политике юнитов; профили и env автоматика не трогает.
+
+### 5.4 Что сохранить до начала развёртывания
+
+Минимум в записи deployment **до шага 1**: `<EXPECTED_COMMIT_SHA>`; снимок «до»
+шагов 2–4 (инвентаризация NM-профилей с UUID/типами, пользователи/группы, каталоги и
+их режимы, единицы `is-enabled`, факт занятности `:80`); способ доступа к shell (D8);
+выбранный канал `<1|6|11>` и эффективный regulatory domain (D6); факт отсутствия
+temp/permanent-профилей. PSK в запись не копируется (D7 — хранится вне репозитория и
+журналов); UUID anchor в отчёты не выводится сверх служебной сверки на устройстве.
+
+---
+
+## 6. Итог аудита Stage 4O
+
+### 6.1 Проверенные файлы
+
+- `docs/deployment/stage4g-deployment-readiness.md` (§0–§9, §3.4, шаги §6–§7 целиком),
+  `docs/deployment/stage4h-owner-decisions.md` (D1–D10 + дополнение Stage 4K/4K-R1/R2/
+  4K-F/4K-F-R1/4N-R1).
+- `systemd/miroli-helper.service`, `systemd/miroli-setup-web.service`, `systemd/README.md`.
+- `package.json`, `scripts/build-native.js`, `scripts/provision-setup-ap.js` (через Stage 4G §3.3 и код provisioning).
+- `helper/service/helper-entry.js`, `helper/provisioning/setup-ap-provisioning.js`,
+  `helper/network/network-manager-dbus-adapter.js` (маркеры watcher Stage 4N-R1),
+  `helper/network/setup-ap.js` (anchor-reader/B9 — через Stage 4G §4.1 и поиск по коду).
+- `src/server/production-main.js` (дефолты и gates), `test/unit/systemd-units.test.js`,
+  `test/unit/setup-ap.test.js`, `test/unit/production-main.test.js`,
+  `test/unit/network-manager-dbus-adapter.test.js` (наличие 4K-F/4K-F-R1/4N-R1 проверок).
+- Git: `HEAD`, ветка, чистота дерева, история коммитов 4K/4K-R1/R2/4K-F/4K-F-R1/4N-R1 (`b7bdc54`, `c7c748a`, `b1f330a`, `19a096b`, `8de00c0`, `ad8bc96`) и сопутствующих `5b7e025` (D3), `ef03f1b`/`f9a7881` (Stage 4G/§3.4).
+
+### 6.2 Неподтверждённые предположения
+
+- Состояние конкретного Raspberry Pi (ОС, Node в `/usr/bin/node`, NM, `wlan0`,
+  regulatory, профили, порты) — не проверялось (SSH запрещён) и не предполагается;
+  каждый факт подтверждается шагами 1–4 на устройстве.
+- Соответствие коммита `ad8bc96` ярлыку «Stage 4N-R1» установлено по содержанию кода,
+  тестам и правкам документации в том же коммите, а не по subject коммита (R-1).
+  `<EXPECTED_COMMIT_SHA>` для deployment владелец фиксирует отдельно.
+- Эффективный regulatory domain и доступность канала на физическом PHY — только шаг 2/D6 на устройстве.
+- Доступность сети/кэша для node-gyp и тулчейн на Pi — только шаги 2/8/D5; offline-сценарий планом не решён.
+- Снимок Stage 1 (Debian 13 arm64, Node `v22.24.0`, NM `1.52.1`) — исторический, перепроверяется шагом 2.
+
+### 6.3 Известные риски
+
+- B1/D1: UI на первом запуске недоступен по дизайну (gates-off, exit 78); ошибка
+  интерпретации как «Web сломан» ведёт к запрещённому включению gates.
+- Env-override `MIROLI_SETUP_AP_UUID` в коде сохраняется (D2): любой с правом править
+  `helper.env` может вернуть обход anchor; защита — только аудит §3.4 и права `0600`.
+- Reconciliation первого старта удаляет verified temp-профили: неожиданный temp до
+  шага 14 — риск потери чужого (на вид) профиля; митигация — инвентаризация шагов 2/14.
+- Wire-операции пере-reconciliation и активации AP нет: восстановление после
+  fail-closed — только (пере)появление NM (D10-автоматика) или ручной перезапуск helper.
+- Исчерпание ограниченных retry/watcher-регистрации: fail-closed с диагностикой; deployment PASS запрещён (шаги 14/16).
+- Сканирование в AP-режиме — кэш NM: устаревший список сетей на телефоне не равен поломке helper.
+- Потеря удалённого доступа без независимого канала — принятый риск D8; при неудачном
+  восстановлении AP может потребоваться физический доступ.
+- Энтропия SSID-суффикса provisioning — 4 hex символа: приемлемо для одного тестового
+  Pi решением владельца; для серийного применения нужно отдельное решение.
+
+### 6.4 Действия, требующие отдельного разрешения
+
+| ID | Действие | Когда |
+|---|---|---|
+| PF-1 | Первый контролируемый старт helper (шаг 14) и первый старт Web (шаг 15) на устройстве | После PASS шагов 1–13, запись в deployment |
+| PF-2 | Любая радиооперация: ручная активация Setup AP и gates (фаза A), подключение смартфона (B), реальный `try-connect` с `MIROLI_ENABLE_TRY_CONNECT=1` + `MIROLI_RADIO_GATE=1` (D) | Шаг 17, каждая фаза по Stage 4G §7 |
+| PF-3 | `systemctl enable` обоих юнитов (автозапуск) и последующий reboot-тест (этап H) | Шаг 18 после PASS; reboot — отдельный этап |
+| PF-4 | Любое удаление/изменение существующих NM-профилей вне пары `miroli-setup-ap`+anchor, созданной шагом 10; откат пары после активаций | §5.2–5.3, только вручную |
+| PF-5 | Исправление уже существующего некорректного `/etc/miroli`/env, orphan-разбор provisioning, выбор канала при расхождении regulatory | Шаги 2, 4, 5, 10 — STOP до решения владельца |
+
+Разрешение на шаги 1–13 (установка без стартов) и PF-1/PF-2/PF-3 не взаимозаменяемы.
+
+### 6.5 Итоговый статус
+
+**READY FOR OWNER REVIEW** — план готов к ревью владельца. Документ не разрешает
+deployment: до отдельного решения владельца (включая подтверждение R-5 и фиксацию
+`<EXPECTED_COMMIT_SHA>`) шаги 1–18 не выполняются, на Raspberry Pi ничего не
+устанавливается и не запускается.
