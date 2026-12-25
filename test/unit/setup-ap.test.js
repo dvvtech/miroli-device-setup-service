@@ -1447,3 +1447,166 @@ test("D9-R1: permanent AP-lookup error (AccessDenied) fails closed without retri
   assertConnectBlocked(adapter);
   assert.equal((await adapter.getStatus()).connectOutcome, "recovery_failed");
 });
+
+// --- D10: recovery after NetworkManager (re)appearance -----------------------
+
+/**
+ * FakeClient upgraded with the watch/close surface of NmDbusClient:
+ * `available` gates the readiness probe, `close()` simulates dropping
+ * the bus + cached proxies (and bumps a generation counter so tests can
+ * prove no pre-close read happens after recovery), and the captured
+ * watch callback simulates a NameOwnerChanged for NM.
+ */
+function watchableClient() {
+  const client = new FakeClient();
+  const state = {
+    available: false,
+    closeCalls: 0,
+    generation: 0,
+    watchCallback: null,
+    deviceGenerations: [],
+    lists: 0,
+  };
+  client.getVersion = async () => {
+    if (!state.available) throw nmUnavailable();
+    return "1.52";
+  };
+  const realDevices = client.getDevices.bind(client);
+  client.getDevices = async () => {
+    state.deviceGenerations.push(state.generation);
+    return realDevices();
+  };
+  const realList = client.listProfilePaths.bind(client);
+  client.listProfilePaths = async () => { state.lists += 1; return realList(); };
+  client.watchNmRestarts = (callback) => {
+    state.watchCallback = callback;
+    return () => { if (state.watchCallback === callback) state.watchCallback = null; };
+  };
+  client.close = () => { state.closeCalls += 1; state.generation += 1; };
+  return { client, state };
+}
+
+function d10Adapter(client) {
+  const clock = fakeClock();
+  return startupAdapter(client, {
+    startupOptions: {
+      sleep: clock.sleep, now: clock.nowFn,
+      readinessTimeoutMs: 300, readinessPollIntervalMs: 100, probeTimeoutMs: 50,
+    },
+  });
+}
+
+test("D10-1: NM appears after the initial readiness deadline — fresh client, forced re-reconciliation clears the block", async () => {
+  const { client, state } = watchableClient();
+  const adapter = d10Adapter(client);
+  adapter.startNmRestartWatch();
+  const first = await adapter.reconcileStartupOnce();
+  assert.equal(first.action, "reconciliation-failed");
+  assert.equal(first.attempts, 0, "initial deadline expired without NM");
+  assertConnectBlocked(adapter);
+
+  state.available = true;
+  const recovered = await adapter.onNetworkManagerReappeared();
+  assert.equal(recovered.action, "idle");
+  assert.equal(state.closeCalls, 1, "stale bus/proxies dropped exactly once");
+  assert.ok(state.watchCallback, "watch re-subscribed on the fresh bus");
+  assert.ok(!client.profiles.has("/Settings/90"), "verified temp deleted by the recovery reconciliation");
+  assert.ok(client.profiles.has("/Settings/91"), "foreign lookalike still kept");
+  assert.equal(client.mutations().filter((c) => c.m === "activate").length, 0, "NM appearance alone never activates the Setup AP");
+  assert.equal((await adapter.getStatus()).connectOutcome, null);
+  assert.deepEqual(adapter.tryConnect({ ssid: "HomeNet", password: "secret-home-pw" }), { accepted: true });
+  await adapter.waitForCurrentAttempt().catch(() => {});
+});
+
+test("D10-2: NM restarted mid-run — watch callback recovers and no pre-restart proxy generation is read afterwards", async () => {
+  const { client, state } = watchableClient();
+  state.available = true;
+  const adapter = d10Adapter(client);
+  adapter.startNmRestartWatch();
+  assert.equal((await adapter.reconcileStartupOnce()).action, "idle");
+  const readsBefore = state.deviceGenerations.length;
+  assert.ok(state.deviceGenerations.every((g) => g === 0));
+
+  const listsBefore = state.lists;
+  state.watchCallback(); // simulated NameOwnerChanged for NM
+  for (let i = 0; i < 100 && state.lists === listsBefore; i += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 1));
+  }
+  // Let the recovery run settle without triggering another one.
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(state.closeCalls, 1, "watch callback triggered exactly one recovery");
+  assert.ok(state.lists > listsBefore, "forced reconciliation ran to completion");
+  assert.ok(state.deviceGenerations.slice(readsBefore).every((g) => g === 1),
+    "every device read after recovery uses the fresh client generation");
+  assert.equal(client.mutations().filter((c) => c.m === "activate").length, 0, "NM restart alone never activates the Setup AP");
+});
+
+test("D10-3: repeated (re)appearance signals coalesce — recovery and reconciliation never run in parallel", async () => {
+  const { client, state } = watchableClient();
+  state.available = true;
+  const adapter = d10Adapter(client);
+  adapter.startNmRestartWatch();
+  await adapter.reconcileStartupOnce();
+  const readsBefore = state.deviceGenerations.length;
+
+  const [a, b] = await Promise.all([
+    adapter.onNetworkManagerReappeared(),
+    adapter.onNetworkManagerReappeared(),
+  ]);
+  assert.equal(a, b, "concurrent callers share the single recovery run");
+  assert.equal(state.closeCalls, 1, "client reset exactly once");
+  assert.equal(state.deviceGenerations.length - readsBefore, 1,
+    "exactly one forced reconciliation attempt (one strict device read per attempt)");
+});
+
+test("D10-4: NM stays unavailable after reappearance — bounded wait, fail-closed latch preserved", async () => {
+  const { client, state } = watchableClient();
+  const adapter = d10Adapter(client);
+  adapter.startNmRestartWatch();
+  assert.equal((await adapter.reconcileStartupOnce()).action, "reconciliation-failed");
+
+  const recovered = await adapter.onNetworkManagerReappeared();
+  assert.equal(recovered.action, "reconciliation-failed");
+  assert.equal(recovered.attempts, 0, "readiness deadline again bounded: no reconciliation attempted");
+  assert.equal(state.closeCalls, 1);
+  assert.ok(state.watchCallback, "watch still armed for the next appearance");
+  assert.equal(client.mutations().length, 0, "no deletion/activation without NM facts");
+  assert.ok(client.profiles.has("/Settings/90"), "temp left untouched, not deleted blindly");
+  assert.equal(client.mutations().filter((c) => c.m === "activate").length, 0);
+  assertConnectBlocked(adapter);
+  assert.equal((await adapter.getStatus()).connectOutcome, "recovery_failed");
+});
+
+test("D10-5: NM restart with a working home STA is normal operation — AP not activated, retryable", async () => {
+  const { client, state } = watchableClient();
+  state.available = true;
+  client.presetActive({ connection: "/Settings/1", uuid: HOME_UUID, id: "netplan-home" });
+  const adapter = d10Adapter(client);
+  adapter.startNmRestartWatch();
+  assert.equal((await adapter.reconcileStartupOnce()).action, "normal");
+
+  const recovered = await adapter.onNetworkManagerReappeared();
+  assert.equal(recovered.action, "normal");
+  assert.equal(recovered.permanentActive, false);
+  assert.equal(client.mutations().filter((c) => c.m === "activate").length, 0, "Setup AP never activated by an NM restart");
+  assert.equal((await adapter.getStatus()).connectOutcome, null);
+});
+
+test("D10-6: adapter close() unsubscribes the watch, closes the client, and stops further recovery", async () => {
+  const { client, state } = watchableClient();
+  state.available = true;
+  const adapter = d10Adapter(client);
+  const stop = adapter.startNmRestartWatch();
+  await adapter.reconcileStartupOnce();
+  const listsBefore = state.lists;
+
+  adapter.close();
+  assert.equal(state.watchCallback, null, "watch unsubscribed on close");
+  assert.equal(state.closeCalls, 1, "D-Bus client closed on shutdown");
+  adapter.close();
+  assert.equal(state.closeCalls, 2, "close is safe to call again (client close is idempotent)");
+
+  assert.deepEqual(await adapter.onNetworkManagerReappeared(), { action: "closed" });
+  assert.equal(state.lists, listsBefore, "no reconciliation after close");
+  stop(); // the entry-point unsubscribe stays safe after adapter close
+});

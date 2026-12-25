@@ -41,6 +41,15 @@ const adapter = adapterMode === "dbus-next"
       Number(process.env.MIROLI_MOCK_CONNECT_DELAY_MS ?? 0),
     );
 const service = new HelperService({ adapter, logger: console });
+// D10: watch for NetworkManager (re)appearance BEFORE the first
+// reconciliation, so an NM that only comes up after the bounded startup
+// readiness deadline (or one restarted later) triggers a fresh client
+// and a forced, still-bounded re-reconciliation instead of leaving this
+// process startup-blocked forever. The watch never activates the AP.
+let stopNmWatch = () => {};
+if (adapterMode === "dbus-next") {
+  stopNmWatch = adapter.startNmRestartWatch();
+}
 // F3: reconcile with NetworkManager BEFORE listen() — no request (and no
 // connect) can reach the Helper before this completes. reconcileStartupOnce
 // never throws; on failure it latches retryBlocked in the adapter.
@@ -51,7 +60,12 @@ if (adapterMode === "dbus-next") {
   }
 }
 const server = await new UnixSocketServer({ path: socketPath, service, allowedUids, allowedGids }).listen();
-const shutdown = async () => { await server.close(); process.exit(0); };
+const shutdown = async () => {
+  stopNmWatch();
+  await server.close();
+  if (typeof adapter.close === "function") adapter.close();
+  process.exit(0);
+};
 process.once("SIGINT", shutdown);
 process.once("SIGTERM", shutdown);
 

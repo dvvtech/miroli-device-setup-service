@@ -1,7 +1,10 @@
 [Unit]
 Description=Miroli privileged NetworkManager helper (Unix socket)
-After=network.target dbus.service
+After=network.target dbus.service NetworkManager.service
+Wants=NetworkManager.service
 Requires=dbus.service
+StartLimitIntervalSec=60s
+StartLimitBurst=5
 
 [Service]
 Type=simple
@@ -18,6 +21,13 @@ RuntimeDirectory=miroli
 RuntimeDirectoryMode=0750
 UMask=0007
 # The helper only creates/serves its Unix socket; it never activates the
-# Setup AP itself. No [Install] section: this unit is never enabled.
-Restart=no
+# Setup AP itself. Starting the service does not activate the Setup AP:
+# the AP profile stays autoconnect=false and startup reconciliation only
+# restores the AP after an explicit setup trigger, never on boot/various
+# NetworkManager (re)appearance alone.
+Restart=on-failure
+RestartSec=5s
 TimeoutStopSec=10
+
+[Install]
+WantedBy=multi-user.target

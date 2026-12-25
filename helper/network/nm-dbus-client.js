@@ -142,7 +142,12 @@ export class NmDbusClient {
    * safe to call more than once, and a no-op if no bus was ever created.
    * One-off CLI entry points must call this (in a finally) — a live bus
    * keeps the event loop alive, so the process would otherwise never exit.
-   * Long-lived runtime clients simply don't call it.
+   * The long-lived helper runtime also calls it when NetworkManager
+   * (re)appears (D10 recovery): the next operation lazily opens a fresh
+   * bus and re-creates proxies, so no stale proxy of the previous
+   * NetworkManager incarnation is ever used again. Any watchNmRestarts
+   * subscription lived on the old bus and must be re-established by the
+   * caller after close().
    */
   close() {
     const bus = this.#bus;

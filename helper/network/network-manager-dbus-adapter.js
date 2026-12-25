@@ -195,6 +195,11 @@ export class NetworkManagerDbusAdapter {
   // running reconciliation in parallel.
   #startupReconciliation = null;
   #startupOptions;
+  // D10: NetworkManager (re)appearance watch (client.watchNmRestarts) and
+  // the single in-flight recovery run triggered by it, or null.
+  #nmWatchUnsubscribe = null;
+  #nmRecovery = null;
+  #adapterClosed = false;
 
   constructor({
     client = new NmDbusClient(), interfaceName = "wlan0", enableTryConnect = false,
@@ -463,7 +468,7 @@ export class NetworkManagerDbusAdapter {
    * exactly as above; the entry point still opens the socket afterwards so
    * read-only status remains available while connect stays blocked.
    */
-  async reconcileStartupOnce() {
+  async reconcileStartupOnce({ force = false } = {}) {
     // Stage 4J (D9): concurrent callers share the single in-flight startup
     // reconciliation (readiness wait + bounded retries) — reconciliation
     // never runs in parallel with itself.
@@ -473,8 +478,24 @@ export class NetworkManagerDbusAdapter {
     // attempt's recovery_failed) is never cleared or overwritten by startup
     // reconciliation. Only a *startup* failure (#startupBlocked, #retryBlocked
     // untouched) may be retried by an explicit later call.
-    if ((this.#startupReconciled && !this.#startupBlocked) || this.#retryBlocked) {
+    if (this.#retryBlocked) {
       return { action: "already-reconciled" };
+    }
+    if (!force && this.#startupReconciled && !this.#startupBlocked) {
+      return { action: "already-reconciled" };
+    }
+    if (force) {
+      // D10: NetworkManager (re)appeared, so previously confirmed facts
+      // are stale. Re-verify from scratch: block connect again until the
+      // forced run confirms a safe state. Never while a connect attempt
+      // or its AP recovery is running — those own the client right now;
+      // and #retryBlocked above is still never touched.
+      if (this.#currentAttempt || this.#currentRecovery) {
+        this.#logger?.warn?.("startup reconciliation deferred: a connection attempt or AP recovery is in progress");
+        return { action: "reconciliation-deferred" };
+      }
+      this.#startupReconciled = false;
+      this.#startupBlocked = true;
     }
     const run = this.#runStartupReconciliation();
     this.#startupReconciliation = run;
@@ -483,6 +504,96 @@ export class NetworkManagerDbusAdapter {
     } finally {
       if (this.#startupReconciliation === run) this.#startupReconciliation = null;
     }
+  }
+
+  /**
+   * D10: subscribe to NetworkManager (re)appearance on the D-Bus name
+   * owner change (client.watchNmRestarts). Returns an unsubscribe
+   * function. A client without the watch, or a bus that cannot be
+   * created yet, degrades to a no-op with a warning — the entry point
+   * must never crash just because the watch could not be installed;
+   * startup stays fail-closed exactly as before.
+   */
+  startNmRestartWatch() {
+    if (this.#nmWatchUnsubscribe) return () => this.stopNmRestartWatch();
+    if (typeof this.#client.watchNmRestarts !== "function") return () => {};
+    try {
+      this.#nmWatchUnsubscribe = this.#client.watchNmRestarts(() => {
+        void this.onNetworkManagerReappeared().catch((error) => {
+          this.#logger?.warn?.("NetworkManager recovery handling failed", { code: error?.code });
+        });
+      });
+    } catch (error) {
+      this.#logger?.warn?.("could not watch for NetworkManager restarts; recovery stays manual until restart",
+        { code: error?.code ?? error?.name });
+      this.#nmWatchUnsubscribe = null;
+      return () => {};
+    }
+    return () => this.stopNmRestartWatch();
+  }
+
+  stopNmRestartWatch() {
+    const unsubscribe = this.#nmWatchUnsubscribe;
+    this.#nmWatchUnsubscribe = null;
+    try { unsubscribe?.(); } catch { /* already gone underneath us */ }
+  }
+
+  /**
+   * D10 recovery entry point, invoked when the NetworkManager D-Bus
+   * name gets an owner again: after the initial readiness deadline
+   * expired with NM absent, and after an NM restart during runtime.
+   * Concurrent invocations coalesce onto the single in-flight run, so
+   * reconciliation never runs in parallel with itself. Never throws.
+   */
+  async onNetworkManagerReappeared() {
+    if (this.#adapterClosed) return { action: "closed" };
+    if (this.#nmRecovery) return this.#nmRecovery;
+    const run = this.#runNmRecovery();
+    this.#nmRecovery = run;
+    try {
+      return await run;
+    } finally {
+      if (this.#nmRecovery === run) this.#nmRecovery = null;
+    }
+  }
+
+  async #runNmRecovery() {
+    // Serialize behind any reconciliation already running (e.g. the
+    // initial startup run whose readiness wait just saw NM appear):
+    // the forced run below then re-reads facts on the fresh client.
+    if (this.#startupReconciliation) {
+      try { await this.#startupReconciliation; } catch { /* never throws by contract */ }
+    }
+    if (this.#adapterClosed) return { action: "closed" };
+    // Drop the old bus connection and every cached proxy: they belong
+    // to the previous NetworkManager incarnation and must not be used
+    // again. The next client operation lazily opens a fresh bus.
+    // The watch subscription lived on the old bus, so re-subscribe.
+    try {
+      this.stopNmRestartWatch();
+      this.#client.close?.();
+    } catch (error) {
+      this.#logger?.warn?.("could not reset the NetworkManager D-Bus client before recovery", { code: error?.code });
+    }
+    if (!this.#adapterClosed) this.startNmRestartWatch();
+    // Bounded readiness wait + bounded retries + fail-closed latch are
+    // all inside reconcileStartupOnce (D9); a forced run cannot
+    // activate the Setup AP by itself — reconcileStartup only restores
+    // the AP after an explicit setup trigger, which a boot/NM-restart
+    // re-check never sets.
+    const result = await this.reconcileStartupOnce({ force: true });
+    if (result.action === "reconciliation-failed") {
+      this.#logger?.warn?.("startup reconciliation after NetworkManager recovery failed closed; connect stays blocked until a clean re-check",
+        { code: result.errorCode ?? null, attempts: result.attempts ?? null });
+    }
+    return result;
+  }
+
+  /** D10 shutdown: drop the watch subscription and close the D-Bus client. Idempotent. */
+  close() {
+    this.#adapterClosed = true;
+    this.stopNmRestartWatch();
+    try { this.#client.close?.(); } catch { /* already broken underneath us */ }
   }
 
   #failStartupClosed(error, attempts = 1) {

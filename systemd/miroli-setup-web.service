@@ -2,6 +2,8 @@
 Description=Miroli Setup web/API (unprivileged, via helper socket)
 After=miroli-helper.service
 Wants=miroli-helper.service
+StartLimitIntervalSec=60s
+StartLimitBurst=5
 
 [Service]
 Type=simple
@@ -19,7 +21,15 @@ ProtectSystem=strict
 ReadOnlyPaths=/opt/miroli/device-setup-service
 # Production-main defaults: host 192.168.4.1 (never 0.0.0.0), port 80,
 # listener/setup/radio gates off unless the env file sets them to "1".
-# The listener cannot bind before 192.168.4.1 exists (Setup AP inactive).
-# No [Install] section: this unit is never enabled in Stage 1.
-Restart=no
+# With both listener gates open but no 192.168.4.1 address yet (Setup AP
+# not activated), the process waits and retries the bind with a capped
+# backoff instead of exiting; it never activates the AP itself. With any
+# gate closed it exits with status 78 (listener_gate_closed), which
+# RestartPreventExitStatus keeps from being restarted into a boot loop.
+Restart=on-failure
+RestartPreventExitStatus=78
+RestartSec=5s
 TimeoutStopSec=10
+
+[Install]
+WantedBy=multi-user.target

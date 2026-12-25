@@ -7,6 +7,87 @@ import { createSetupServer } from "./api-server.js";
 const DEFAULT_HOST = "192.168.4.1";
 const FORBIDDEN_HOSTS = new Set(["0.0.0.0", "::", "[::]", "localhost"]);
 
+// D10: with any listener gate closed the Web process exits with this
+// status (the systemd unit lists it in RestartPreventExitStatus, so a
+// gates-off boot stays a clean, visible failure instead of a restart
+// loop). This is the same fail-closed outcome the first-launch check
+// (D1) expects, only with a dedicated exit code.
+export const LISTENER_GATE_EXIT_CODE = 78;
+
+// D10 deferred bind: when both gates are open but the AP address does
+// not exist yet, retry the bind with a capped exponential backoff
+// (1s, 2s, 4s, then 5s) instead of exiting. The wait performs no radio
+// or NetworkManager operations — it only re-attempts the local bind, so
+// it can never activate the Setup AP by itself. The total wait is
+// deliberately unbounded (the operator may activate the AP much later);
+// every other bind error still propagates immediately.
+export const DEFAULT_BIND_WAIT_INITIAL_DELAY_MS = 1_000;
+export const DEFAULT_BIND_WAIT_MAX_DELAY_MS = 5_000;
+
+function bindWaitAbortedError() {
+  const error = new Error("Startup bind wait aborted by shutdown");
+  error.code = "startup_aborted";
+  return error;
+}
+
+function positiveDelay(value, fallback) {
+  return Number.isFinite(value) && value > 0 ? value : fallback;
+}
+
+/**
+ * Run `attemptBind` until it succeeds. Only a missing bind address
+ * (EADDRNOTAVAIL — the AP address is not on any interface yet) is
+ * retried, with delays doubling from initialDelayMs up to maxDelayMs.
+ * ListenerGateError and every other error propagate immediately.
+ * Aborting `signal` (shutdown) rejects promptly with code
+ * "startup_aborted" and performs no further attempt.
+ */
+export async function startWithDeferredBind(attemptBind, {
+  initialDelayMs = DEFAULT_BIND_WAIT_INITIAL_DELAY_MS,
+  maxDelayMs = DEFAULT_BIND_WAIT_MAX_DELAY_MS,
+  sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+  signal = null,
+  onRetry = null,
+} = {}) {
+  let delayMs = positiveDelay(initialDelayMs, DEFAULT_BIND_WAIT_INITIAL_DELAY_MS);
+  const capMs = Math.max(delayMs, positiveDelay(maxDelayMs, DEFAULT_BIND_WAIT_MAX_DELAY_MS));
+  for (;;) {
+    if (signal?.aborted) throw bindWaitAbortedError();
+    try {
+      return await attemptBind();
+    } catch (error) {
+      if (error?.code !== "EADDRNOTAVAIL") throw error;
+      onRetry?.(error, delayMs);
+      await waitForRetryDelay(sleep, delayMs, signal);
+      delayMs = Math.min(delayMs * 2, capMs);
+    }
+  }
+}
+
+async function waitForRetryDelay(sleep, delayMs, signal) {
+  if (signal?.aborted) throw bindWaitAbortedError();
+  if (!signal) {
+    await sleep(delayMs);
+    return;
+  }
+  let onAbort;
+  const aborted = new Promise((resolve, reject) => {
+    onAbort = () => reject(bindWaitAbortedError());
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+  const sleeping = Promise.resolve().then(() => sleep(delayMs));
+  sleeping.catch(() => {}); // a lost race must not surface as unhandled
+  try {
+    await Promise.race([sleeping, aborted]);
+  } catch (error) {
+    if (signal.aborted) throw bindWaitAbortedError();
+    throw error;
+  } finally {
+    signal.removeEventListener("abort", onAbort);
+  }
+  if (signal.aborted) throw bindWaitAbortedError();
+}
+
 // Production config is fail-closed: every gate defaults to off and the
 // listener host must be the specific AP address (never a wildcard, never
 // loopback). The loopback test host exists only as an explicit factory
@@ -65,6 +146,9 @@ export function createProductionServer({
   radioGate = false,
   loopbackTestHost = null,
   logger = null,
+  // D10 deferred bind; `false` restores the single-attempt behaviour.
+  // Partial overrides: { initialDelayMs, maxDelayMs, sleep }.
+  bindWait = undefined,
 } = {}) {
   if (!socketPath) throw configError("MIROLI_HELPER_SOCKET is required for production mode");
   assertProductionHost(host);
@@ -85,7 +169,16 @@ export function createProductionServer({
     logger,
   });
 
+  const bindWaitOptions = bindWait === false ? null : {
+    initialDelayMs: positiveDelay(bindWait?.initialDelayMs, DEFAULT_BIND_WAIT_INITIAL_DELAY_MS),
+    maxDelayMs: positiveDelay(bindWait?.maxDelayMs, DEFAULT_BIND_WAIT_MAX_DELAY_MS),
+    sleep: typeof bindWait?.sleep === "function"
+      ? bindWait.sleep
+      : (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+  };
+
   let stopped = false;
+  let bindAbortController = null;
   return {
     adapter,
     server,
@@ -93,13 +186,32 @@ export function createProductionServer({
     get listening() { return server.listening; },
     async start() {
       // ListenerBindingPolicy (inside createSetupServer) refuses to bind
-      // unless both the listener gate and setup mode are on; on the real
-      // AP address a bind before the AP exists also fails closed.
-      return server.startListener();
+      // unless both the listener gate and setup mode are on
+      // (ListenerGateError, propagated immediately — never deferred).
+      // With both gates open, a still-missing AP address (EADDRNOTAVAIL)
+      // is retried with a capped backoff until shutdown aborts the wait
+      // or the address appears; no other error is masked or deferred.
+      if (!bindWaitOptions) return server.startListener();
+      bindAbortController = new AbortController();
+      const { signal } = bindAbortController;
+      try {
+        return await startWithDeferredBind(() => server.startListener(), {
+          ...bindWaitOptions,
+          signal,
+          onRetry: (error, delayMs) => {
+            logger?.warn?.("web bind address not available yet; waiting to retry (no radio operation)", { code: error?.code, delayMs });
+          },
+        });
+      } finally {
+        if (bindAbortController?.signal === signal) bindAbortController = null;
+      }
     },
     async stop() {
       if (stopped) return;
       stopped = true;
+      // Abort a pending deferred-bind wait so shutdown during the wait
+      // rejects start() promptly instead of hanging until the next retry.
+      bindAbortController?.abort();
       server.server.closeAllConnections?.();
       await server.stopListener();
     },
@@ -114,7 +226,9 @@ export async function runProductionMain({
 } = {}) {
   const app = createProductionServer(parseProductionConfig(env));
   let shutdownPromise = null;
+  let stopping = false;
   const shutdown = () => {
+    stopping = true;
     shutdownPromise ??= app.stop().then(() => exit(0)).catch(() => exit(1));
     return shutdownPromise;
   };
@@ -125,10 +239,21 @@ export async function runProductionMain({
     log(`miroli-setup-web listening on http://${address.address}:${address.port}`);
     return app;
   } catch (error) {
-    // ListenerGateError and bind errors (e.g. AP address absent) are safe,
-    // credential-free failures: the process exits instead of serving.
+    // Shutdown aborted a pending deferred-bind wait: the shutdown path
+    // above owns the exit (0); do not also report a startup failure.
+    if (stopping || error?.code === "startup_aborted") {
+      await app.stop().catch(() => {});
+      return null;
+    }
+    // Gates closed (ListenerGateError) is the expected fail-closed
+    // outcome: exit 78 matches RestartPreventExitStatus in the unit, so
+    // systemd keeps the service failed instead of restarting it.
+    // Every other startup error (bind conflicts, ...) exits 1 and is
+    // eligible for the unit's Restart=on-failure policy. A missing AP
+    // address no longer reaches here: it is deferred inside start().
+    const exitCode = error?.code === "listener_gate_closed" ? LISTENER_GATE_EXIT_CODE : 1;
     log(`miroli-setup-web not started: ${error?.code ?? error?.name ?? "startup_failed"}`);
-    exit(1);
+    exit(exitCode);
     await app.stop().catch(() => {});
     return null;
   }
