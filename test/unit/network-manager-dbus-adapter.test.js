@@ -51,6 +51,7 @@ test("getStatus derives managed state, active uuid and IPv4 from the Wi-Fi devic
     connectGeneration: 0,
     connectOutcome: null,
     apActive: false,
+    apVerified: false,
   });
 });
 

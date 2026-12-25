@@ -30,6 +30,7 @@ const confirmedFacts = Object.freeze({
   available: true,
   interface: "wlan0",
   apActive: true,
+  apVerified: true,
   wifiState: "ap",
   ipv4Address: "192.168.4.1",
 });
@@ -47,6 +48,11 @@ test("decision: only SETUP_ACTIVE/CONNECTING with fresh confirmed AP facts bind"
   }
   // SMC state alone never suffices — every fact term is required.
   assert.equal(bind(smc("SETUP_ACTIVE"), { ...confirmedFacts, apActive: false }), false);
+  // F3: same-name AP profile that is not the anchored one (apActive is
+  // id-based in legacy status) — and a helper without the field at all.
+  assert.equal(bind(smc("SETUP_ACTIVE"), { ...confirmedFacts, apVerified: false }), false);
+  const { apVerified: _dropped, ...factsWithoutVerified } = confirmedFacts;
+  assert.equal(bind(smc("SETUP_ACTIVE"), factsWithoutVerified), false);
   assert.equal(bind(smc("SETUP_ACTIVE"), { ...confirmedFacts, wifiState: "managed" }), false);
   assert.equal(bind(smc("SETUP_ACTIVE"), { ...confirmedFacts, ipv4Address: "192.168.0.10" }), false);
   assert.equal(bind(smc("SETUP_ACTIVE"), { ...confirmedFacts, ipv4Address: null }), false);

@@ -303,6 +303,37 @@ export class SetupModeController {
   }
 
   connectWifi(credentials) {
+    return this.#runConnect(credentials, null);
+  }
+
+  // Stage 2C-R1 two-phase connect: resolves { generation } ONLY after the
+  // adapter's beginConnect has explicitly accepted the attempt
+  // (accepted === true with an integer generation) — i.e. proven
+  // acceptance, never a timer guess. Rejects with the pre-begin refusal
+  // (busy/policy/latch/unavailable) when no attempt was started. The
+  // physical operation keeps running inside the same single-flight task
+  // after acceptance resolves; its outcome is observed via
+  // getSetupModeStatus()/adapter status, exactly as with connectWifi().
+  // Acceptance failure after begin (garbled generation) rejects without
+  // cancelling the drained background attempt.
+  connectWifiAccepted(credentials) {
+    let notifyBegun;
+    const begunPromise = new Promise((resolve) => { notifyBegun = resolve; });
+    const task = this.#runConnect(credentials, notifyBegun);
+    // If the operation ends without a proven begin, the acceptance
+    // promise settles with that same error. Handlers are attached here
+    // so neither promise can surface as unhandled when a caller stops
+    // waiting after acceptance (the task itself is consumed by settle).
+    return Promise.race([
+      begunPromise,
+      task.then(
+        () => { throw new SetupModeError("connect_failed", { stage: "connect-begin" }); },
+        (error) => { throw error; },
+      ),
+    ]);
+  }
+
+  #runConnect(credentials, notifyBegun) {
     return this.#runExclusive("connect", async (epoch) => {
       if (
         !credentials ||
@@ -329,6 +360,13 @@ export class SetupModeController {
         const expectedGeneration = Number.isInteger(begun.generation)
           ? begun.generation
           : null;
+        // Stage 2C-R1: proven acceptance point. Generation is required:
+        // a garbled begun result cannot notify (acceptance then rejects
+        // from the task's own settlement) but the drained physical
+        // attempt below still runs to completion under the lock.
+        if (notifyBegun && expectedGeneration !== null) {
+          notifyBegun({ generation: expectedGeneration });
+        }
         // Deliberately no epoch check between beginConnect() and
         // waitForConnectOutcome(): if reconcile() invalidated this
         // result meanwhile, the background attempt it accepted is

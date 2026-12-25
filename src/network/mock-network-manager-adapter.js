@@ -200,6 +200,9 @@ export class MockNetworkManagerAdapter extends NetworkManagerAdapter {
       connectGeneration: this.#connectGeneration,
       connectOutcome: this.#lastConnectOutcome,
       apActive: this.#apActive,
+      // Mock parity with production getStatus(): the mock AP is by
+      // construction the anchored one whenever it is active.
+      apVerified: this.#apActive,
     };
   }
 

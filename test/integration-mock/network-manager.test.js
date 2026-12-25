@@ -59,6 +59,7 @@ test("mock F8: connected is reported only with tempDeleted=true; GET status has 
   assert.deepEqual(Object.keys(await adapter.getStatus()).sort(), [
     "activeConnection",
     "apActive",
+    "apVerified",
     "available",
     "connectGeneration",
     "connectOutcome",

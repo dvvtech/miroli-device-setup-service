@@ -11,6 +11,9 @@ import { SetupModeControlService } from "../../helper/control/setup-mode-control
 import { HelperService } from "../../helper/service/helper-service.js";
 import { encodeHelperRequest, parseHelperResponse } from "../../helper/protocol/helper-protocol.js";
 import { createProductionServer } from "../../src/server/production-main.js";
+import { createSetupServer } from "../../src/server/api-server.js";
+import { SetupSessionManager } from "../../src/setup/session-manager.js";
+import { SetupStateMachine } from "../../src/setup/state-machine.js";
 
 const tick = (ms = 10) => new Promise((resolve) => setTimeout(resolve, ms));
 async function waitUntil(predicate, timeoutMs = 4000) {
@@ -73,6 +76,7 @@ async function makeStack(adapterOptions = {}) {
       connectGeneration: s.connectGeneration,
       connectOutcome: harnessHolder.outcome ?? null,
       apActive: s.apActive,
+      apVerified: harnessHolder.apVerifiedOverride ?? s.apActive,
     };
   };
   const originalWait = smcAdapter.waitForConnectOutcome.bind(smcAdapter);
@@ -89,10 +93,28 @@ async function makeStack(adapterOptions = {}) {
     getSetupModeStatus: () => control.getStatusSnapshot(),
     setupController: controller,
     smcConnectAcceptanceMs: 2_000,
-    smcConnectPollMs: 5,
   });
   const harness = new HarnessAdapter(helper, smcAdapter);
-  return { smcAdapter, controller, control, helper, harness };
+  // F3: simulate an AP that is active by name/id but NOT the anchored
+  // profile (apVerified=false) while SMC still reports SETUP_ACTIVE.
+  const setApVerifiedOverride = (value) => { harnessHolder.apVerifiedOverride = value; };
+  return { smcAdapter, controller, control, helper, harness, setApVerifiedOverride };
+}
+
+function appFor(t, stack, appOptions = {}) {
+  const app = createProductionServer({
+    socketPath: "/unused/helper.sock",
+    networkAdapter: stack.harness,
+    setupControllerGate: true,
+    listenerGate: true,
+    radioGate: true,
+    loopbackTestHost: "127.0.0.1",
+    port: 0,
+    dynamicPollIntervalMs: 15,
+    ...appOptions,
+  });
+  t.after(() => app.stop());
+  return app;
 }
 
 async function makeApp(t, adapterOptions = {}, appOptions = {}) {
@@ -288,4 +310,130 @@ test("restarted Web does not bind from env alone; binds only after fresh SMC+fac
   await app.start();
   assert.equal(app.listening, false, "no synchronous bind at start");
   assert.equal(await waitUntil(() => app.listening), true, "binds after first confirmed poll");
+});
+
+// --- Stage 2C-R1 additions ---------------------------------------------------
+
+test("F3: unverified AP (same name, not anchored) unbinds despite SMC SETUP_ACTIVE; verified rebinds", async (t) => {
+  const stack = await makeStack();
+  const app = appFor(t, stack);
+  await app.start();
+  await stack.controller.enterSetupMode();
+  assert.equal(await waitUntil(() => app.listening), true);
+  stack.setApVerifiedOverride(false);
+  assert.equal(await waitUntil(() => !app.listening), true, "apVerified=false must unbind");
+  assert.equal(stack.controller.getSetupModeStatus().state, "SETUP_ACTIVE", "SMC unchanged — facts gate the bind");
+  stack.setApVerifiedOverride(true);
+  assert.equal(await waitUntil(() => app.listening), true);
+});
+
+test("F2: Web restart during a connect adopts that attempt's terminal outcome", async (t) => {
+  const gate = createDeferred();
+  const stack = await makeStack({ connectOutcome: "connected", connectOutcomeGate: gate.promise });
+  const app1 = appFor(t, stack);
+  await app1.start();
+  await stack.controller.enterSetupMode();
+  assert.equal(await waitUntil(() => app1.listening), true);
+  const cookie1 = await sessionCookie(baseUrlOf(app1));
+  assert.equal((await connectPost(baseUrlOf(app1), cookie1)).status, 202);
+  await app1.stop();
+
+  // Fresh Web process over the same Helper/SMC: boots unbound, binds via
+  // poll (SMC CONNECTING + AP facts still confirm), then adopts outcome.
+  const app2 = appFor(t, stack);
+  await app2.start();
+  assert.equal(await waitUntil(() => app2.listening), true);
+  const cookie2 = await sessionCookie(baseUrlOf(app2));
+  gate.resolve();
+  assert.equal(await waitUntil(async () => {
+    const body = await (await fetch(`${baseUrlOf(app2)}/api/v1/status`, { headers: { cookie: cookie2 } })).json();
+    return body.state === "CONNECTED" && body.connectOutcome === "connected";
+  }), true);
+});
+
+test("F2: helper IPC loss during connect unbinds; outcome still adopted after recovery", async (t) => {
+  const gate = createDeferred();
+  const { app, harness, controller } = await makeApp(t, {
+    connectOutcome: "failed",
+    connectOutcomeGate: gate.promise,
+  });
+  await app.start();
+  await controller.enterSetupMode();
+  assert.equal(await waitUntil(() => app.listening), true);
+  const base = baseUrlOf(app);
+  const cookie = await sessionCookie(base);
+  assert.equal((await connectPost(base, cookie)).status, 202);
+
+  harness.helperDown = true;
+  assert.equal(await waitUntil(() => !app.listening), true, "IPC loss unbinds even mid-connect");
+  harness.helperDown = false;
+  gate.resolve();
+  // SMC recovers AP (failed) → SETUP_ACTIVE: listener rebinds, and the
+  // outcome watch (generation-bound) lands in SETUP_READY/failed.
+  assert.equal(await waitUntil(() => app.listening), true);
+  const reboundBase = baseUrlOf(app); // rebind on port 0 assigns a fresh port
+  assert.equal(await waitUntil(async () => {
+    try {
+      const body = await (await fetch(`${reboundBase}/api/v1/status`, { headers: { cookie } })).json();
+      return body.state === "SETUP_READY" && body.connectOutcome === "failed";
+    } catch { return false; } // listener may flap during rebind polls
+  }), true);
+});
+
+// Generation binding at the Web layer with a scripted stub adapter:
+// the previous attempt's terminal outcome must never be adopted for a
+// new POST, and an instantly-completed attempt must not be lost.
+async function makeStubServer(t, { acceptedGeneration, statusRef }) {
+  const adapter = {
+    getStatus: async () => statusRef.current,
+    getSetupModeStatus: async () => ({
+      state: "CONNECTING", reconciled: true, operation: { id: 1, type: "connect" }, lastErrorCode: null,
+    }),
+    scanWifi: async () => [],
+    tryConnect: async () => ({ accepted: true, connectGeneration: acceptedGeneration }),
+  };
+  const server = createSetupServer({
+    adapter,
+    sessions: new SetupSessionManager(),
+    stateMachine: new SetupStateMachine({ initialState: "SETUP_READY" }),
+    listenerGate: true,
+    setupMode: true,
+    radioGate: true,
+    loopbackTestHost: "127.0.0.1",
+    allowedHosts: ["127.0.0.1", "localhost"],
+    port: 0,
+  });
+  await server.startListener();
+  t.after(() => server.stopListener());
+  const address = server.server.address();
+  return `http://127.0.0.1:${address.port}`;
+}
+
+const stubStatus = (connectGeneration, connectOutcome, connecting) => ({
+  available: true, connecting, connectGeneration, connectOutcome,
+  apActive: true, apVerified: true, wifiState: "ap", interface: "wlan0", ipv4Address: "192.168.4.1",
+});
+
+test("F2: previous generation's terminal outcome is never adopted for a new POST", async (t) => {
+  const statusRef = { current: stubStatus(1, "recovery_failed", false) };
+  const base = await makeStubServer(t, { acceptedGeneration: 2, statusRef });
+  const cookie = await sessionCookie(base);
+  assert.equal((await connectPost(base, cookie)).status, 202);
+  const body1 = await (await fetch(`${base}/api/v1/status`, { headers: { cookie } })).json();
+  assert.notEqual(body1.state, "RECOVERY", "stale gen-1 recovery_failed must be ignored for gen-2 attempt");
+  assert.notEqual(body1.connectOutcome, "recovery_failed");
+  statusRef.current = stubStatus(2, "connected", false);
+  const body2 = await (await fetch(`${base}/api/v1/status`, { headers: { cookie } })).json();
+  assert.equal(body2.state, "CONNECTED");
+  assert.equal(body2.connectOutcome, "connected");
+});
+
+test("F2: attempt completing before the HTTP response is not lost", async (t) => {
+  const statusRef = { current: stubStatus(7, "connected", false) };
+  const base = await makeStubServer(t, { acceptedGeneration: 7, statusRef });
+  const cookie = await sessionCookie(base);
+  assert.equal((await connectPost(base, cookie)).status, 202);
+  const body = await (await fetch(`${base}/api/v1/status`, { headers: { cookie } })).json();
+  assert.equal(body.state, "CONNECTED");
+  assert.equal(body.connectOutcome, "connected");
 });

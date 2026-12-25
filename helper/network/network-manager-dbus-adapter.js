@@ -1667,7 +1667,29 @@ export class NetworkManagerDbusAdapter {
       connectGeneration: this.#connectGeneration,
       connectOutcome: this.#lastConnectOutcome,
       apActive: activated?.id === "miroli-setup-ap",
+      // Stage 2C-R1 (F3): strict anchored verification — the active
+      // connection must be the trusted AP profile for the anchored UUID
+      // (same criteria as SMC getFacts/#readRadioFacts), not merely a
+      // profile carrying the AP's id/name. False whenever it cannot be
+      // proven (no AP config, profile missing, read failure).
+      apVerified: await this.#isAnchoredApActive(activated),
     };
+  }
+
+  async #isAnchoredApActive(activated) {
+    if (!activated || !this.#setupAp) return false;
+    try {
+      const expectedApUuid = await this.#expectedApUuid();
+      if (!expectedApUuid) return false;
+      const { callTimeoutMs } = this.#setupModeOptions;
+      const apProfile = await findSetupApProfile(this.#client, expectedApUuid, { callTimeoutMs });
+      if (!apProfile) return false;
+      return activated.connection === apProfile.path
+        && String(activated.uuid ?? "").toLowerCase() === String(expectedApUuid).toLowerCase()
+        && Boolean(activated.ipv4Addresses?.[0]?.address);
+    } catch {
+      return false;
+    }
   }
 
   async scanWifi() {

@@ -1,6 +1,5 @@
 import { encodeHelperResponse, parseHelperRequest } from "../protocol/helper-protocol.js";
 import { sanitizeSetupModeStatus } from "../setup-mode/status-snapshot.js";
-import { evaluateConnect, normalizeFacts } from "../setup-mode/policy.js";
 import { MockNetworkManagerAdapter } from "../../src/network/mock-network-manager-adapter.js";
 
 const MUTATIONS = new Set(["ensure-setup-profile", "try-connect"]);
@@ -32,8 +31,6 @@ export class HelperService {
   #getSetupModeStatus;
   #setupController;
   #smcAcceptanceMs;
-  #smcPollMs;
-  #smcConnectInFlight = null; // { promise } while an SMC connect runs
   constructor({
     adapter, logger = null, getSetupModeStatus = null,
     // Stage 2C unified connect path: when the production entrypoint wires
@@ -41,21 +38,20 @@ export class HelperService {
     // try-connect is executed by SMC.connectWifi() instead of the bare
     // adapter. Web gains NO enter/exit through this — only connect.
     setupController = null,
+    // Stage 2C-R1 (F1): bounded wait for PROVEN acceptance only. Expiry
+    // is an honest operation_timeout refusal — never accepted:true.
     smcConnectAcceptanceMs = 2_000,
-    smcConnectPollMs = 10,
   } = {}) {
     if (!adapter) throw new TypeError("adapter is required");
     if (getSetupModeStatus !== null && typeof getSetupModeStatus !== "function") {
       throw new TypeError("getSetupModeStatus must be a function or null");
     }
     if (setupController !== null
-        && (typeof setupController.connectWifi !== "function"
-          || typeof setupController.getSetupModeStatus !== "function"
-          || typeof adapter.getFacts !== "function")) {
-      throw new TypeError("setupController requires connectWifi()/getSetupModeStatus() and adapter.getFacts()");
+        && (typeof setupController.connectWifiAccepted !== "function"
+          || typeof setupController.getSetupModeStatus !== "function")) {
+      throw new TypeError("setupController requires connectWifiAccepted()/getSetupModeStatus()");
     }
-    if (!Number.isFinite(smcConnectAcceptanceMs) || smcConnectAcceptanceMs < 0
-        || !Number.isFinite(smcConnectPollMs) || smcConnectPollMs <= 0) {
+    if (!Number.isFinite(smcConnectAcceptanceMs) || smcConnectAcceptanceMs <= 0) {
       throw new RangeError("Invalid SMC connect acceptance timing");
     }
     this.adapter = adapter;
@@ -66,7 +62,6 @@ export class HelperService {
     this.#getSetupModeStatus = getSetupModeStatus;
     this.#setupController = setupController;
     this.#smcAcceptanceMs = smcConnectAcceptanceMs;
-    this.#smcPollMs = smcConnectPollMs;
   }
 
   async handle(payload) {
@@ -128,6 +123,19 @@ export class HelperService {
             return encodeHelperResponse({ requestId, deviceEpoch, error: "radio_mutations_disabled" });
           }
           result = await this.adapter.tryConnect({ ssid, password, security });
+          // Stage 2C-R1 (F2): bind the acceptance to its generation when
+          // the adapter exposes it. Reservation increments the generation
+          // synchronously inside tryConnect, so this read is the accepted
+          // attempt's generation. Best-effort: adapters without status
+          // generation keep the legacy { accepted: true } shape.
+          if (result?.accepted === true && typeof this.adapter.getStatus === "function") {
+            try {
+              const status = await this.adapter.getStatus();
+              if (Number.isInteger(status?.connectGeneration)) {
+                result = { accepted: true, connectGeneration: status.connectGeneration };
+              }
+            } catch { /* keep legacy shape */ }
+          }
           break;
         }
         default:
@@ -140,73 +148,40 @@ export class HelperService {
     }
   }
 
-  // Acceptance semantics mirror the legacy adapter path (which reserves
-  // its generation synchronously): preflight with the SMC's own pure
-  // connect policy on fresh facts + SMC status, then start
-  // SMC.connectWifi() in the background and accept only when the attempt
-  // is provably in flight — the adapter connect generation advanced
-  // (beginConnect happened inside the SMC), the connect settled, or a
-  // bounded acceptance window expired without a rejection. A rejection
-  // before any generation advance is a refusal (busy/latch/unavailable)
-  // and propagates as a wire error; a later physical outcome (connected /
-  // failed / recovery_failed) is reported through the existing
-  // get-status fields, never through this response. The physical
-  // operation is never held open by this HTTP/IPC request.
+  // Stage 2C-R1 (F1) strict acceptance contract:
+  //   { accepted: true, connectGeneration } is returned ONLY after the
+  //   SMC reports a proven beginConnect (accepted === true with that
+  //   generation). A refusal before begin (busy / policy / latch /
+  //   unavailable / invalid) propagates as a wire error. If acceptance
+  //   cannot be proven within smcConnectAcceptanceMs the answer is an
+  //   honest operation_timeout refusal — never accepted:true. The
+  //   physical operation is never cancelled by this wait expiring (or
+  //   by the HTTP client going away): SMC keeps it under its
+  //   single-flight slot to physical settlement, and its outcome is
+  //   observed through get-status. SMC single-flight makes a second
+  //   concurrent connect reject busy before begin, so there is no
+  //   parallel radio path.
   async #tryConnectViaSetupController(credentials) {
-    if (this.#smcConnectInFlight) throw connectError("connect_busy");
-    const controller = this.#setupController;
-
-    let facts;
-    try {
-      facts = normalizeFacts(await this.adapter.getFacts());
-    } catch {
-      throw connectError("network_manager_unavailable");
-    }
-    const decision = evaluateConnect({ state: controller.getSetupModeStatus().state, facts });
-    if (!decision.allowed) throw mapSmcConnectDenial(decision.code);
-    const generationBefore = facts.connectGeneration;
-
-    const promise = controller.connectWifi(credentials);
-    const entry = { promise };
-    this.#smcConnectInFlight = entry;
-    let settledError = null;
-    let settledOk = false;
-    promise.then(
-      () => { settledOk = true; },
-      (error) => { settledError = error; },
-    ).finally(() => {
-      if (this.#smcConnectInFlight === entry) this.#smcConnectInFlight = null;
+    const acceptance = this.#setupController.connectWifiAccepted(credentials);
+    acceptance.catch(() => {}); // abandoned-by-deadline rejections stay handled
+    let timer = null;
+    const deadline = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(ACCEPTANCE_TIMEOUT), this.#smcAcceptanceMs);
     });
-    // The background operation's physical settlement is observed via
-    // get-status; swallow here so a late rejection is never unhandled.
-    promise.catch(() => {});
-
-    const deadline = Date.now() + this.#smcAcceptanceMs;
-    for (;;) {
-      if (settledOk) return { accepted: true };
-      if (settledError) {
-        // A refusal that arrived after the attempt physically began
-        // (generation advanced) is an in-flight attempt's outcome, not
-        // an acceptance refusal: it surfaces via get-status instead.
-        const generation = await this.#connectGenerationOrNull();
-        if (generation !== null && generation !== generationBefore) return { accepted: true };
-        throw settledError?.code === "connect_busy" || settledError?.code === "operation_busy"
-          ? connectError("connect_busy")
-          : mapSmcConnectDenial(settledError?.code);
-      }
-      if (Date.now() >= deadline) return { accepted: true };
-      const generation = await this.#connectGenerationOrNull();
-      if (generation !== null && generation !== generationBefore) return { accepted: true };
-      await new Promise((resolve) => setTimeout(resolve, this.#smcPollMs));
-    }
-  }
-
-  async #connectGenerationOrNull() {
     try {
-      const facts = await this.adapter.getFacts();
-      return Number.isInteger(facts?.connectGeneration) ? facts.connectGeneration : null;
-    } catch {
-      return null;
+      const begun = await Promise.race([acceptance, deadline]);
+      return { accepted: true, connectGeneration: begun.generation };
+    } catch (error) {
+      if (error === ACCEPTANCE_TIMEOUT) throw connectError("operation_timeout");
+      if (error?.code === "connect_busy" || error?.code === "operation_busy") {
+        throw connectError("connect_busy");
+      }
+      if (error?.code === "radio_mutations_disabled") throw error;
+      throw mapSmcConnectDenial(error?.code);
+    } finally {
+      if (timer) clearTimeout(timer);
     }
   }
 }
+
+const ACCEPTANCE_TIMEOUT = Symbol("smc-connect-acceptance-timeout");

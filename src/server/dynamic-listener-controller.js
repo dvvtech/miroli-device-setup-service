@@ -62,6 +62,11 @@ export function evaluateDynamicListenerDecision({
   if (facts.available !== true) return deny("adapter-unavailable");
   if (facts.interface !== expectedInterface) return deny("interface-mismatch");
   if (facts.apActive !== true) return deny("ap-not-active");
+  // Stage 2C-R1 (F3): anchored verification from the production adapter
+  // (active connection is the trusted AP profile for the anchored UUID).
+  // A same-name profile with a different UUID reads apActive but never
+  // apVerified — and a missing field (older helper) fails closed too.
+  if (facts.apVerified !== true) return deny("ap-not-verified");
   if (facts.wifiState !== "ap") return deny("wifi-not-ap-mode");
   if (facts.ipv4Address !== expectedApAddress) return deny("ap-address-mismatch");
   return { bind: true, reason: "setup-ap-confirmed" };

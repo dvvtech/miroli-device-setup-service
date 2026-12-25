@@ -1016,6 +1016,43 @@ test("2B a throwing recovery-settled listener never breaks NM recovery", async (
   off();
 });
 
+// =====================================================================
+// Stage 2C-R1 F3: getStatus apVerified uses the anchored AP profile,
+// not merely a same-named/same-id profile.
+// =====================================================================
+
+test("F3 getStatus: anchored AP verifies; same-id rogue profile with another UUID does not", async () => {
+  const client = new FakeNmClient({ apActive: true, staActive: false });
+  const adapter = makeAdapter(client);
+  let status = await adapter.getStatus();
+  assert.equal(status.apActive, true);
+  assert.equal(status.apVerified, true, "anchored AP profile active+IPv4 verifies");
+
+  // Rogue profile reusing the AP id ("miroli-setup-ap") under a foreign
+  // UUID becomes the active connection: legacy id-based apActive reads
+  // true, anchored verification must not.
+  client.profiles.set("/Settings/Rogue", {
+    connection: {
+      id: "miroli-setup-ap", uuid: OTHER_UUID, type: "802-11-wireless", "interface-name": "wlan0",
+    },
+    "802-11-wireless": { mode: "ap", ssid: Buffer.from("Miroli-Setup") },
+  });
+  client.forceActive("/Settings/Rogue");
+  status = await adapter.getStatus();
+  assert.equal(status.apActive, true, "id-based legacy field still reads true (documented weakness)");
+  assert.equal(status.apVerified, false, "foreign UUID never verifies as the anchored AP");
+});
+
+test("F3 getStatus: apVerified is false without AP config or STA active", async () => {
+  const client = new FakeNmClient(); // home STA active
+  const adapter = makeAdapter(client);
+  assert.equal((await adapter.getStatus()).apVerified, false);
+
+  const unconfigured = new NetworkManagerDbusAdapter({ client, enableTryConnect: true });
+  client.forceActive("/Settings/AP");
+  assert.equal((await unconfigured.getStatus()).apVerified, false, "no anchor configured → never verified");
+});
+
 test("R2 raw success in same generation but STA not verified in fresh facts: no restored claim", async () => {
   const client = new FakeNmClient();
   const adapter = makeAdapter(client);

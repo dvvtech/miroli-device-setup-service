@@ -120,7 +120,8 @@ test("helper maps a busy try-connect to the connect_busy wire error without leak
   const second = encodeHelperRequest({ requestId: randomUUID(), deviceEpoch: null, operation: "try-connect", payload: { ssid: "Example-Home", password, security: "WPA2-PSK" } });
   const firstReply = JSON.parse((await service.handle(first)).toString("utf8"));
   assert.equal(firstReply.ok, true);
-  assert.deepEqual(firstReply.result, { accepted: true });
+  // Stage 2C-R1 (F2): acceptance result carries the reserved generation.
+  assert.deepEqual(firstReply.result, { accepted: true, connectGeneration: 1 });
   const secondReply = JSON.parse((await service.handle(second)).toString("utf8"));
   assert.equal(secondReply.ok, false);
   assert.equal(secondReply.error.code, "connect_busy");

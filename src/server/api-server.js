@@ -373,15 +373,23 @@ export function createSetupServer({
         // The helper accepts the attempt and continues it in the background;
         // this request never waits for the connection outcome and there is
         // no operation id or polling endpoint to observe it afterwards.
-        await adapter.tryConnect(credentials);
+        const acceptedResult = await adapter.tryConnect(credentials);
         transitionIfAllowed(stateMachine, "CONNECT_REQUESTED");
         transitionIfAllowed(stateMachine, "CONNECTING");
         // New attempt epoch: any poll started earlier is now stale. The
         // bounded watch then learns the terminal outcome from the helper
         // itself (existing get-status), even if the browser never polls
         // again after the Setup AP disappears.
+        // Stage 2C-R1 (F2): bind this attempt to the generation the
+        // Helper proved at acceptance. Outcome reconciliation then
+        // accepts ONLY that generation's terminal outcome — a previous
+        // attempt's late/old outcome can never be adopted for this POST,
+        // and if this attempt already finished before the HTTP response,
+        // its matching generation outcome is still applied (not lost).
         connectEpoch += 1;
-        activeConnectGeneration = null;
+        activeConnectGeneration = Number.isInteger(acceptedResult?.connectGeneration)
+          ? acceptedResult.connectGeneration
+          : null;
         adoptedGeneration = null;
         lastConnectOutcome = null;
         if (stateMachine.snapshot().state === "CONNECTING") startOutcomeWatch(connectEpoch);

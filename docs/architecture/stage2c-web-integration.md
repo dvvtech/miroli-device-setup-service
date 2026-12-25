@@ -27,7 +27,11 @@ Every poll round (~1 s) fetches a fresh SMC snapshot **and** fresh
 adapter facts (same round, sequential). Bind requires both:
 `reconciled === true`, state ∈ {`SETUP_ACTIVE`, `CONNECTING`}, and facts
 confirming the AP: `available`, interface `wlan0`, `apActive`,
-`wifiState === "ap"`, `ipv4Address === "192.168.4.1"`.
+`apVerified`, `wifiState === "ap"`, `ipv4Address === "192.168.4.1"`.
+`apVerified` is the production adapter's anchored check (active
+connection is the trusted AP profile for the anchored UUID, Activated
+with IPv4) — a same-named profile under a foreign UUID reads
+`apActive` but never `apVerified`. Missing/false fails closed.
 
 | SMC state | Listener |
 |---|---|
@@ -50,16 +54,25 @@ and credential validation as before). Behind legacy `try-connect`:
 - Capability OFF, or capability ON with `MIROLI_ENABLE_TRY_CONNECT=0`:
   the pre-2C adapter background path (unchanged).
 - Capability ON **and** `MIROLI_ENABLE_TRY_CONNECT=1` in the Helper: the
-  attempt executes through `SMC.connectWifi()`. The Helper preflights
-  with the SMC's own pure `evaluateConnect` policy on fresh facts, then
-  starts the SMC connect in the background and answers `accepted` only
-  once the attempt is provably in flight (adapter connect generation
-  advanced, connect settled, or a bounded 2 s acceptance window without
-  rejection). Pre-begin refusals map to legacy wire codes
-  (`connect_busy`/`network_manager_unavailable`); physical outcomes
-  (`connected`/`failed`/`recovery_failed`) surface through the existing
-  `get-status` reconciliation. There is exactly one radio-mutation path;
-  SMC single-flight/coalescing, latch and generation confirmation apply.
+  attempt executes through the SMC in two phases
+  (`SMC.connectWifiAccepted`, Stage 2C-R1). `{accepted: true,
+  connectGeneration}` is returned **only** after the adapter's
+  `beginConnect` has explicitly accepted the attempt with that
+  generation — there is no timer-based acceptance. Refusals before begin
+  (busy/policy/latch/unavailable) propagate as wire errors; if proven
+  acceptance cannot be obtained within the bounded acceptance wait
+  (default 2 s) the answer is an honest `operation_timeout` refusal,
+  never `accepted: true` (the already-started SMC operation is not
+  cancelled and its outcome still arrives via `get-status`). Physical
+  outcomes (`connected`/`failed`/`recovery_failed`) surface through the
+  existing `get-status` reconciliation, and Web accepts **only** the
+  terminal outcome whose `connectGeneration` equals the accepted one —
+  a previous attempt's outcome is never adopted for a new POST, and an
+  attempt that finished before the HTTP response is not lost. After a
+  Web restart the latest helper-reported terminal outcome is adopted
+  (existing generation-monotonic guards). There is exactly one
+  radio-mutation path; SMC single-flight, latch and generation
+  confirmation apply inside it.
 
 ## Race discipline (listener)
 
