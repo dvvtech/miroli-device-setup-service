@@ -161,10 +161,11 @@ Rules embodied in the table:
   `RECOVERY_FAILED`.
 - `getSetupModeStatus()` — synchronous snapshot `{state, changedAt,
   operation, lastErrorCode}`; contains no secrets.
-- `reconcile(facts?)` — startup/restart adoption path (§4). Bumps an
-  internal epoch: any operation still in flight whose adapter call
-  completes afterwards is discarded as `stale_operation` and cannot
-  move the state. This is covered by an explicit test.
+- `reconcile(facts?)` — startup/restart adoption path (§4, §12). Bumps an
+  internal epoch so an in-flight operation's late result is discarded
+  as `stale_operation`, but the single-flight lock is *not* released:
+  reconcile waits for physical completion, re-reads fresh facts, and
+  only then permits new operations.
 
 Serialization: a single-flight guard. Same-type enter/exit duplicates
 coalesce; every other overlap (exit during enter, connect during
@@ -195,11 +196,11 @@ The controller depends only on this port (see
 
 | Port method | Production source (Stage 2) | Exists today? |
 |---|---|---|
-| `getFacts()` | `NetworkManagerDbusAdapter.getStatus()` fields (`apActive`, `connecting`, …) + read-only latch accessors for `#retryBlocked`/`#startupBlocked` | status yes; latch accessors **no** |
+| `getFacts()` | `NetworkManagerDbusAdapter.getStatus()` fields (`apActive`, `connecting`, `deviceState`, `connectGeneration`, …) + adapter-computed `staConfirmed` (§12.2) + read-only latch accessors for `#retryBlocked`/`#startupBlocked` | status yes; `staConfirmed` + latch accessors **no** |
 | `activateSetupAp()` | new adapter method: verify anchor UUID + `isSetupApProfile`, `NmDbusClient.activateConnection(apPath, devicePath)`, await Activated+IPv4 (reuse recovery verification helpers); must take the adapter's single-flight slot | **no** |
 | `deactivateSetupAp()` | new `NmDbusClient.deactivateConnection()` (D-Bus `DeactivateConnection`) with readback confirmation; alternative: activate a saved permanent STA profile, which displaces the AP implicitly | **no** |
-| `beginConnect(creds)` | existing `NetworkManagerDbusAdapter.tryConnect()` (synchronous `{accepted:true}`; requires `MIROLI_ENABLE_TRY_CONNECT=1`) | yes |
-| `waitForConnectOutcome()` | existing `waitForCurrentAttempt()` + `getStatus().connectOutcome/connectGeneration` adoption pattern already used by Web | yes |
+| `beginConnect(creds)` | existing `NetworkManagerDbusAdapter.tryConnect()` (synchronous `{accepted:true}`; requires `MIROLI_ENABLE_TRY_CONNECT=1`) plus its `connectGeneration` | mostly (generation in return value: **new**) |
+| `waitForConnectOutcome()` | existing `waitForCurrentAttempt()` + `getStatus().connectOutcome/connectGeneration` adoption pattern already used by Web, tagged with the generation it belongs to | mostly (generation tag: **new**) |
 
 Stage 2 wire-protocol checklist (from the existing protocol): add
 operations to `ALLOWED_OPERATIONS` + `validateV2Payload` in
@@ -335,7 +336,124 @@ Stage 2 plan (each step separately reviewable):
 6. Only then: first-time provisioning policy (owner decision §9.3),
    GPIO, Device Agent.
 
-## 11. Test coverage (Stage 1)
+## 12. Stage 1R hardening (F1–F3)
+
+### 12.1 Protective checks outrank idempotency (F1)
+
+Every operation decision (`policy.js`) runs the same protective prefix
+before any success, idempotent or otherwise, in this strict order:
+
+1. Unknown state → `invalid_state_transition`.
+2. Controller state `RECOVERY_FAILED`, or adapter latch
+   (`retryBlocked`/`startupBlocked`) → `recovery_failed_latched`.
+3. Facts not structurally valid → `facts_unavailable`.
+4. NM unavailable → `network_manager_unavailable`.
+5. Connect in progress (state or facts) → `connect_in_progress`.
+
+Only after that may idempotency be considered, and only against
+*currently proven* facts: enter's `already` requires `apActive === true`
+on valid facts (from `NORMAL` it adopts the state; from `SETUP_ACTIVE`
+it confirms it); exit's `already` from `NORMAL` requires
+`apActive === false`. A controller state contradicted by facts —
+`SETUP_ACTIVE` with an inactive AP, `NORMAL` with an active AP — is a
+`state_facts_mismatch` denial, never a false success.
+
+`normalizeFacts()` is strict: the raw value must be a non-array object;
+`available`, `apActive`, `connecting`, `staConfirmed` must be present
+booleans; latch flags must be boolean-or-absent; `connectGeneration`
+and optional `deviceState` must be non-negative integers when present;
+`ipv4Address` must be absent, null, or a non-empty string. Anything
+else — missing, null, wrong types (including truthy non-booleans) —
+normalizes to `valid: false`, which policy denies and
+`deriveStateFromFacts()` maps to `RECOVERY_FAILED`. Absent or malformed
+facts are never evidence of a safe state.
+
+### 12.2 Adapter facts contract and confirmed STA (F2)
+
+Minimal extension of the facts contract, mirroring production
+`getStatus()` fields without duplicating NM logic in the controller:
+
+| Field | Type | Production source |
+|---|---|---|
+| `available` | boolean (required) | `getStatus().available` |
+| `apActive` | boolean (required) | `getStatus().apActive` (Activated connection id is the anchored Setup AP) |
+| `connecting` | boolean (required) | `getStatus().connecting` (`#currentAttempt !== null`) |
+| `staConfirmed` | boolean (required) | **adapter-computed**: managed-mode device whose Activated, non-AP connection owns the device with IPv4 present and device state connected — the same Activated+IPv4 criterion `TryConnector` waits for on the permanent profile |
+| `retryBlocked`, `startupBlocked` | boolean-or-absent | adapter latch accessors (Stage 2) |
+| `connectGeneration` | non-negative integer (required) | `getStatus().connectGeneration` |
+| `deviceState` | non-negative integer (optional) | `getStatus().deviceState` (100 = connected) |
+| `ipv4Address` | string\|null (optional) | `getStatus().ipv4Address` — informational only |
+
+`beginConnect()` returns `{accepted, generation}` and
+`waitForConnectOutcome()` returns `{outcome, generation}`; the
+generation is the adapter's existing `connectGeneration` counter value
+for that attempt.
+
+A connect is declared successful (`NORMAL`) only when *all* hold on a
+fresh facts read after the outcome: outcome `connected` **for the
+generation this call began** (outcome tag and facts generation both
+equal it); facts valid; NM available; `connecting === false`; no latch;
+`staConfirmed === true`; `deviceState`, when reported, is 100; and the
+AP is inactive. The AP being inactive, or an IPv4 address being
+present, is explicitly not proof of a home-network connection. Any
+unproven "connected" claim lands where facts prove safety
+(`SETUP_ACTIVE` only with valid facts showing the AP active) or in
+`RECOVERY_FAILED`, with error `connect_unconfirmed`.
+
+A terminal `recovery_failed` outcome is never downgraded to a retryable
+`connect_failed` because an AP happens to be active: it always lands in
+`RECOVERY_FAILED` and engages the recovery lock (§12.4).
+
+### 12.3 Single-flight lock, epoch, and reconcile (F3)
+
+Two separate mechanisms, deliberately not conflated:
+
+- **Epoch** invalidates *results*: `reconcile()` bumps it; an operation
+  whose completion arrives under an older epoch settles as
+  `stale_operation` for its caller and cannot move controller state.
+  Before every mutating adapter call the operation re-checks the epoch,
+  so an invalidated operation issues no further radio mutations.
+- **Single-flight lock** (`#inflight`, owned by the running operation)
+  governs *permission to act*: it is released only by the owning
+  operation's physical settlement — never by reconcile, and never by a
+  timeout. While a reconcile is pending (`#reconcileBlockers > 0`) every
+  new enter/exit/connect, including same-type coalescing onto an
+  invalidated operation, rejects with `operation_busy`.
+
+Reconcile during an in-flight operation therefore: (1) marks the entry
+invalidated and bumps the epoch; (2) awaits the operation's physical
+completion; (3) re-reads fresh facts from the adapter (caller-supplied
+facts are stale by then and ignored); (4) applies them; (5) only then
+— as the reconcile chain advances and blockers drop — permits new
+operations. If the fresh read fails, the controller lands in
+`RECOVERY_FAILED` (locked) and reconcile throws `facts_unavailable`.
+
+Reconciles themselves are serialized through an internal promise chain
+in call order, and each chained reconcile reads facts when it runs —
+so completions cannot be applied out of order: an older slow read can
+never overwrite newer facts. Coalescing of duplicate enter/exit is
+preserved for ordinary, non-invalidated operations.
+
+### 12.4 Leaving RECOVERY_FAILED
+
+`RECOVERY_FAILED` engages a controller recovery lock on *every* arrival
+path (terminal outcome, latch adoption, unconfirmed/invalid facts,
+unreadable facts). An ordinary reconcile does **not** clear it: benign
+idle facts (no AP, no STA, no latch) are precisely the unconfirmed shape
+and leave the lock engaged. The lock is released only when reconciled
+facts *prove* a safe radio state: structurally valid, NM available,
+unlatched, and (`staConfirmed === true` or `apActive === true`). The
+other exit remains a Helper restart re-deriving from real NM facts
+(in production the adapter's own `#retryBlocked` latch, re-derived at
+startup reconciliation, still governs). The controller never clears
+the adapter latch itself.
+
+## 13. Test coverage (Stage 1 + Stage 1R F1–F3)
+
+Stage 1R adds explicit regression tests for each F1/F2/F3 item in §5 of
+the Stage 1R task, including assertions on the mock adapter's mutating
+call counters and `maxConcurrentMutations` (no parallel radio mutations),
+not only on final controller state. The file now contains 59 tests.
 
 `test/unit/setup-mode-controller.test.js` covers: initial `NORMAL`;
 successful enter/exit round-trip; idempotent repeated enter/exit

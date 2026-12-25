@@ -331,20 +331,25 @@ test("reboot with idle facts derives NORMAL and activates nothing", async () => 
 
 // --- stale async results -----------------------------------------------------------
 
-test("a late activation result after reconcile() is discarded as stale", async () => {
+test("a late activation result after reconcile() is discarded as stale (Stage 1R semantics)", async () => {
   const gate = createDeferred();
   const { adapter, controller } = make({ activateGate: gate.promise });
   const entering = controller.enterSetupMode();
-  // While activation is in flight, a restart-style reconcile lands on facts.
-  adapter.setFacts({ apActive: false });
-  assert.equal((await controller.reconcile()).state, "NORMAL");
-  gate.resolve(); // adapter now reports success, but the epoch has moved on
+  // Reconcile during the in-flight activation: it invalidates the result
+  // and waits for physical completion before applying fresh facts. The
+  // mock activation completes the AP switch when the gate resolves, so
+  // the re-read facts prove SETUP_ACTIVE.
+  const reconciling = controller.reconcile();
+  await rejectsWithCode(controller.exitSetupMode(), "operation_busy");
+  gate.resolve();
   await rejectsWithCode(entering, "stale_operation");
-  // The stale completion must not overwrite the reconciled state...
-  assert.equal(controller.getSetupModeStatus().state, "NORMAL");
-  // ...and a fresh enter is possible immediately afterwards.
-  adapter.setFacts({ apActive: false });
+  assert.equal((await reconciling).state, "SETUP_ACTIVE");
+  assert.equal(adapter.calls.activateSetupAp, 1);
+  assert.equal(adapter.calls.deactivateSetupAp, 0);
+  assert.ok(adapter.maxConcurrentMutations <= 1);
+  // And a fresh idempotent enter works immediately afterwards.
   assert.equal((await controller.enterSetupMode()).state, "SETUP_ACTIVE");
+  assert.equal(adapter.calls.activateSetupAp, 1);
 });
 
 // --- logging hygiene -----------------------------------------------------------------
@@ -386,8 +391,19 @@ test("transition table forbids direct NORMAL->SETUP_ACTIVE and any exit from REC
   }
 });
 
+function validFacts(patch = {}) {
+  return normalizeFacts({
+    available: true,
+    apActive: false,
+    connecting: false,
+    staConfirmed: false,
+    connectGeneration: 0,
+    ...patch,
+  });
+}
+
 test("policy: exit from CONNECTING is connect_in_progress; enter from RECOVERY_FAILED is latched", () => {
-  const idle = normalizeFacts({});
+  const idle = validFacts();
   assert.equal(evaluateExit({ state: "CONNECTING", facts: idle }).code, "connect_in_progress");
   assert.equal(
     evaluateEnter({ state: "RECOVERY_FAILED", facts: idle }).code,
@@ -395,16 +411,318 @@ test("policy: exit from CONNECTING is connect_in_progress; enter from RECOVERY_F
   );
   assert.equal(evaluateEnter({ state: "NORMAL", facts: idle }).allowed, true);
   assert.equal(
-    evaluateEnter({ state: "NORMAL", facts: normalizeFacts({ connecting: true }) }).code,
+    evaluateEnter({ state: "NORMAL", facts: validFacts({ connecting: true }) }).code,
     "connect_in_progress",
   );
 });
 
 test("deriveStateFromFacts: latch wins over AP, connecting wins over AP, idle is NORMAL", () => {
-  assert.equal(deriveStateFromFacts(normalizeFacts({ retryBlocked: true, apActive: true })), "RECOVERY_FAILED");
-  assert.equal(deriveStateFromFacts(normalizeFacts({ connecting: true, apActive: true })), "CONNECTING");
-  assert.equal(deriveStateFromFacts(normalizeFacts({ apActive: true })), "SETUP_ACTIVE");
-  assert.equal(deriveStateFromFacts(normalizeFacts({})), "NORMAL");
-  // Non-boolean truthy values never count as confirmed facts.
-  assert.equal(deriveStateFromFacts(normalizeFacts({ apActive: 1, connecting: "yes" })), "NORMAL");
+  assert.equal(deriveStateFromFacts(validFacts({ retryBlocked: true, apActive: true })), "RECOVERY_FAILED");
+  assert.equal(deriveStateFromFacts(validFacts({ connecting: true, apActive: true })), "CONNECTING");
+  assert.equal(deriveStateFromFacts(validFacts({ apActive: true })), "SETUP_ACTIVE");
+  assert.equal(deriveStateFromFacts(validFacts()), "NORMAL");
+  // Missing/malformed facts are invalid and fail closed to RECOVERY_FAILED.
+  assert.equal(normalizeFacts({}).valid, false);
+  assert.equal(deriveStateFromFacts(normalizeFacts({})), "RECOVERY_FAILED");
+  assert.equal(normalizeFacts({ apActive: 1, connecting: "yes" }).valid, false);
+  assert.equal(deriveStateFromFacts(normalizeFacts({ apActive: 1, connecting: "yes" })), "RECOVERY_FAILED");
+  assert.equal(normalizeFacts(null).valid, false);
+  assert.equal(normalizeFacts(undefined).valid, false);
+  assert.equal(normalizeFacts({ available: false, apActive: false, connecting: false, staConfirmed: false, connectGeneration: 0 }).valid, true);
+  assert.equal(
+    deriveStateFromFacts(normalizeFacts({ available: false, apActive: false, connecting: false, staConfirmed: false, connectGeneration: 0 })),
+    "RECOVERY_FAILED",
+  );
+});
+
+// --- Stage 1R F1: protective checks outrank idempotency ----------------------------
+
+test("F1: SETUP_ACTIVE + retryBlocked -> enter rejected, no activation", async () => {
+  const { adapter, controller } = make(
+    { apActive: true, retryBlocked: true },
+    { initialState: "SETUP_ACTIVE" },
+  );
+  await rejectsWithCode(controller.enterSetupMode(), "recovery_failed_latched");
+  assert.equal(adapter.calls.activateSetupAp, 0);
+  assert.equal(controller.getSetupModeStatus().state, "RECOVERY_FAILED");
+});
+
+test("F1: SETUP_ACTIVE + startupBlocked -> enter rejected", async () => {
+  const { adapter, controller } = make(
+    { apActive: true, startupBlocked: true },
+    { initialState: "SETUP_ACTIVE" },
+  );
+  await rejectsWithCode(controller.enterSetupMode(), "recovery_failed_latched");
+  assert.equal(adapter.calls.activateSetupAp, 0);
+});
+
+test("F1: NORMAL + latch -> exit rejected, no deactivation", async () => {
+  const { adapter, controller } = make({ retryBlocked: true });
+  await rejectsWithCode(controller.exitSetupMode(), "recovery_failed_latched");
+  assert.equal(adapter.calls.deactivateSetupAp, 0);
+});
+
+test("F1: SETUP_ACTIVE contradicted by inactive AP -> no false idempotent enter success", async () => {
+  const { adapter, controller } = make({ apActive: false }, { initialState: "SETUP_ACTIVE" });
+  await rejectsWithCode(controller.enterSetupMode(), "state_facts_mismatch");
+  assert.equal(adapter.calls.activateSetupAp, 0);
+});
+
+test("F1: NORMAL contradicted by active AP -> no false idempotent exit success", async () => {
+  const { adapter, controller } = make({ apActive: true });
+  await rejectsWithCode(controller.exitSetupMode(), "state_facts_mismatch");
+  assert.equal(adapter.calls.deactivateSetupAp, 0);
+});
+
+test("F1: active connect excludes idempotent enter and exit success", async () => {
+  const entering = make({ apActive: true, connecting: true }, { initialState: "SETUP_ACTIVE" });
+  await rejectsWithCode(entering.controller.enterSetupMode(), "connect_in_progress");
+  assert.equal(entering.adapter.calls.activateSetupAp, 0);
+  const exiting = make({ connecting: true });
+  await rejectsWithCode(exiting.controller.exitSetupMode(), "connect_in_progress");
+  assert.equal(exiting.adapter.calls.deactivateSetupAp, 0);
+});
+
+test("F1: missing/malformed facts fail closed for enter and exit", async () => {
+  for (const badFacts of [{}, null, { available: true }, { available: "yes", apActive: false, connecting: false, staConfirmed: false, connectGeneration: 0 }]) {
+    const { adapter, controller } = make();
+    adapter.getFacts = async () => badFacts;
+    await rejectsWithCode(controller.enterSetupMode(), "facts_unavailable");
+    await rejectsWithCode(controller.exitSetupMode(), "facts_unavailable");
+    assert.equal(adapter.calls.activateSetupAp, 0);
+    assert.equal(adapter.calls.deactivateSetupAp, 0);
+  }
+});
+
+test("F1: unavailable NM (valid shape, available=false) is network_manager_unavailable, not success", async () => {
+  const { adapter, controller } = make({ apActive: true }, { initialState: "SETUP_ACTIVE" });
+  adapter.setFacts({ available: false });
+  await rejectsWithCode(controller.enterSetupMode(), "network_manager_unavailable");
+  assert.equal(adapter.calls.activateSetupAp, 0);
+});
+
+test("F1 policy: latch beats already-active; already requires proven AP state", () => {
+  assert.equal(
+    evaluateEnter({ state: "SETUP_ACTIVE", facts: validFacts({ apActive: true, retryBlocked: true }) }).code,
+    "recovery_failed_latched",
+  );
+  assert.equal(
+    evaluateEnter({ state: "SETUP_ACTIVE", facts: validFacts({ apActive: true }) }).already,
+    true,
+  );
+  assert.equal(
+    evaluateEnter({ state: "SETUP_ACTIVE", facts: validFacts({ apActive: false }) }).code,
+    "state_facts_mismatch",
+  );
+  assert.equal(
+    evaluateExit({ state: "NORMAL", facts: validFacts({ apActive: false, startupBlocked: true }) }).code,
+    "recovery_failed_latched",
+  );
+  assert.equal(evaluateExit({ state: "NORMAL", facts: validFacts() }).already, true);
+  assert.equal(
+    evaluateExit({ state: "NORMAL", facts: validFacts({ apActive: true }) }).code,
+    "state_facts_mismatch",
+  );
+});
+
+// --- Stage 1R F2: strict STA confirmation -------------------------------------------
+
+const setupActive = (opts = {}) =>
+  make({ apActive: true, connectOutcome: "connected", ...opts }, { initialState: "SETUP_ACTIVE" });
+
+test("F2: connected + confirmed STA + AP inactive + current generation -> NORMAL", async () => {
+  const { adapter, controller } = setupActive();
+  const status = await controller.connectWifi(CREDS);
+  assert.equal(status.state, "NORMAL");
+  assert.equal(adapter.snapshot().staConfirmed, true);
+  assert.equal(adapter.snapshot().apActive, false);
+  assert.equal(adapter.snapshot().connectGeneration, 1);
+});
+
+test("F2: connected claim without confirmed STA -> no success, fail-closed landing", async () => {
+  const { adapter, controller } = setupActive({ connectStaConfirmed: false });
+  await rejectsWithCode(controller.connectWifi(CREDS), "connect_unconfirmed");
+  assert.notEqual(controller.getSetupModeStatus().state, "NORMAL");
+  assert.equal(controller.getSetupModeStatus().state, "RECOVERY_FAILED");
+  assert.equal(adapter.snapshot().apActive, false);
+});
+
+test("F2: connected + NM unavailable at confirmation -> fail-closed, no NORMAL", async () => {
+  const { adapter, controller } = setupActive();
+  const original = adapter.waitForConnectOutcome.bind(adapter);
+  adapter.waitForConnectOutcome = async () => {
+    const result = await original();
+    adapter.setFacts({ available: false });
+    return result;
+  };
+  await rejectsWithCode(controller.connectWifi(CREDS), "connect_unconfirmed");
+  assert.equal(controller.getSetupModeStatus().state, "RECOVERY_FAILED");
+});
+
+test("F2: connected + connecting=true at confirmation -> no premature success", async () => {
+  const { adapter, controller } = setupActive();
+  const original = adapter.waitForConnectOutcome.bind(adapter);
+  adapter.waitForConnectOutcome = async () => {
+    const result = await original();
+    adapter.setFacts({ connecting: true });
+    return result;
+  };
+  await rejectsWithCode(controller.connectWifi(CREDS), "connect_unconfirmed");
+  assert.equal(controller.getSetupModeStatus().state, "RECOVERY_FAILED");
+});
+
+test("F2: IPv4 alone (no staConfirmed) never proves a home connection", async () => {
+  const { adapter, controller } = setupActive({ connectStaConfirmed: false });
+  const original = adapter.waitForConnectOutcome.bind(adapter);
+  adapter.waitForConnectOutcome = async () => {
+    const result = await original();
+    adapter.setFacts({ ipv4Address: "192.168.0.10", staConfirmed: false });
+    return result;
+  };
+  await rejectsWithCode(controller.connectWifi(CREDS), "connect_unconfirmed");
+  assert.notEqual(controller.getSetupModeStatus().state, "NORMAL");
+});
+
+test("F2: stale previous-generation outcome is not accepted", async () => {
+  const { adapter, controller } = setupActive();
+  const original = adapter.waitForConnectOutcome.bind(adapter);
+  adapter.waitForConnectOutcome = async () => {
+    const result = await original();
+    return { ...result, generation: result.generation - 1 };
+  };
+  await rejectsWithCode(controller.connectWifi(CREDS), "connect_unconfirmed");
+  assert.equal(controller.getSetupModeStatus().state, "RECOVERY_FAILED");
+});
+
+test("F2: recovery_failed without adapter latch is terminal, not retryable via active AP", async () => {
+  const { adapter, controller } = setupActive({
+    connectOutcome: "recovery_failed",
+    connectSetsRetryBlocked: false,
+  });
+  const original = adapter.waitForConnectOutcome.bind(adapter);
+  adapter.waitForConnectOutcome = async () => {
+    const result = await original();
+    adapter.setFacts({ apActive: true }); // AP happens to be active again
+    return result;
+  };
+  await rejectsWithCode(controller.connectWifi(CREDS), "recovery_failed");
+  assert.equal(controller.getSetupModeStatus().state, "RECOVERY_FAILED");
+  // And it stays locked: no ordinary operation proceeds.
+  await rejectsWithCode(controller.exitSetupMode(), "recovery_failed_latched");
+});
+
+test("F2: ordinary reconcile does not clear an unconfirmed recovery lock; proven-safe facts do", async () => {
+  const { adapter, controller } = setupActive({
+    connectOutcome: "recovery_failed",
+    connectSetsRetryBlocked: false,
+  });
+  await rejectsWithCode(controller.connectWifi(CREDS), "recovery_failed");
+  assert.equal(controller.getSetupModeStatus().state, "RECOVERY_FAILED");
+  // Benign-looking idle facts (no AP, no STA, no latch) must NOT unlock.
+  adapter.setFacts({ apActive: false, staConfirmed: false, retryBlocked: false, deviceState: 30, ipv4Address: null });
+  assert.equal((await controller.reconcile()).state, "RECOVERY_FAILED");
+  await rejectsWithCode(controller.enterSetupMode(), "recovery_failed_latched");
+  // Proven-safe facts (confirmed STA connection) release the lock.
+  adapter.setFacts({ staConfirmed: true, apActive: false, deviceState: 100, ipv4Address: "192.168.0.10" });
+  assert.equal((await controller.reconcile()).state, "NORMAL");
+});
+
+// --- Stage 1R F3: lock retention across reconcile -------------------------------------
+
+async function until(condition, label) {
+  for (let i = 0; i < 200; i += 1) {
+    if (condition()) return;
+    await new Promise((r) => setImmediate(r));
+  }
+  throw new Error(`condition never met: ${label}`);
+}
+
+test("F3: reconcile during deactivation holds the lock until physical completion, then re-reads facts", async () => {
+  const gate = createDeferred();
+  const { adapter, controller } = make(
+    { apActive: true, deactivateGate: gate.promise },
+    { initialState: "SETUP_ACTIVE" },
+  );
+  const exiting = controller.exitSetupMode();
+  await until(() => adapter.calls.deactivateSetupAp === 1, "deactivate started");
+  const factsBefore = adapter.calls.getFacts;
+  const reconciling = controller.reconcile();
+  // New operations are rejected while the old one is still executing.
+  await rejectsWithCode(controller.enterSetupMode(), "operation_busy");
+  await rejectsWithCode(controller.connectWifi(CREDS), "operation_busy");
+  assert.equal(adapter.calls.activateSetupAp, 0);
+  assert.equal(adapter.calls.beginConnect, 0);
+  gate.resolve();
+  await rejectsWithCode(exiting, "stale_operation");
+  // Fresh facts were re-read after completion: AP inactive -> NORMAL.
+  assert.equal((await reconciling).state, "NORMAL");
+  assert.ok(adapter.calls.getFacts > factsBefore, "reconcile re-read facts after completion");
+  assert.equal(adapter.calls.deactivateSetupAp, 1);
+  assert.ok(adapter.maxConcurrentMutations <= 1);
+  // Lock released now: a new operation may run.
+  assert.equal((await controller.enterSetupMode()).state, "SETUP_ACTIVE");
+});
+
+test("F3: reconcile during connect holds the lock; late outcome cannot move state", async () => {
+  const gate = createDeferred();
+  const { adapter, controller } = setupActive({ connectOutcomeGate: gate.promise });
+  const connecting = controller.connectWifi(CREDS);
+  await until(() => adapter.calls.beginConnect === 1, "connect begun");
+  const reconciling = controller.reconcile();
+  await rejectsWithCode(controller.exitSetupMode(), "operation_busy");
+  await rejectsWithCode(controller.enterSetupMode(), "operation_busy");
+  assert.equal(adapter.calls.deactivateSetupAp, 0);
+  gate.resolve();
+  await rejectsWithCode(connecting, "stale_operation");
+  // The connect physically completed (STA confirmed, AP displaced);
+  // reconcile's fresh read derives NORMAL — but via reconcile, and the
+  // stale caller still saw stale_operation, not success.
+  assert.equal((await reconciling).state, "NORMAL");
+  assert.equal(adapter.calls.beginConnect, 1);
+  assert.equal(adapter.calls.deactivateSetupAp, 0);
+  assert.ok(adapter.maxConcurrentMutations <= 1);
+});
+
+test("F3: parallel reconciles apply in call order; older facts never overwrite newer", async () => {
+  const gate = createDeferred();
+  const { adapter, controller } = make({ apActive: true, getFactsGate: gate.promise });
+  const first = controller.reconcile(); // captures apActive=true facts, blocks on gate
+  await until(() => adapter.calls.getFacts === 1, "first reconcile reading");
+  adapter.setFacts({ apActive: false, staConfirmed: false, deviceState: 30, ipv4Address: null });
+  const second = controller.reconcile(); // must queue behind the first
+  gate.resolve();
+  assert.equal((await first).state, "SETUP_ACTIVE");
+  assert.equal((await second).state, "NORMAL");
+  assert.equal(controller.getSetupModeStatus().state, "NORMAL");
+});
+
+test("F3: facts error after an invalidated operation completes stays fail-closed (RECOVERY_FAILED + lock)", async () => {
+  const gate = createDeferred();
+  const { adapter, controller } = make({ activateGate: gate.promise });
+  const entering = controller.enterSetupMode();
+  await until(() => adapter.calls.activateSetupAp === 1, "activation started");
+  const reconciling = controller.reconcile();
+  adapter.getFactsError = new Error("network_manager_unavailable");
+  gate.resolve();
+  await rejectsWithCode(entering, "stale_operation");
+  await rejectsWithCode(reconciling, "facts_unavailable");
+  assert.equal(controller.getSetupModeStatus().state, "RECOVERY_FAILED");
+  adapter.getFactsError = null;
+  // Lock engages: benign idle facts do not unlock, ops stay rejected.
+  adapter.setFacts({ apActive: false, staConfirmed: false, deviceState: 30, ipv4Address: null });
+  assert.equal((await controller.reconcile()).state, "RECOVERY_FAILED");
+  await rejectsWithCode(controller.enterSetupMode(), "recovery_failed_latched");
+  assert.equal(adapter.calls.activateSetupAp, 1);
+  assert.ok(adapter.maxConcurrentMutations <= 1);
+});
+
+test("F3: coalescing still works for ordinary non-invalidated operations", async () => {
+  const gate = createDeferred();
+  const { adapter, controller } = make({ activateGate: gate.promise });
+  const first = controller.enterSetupMode();
+  const second = controller.enterSetupMode();
+  gate.resolve();
+  assert.equal((await first).state, "SETUP_ACTIVE");
+  assert.equal((await second).state, "SETUP_ACTIVE");
+  assert.equal(adapter.calls.activateSetupAp, 1);
 });
