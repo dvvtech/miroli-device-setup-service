@@ -200,6 +200,12 @@ export class NetworkManagerDbusAdapter {
   #nmWatchUnsubscribe = null;
   #nmWatchPromise = null;
   #nmWatchGeneration = 0;
+  // Stage 4K-F-R1: set when a watch (re)installation is requested while
+  // a registration is still in flight. Consumed by exactly one retry
+  // when that registration rejects, and cleared whenever a new attempt
+  // starts — so a failure episode produces at most one retry per
+  // explicit opportunity, never a loop.
+  #nmWatchRetryRequested = false;
   #nmRecovery = null;
   #adapterClosed = false;
   // D10-R1: a forced reconciliation requested while a connect attempt
@@ -499,11 +505,11 @@ export class NetworkManagerDbusAdapter {
    * read-only status remains available while connect stays blocked.
    */
   async reconcileStartupOnce({ force = false } = {}) {
-    // Stage 4K-F (F3): if an earlier watch registration failed (AddMatch
-    // rejected), this explicit reconciliation is the next real
-    // opportunity to re-install it — one bounded attempt per call, never
-    // a retry loop. A watch already installed or still registering is
-    // left untouched, and a client without the watch is unaffected.
+    // Stage 4K-F/-R1 (F3): if an earlier watch registration failed, this
+    // explicit reconciliation is a real opportunity to re-install it.
+    // A still-pending registration latches exactly one retry (consumed
+    // when it settles, see #ensureNmRestartWatch); an installed watch
+    // is left untouched and a client without the watch is unaffected.
     this.#ensureNmRestartWatch();
     // Stage 4J (D9): concurrent callers share the single in-flight startup
     // reconciliation (readiness wait + bounded retries) — reconciliation
@@ -558,6 +564,9 @@ export class NetworkManagerDbusAdapter {
   startNmRestartWatch() {
     if (this.#nmWatchUnsubscribe || this.#nmWatchPromise) return () => this.stopNmRestartWatch();
     if (typeof this.#client.watchNmRestarts !== "function") return () => {};
+    // Starting a fresh attempt consumes any latched retry request: that
+    // attempt IS the retry, and its own failure must not chain another.
+    this.#nmWatchRetryRequested = false;
     const generation = ++this.#nmWatchGeneration;
     let registration;
     try {
@@ -584,23 +593,46 @@ export class NetworkManagerDbusAdapter {
           return;
         }
         this.#nmWatchPromise = null;
+        this.#nmWatchRetryRequested = false;
         if (typeof unsubscribe === "function") this.#nmWatchUnsubscribe = unsubscribe;
       },
       (error) => {
-        if (generation === this.#nmWatchGeneration) this.#nmWatchPromise = null;
+        const current = generation === this.#nmWatchGeneration;
+        if (current) this.#nmWatchPromise = null;
         if (!this.#adapterClosed) {
           this.#logger?.warn?.("could not watch for NetworkManager restarts; will retry at the next reconciliation",
             { code: error?.code ?? error?.name });
+        }
+        // Stage 4K-F-R1: an installation was requested while this attempt
+        // was in flight (production startup: startNmRestartWatch, then
+        // reconcileStartupOnce). The pending attempt has now settled
+        // failed, so run exactly one replacement attempt now — the
+        // request was latched against a real opportunity and is consumed
+        // here; a stale (superseded/stopped) attempt never retries.
+        if (current && !this.#adapterClosed && this.#nmWatchRetryRequested) {
+          this.#nmWatchRetryRequested = false;
+          this.startNmRestartWatch();
         }
       },
     );
     return () => this.stopNmRestartWatch();
   }
 
-  /** Re-install the NM restart watch when none is installed/registering. */
-  #ensureNmRestartWatch() {
+  /**
+   * Re-install the NM restart watch when none is installed. If a
+   * registration is still in flight, `latchRetryOnPending` records one
+   * retry request to be consumed when that attempt settles (R1); the
+   * readiness-point call passes false, because that opportunity only
+   * starts an attempt when the previous one has already settled and
+   * must not chain an extra retry onto a still-pending attempt.
+   */
+  #ensureNmRestartWatch(latchRetryOnPending = true) {
     if (this.#adapterClosed) return;
-    if (this.#nmWatchUnsubscribe || this.#nmWatchPromise) return;
+    if (this.#nmWatchUnsubscribe) return;
+    if (this.#nmWatchPromise) {
+      if (latchRetryOnPending) this.#nmWatchRetryRequested = true;
+      return;
+    }
     if (typeof this.#client.watchNmRestarts !== "function") return;
     this.startNmRestartWatch();
   }
@@ -608,6 +640,7 @@ export class NetworkManagerDbusAdapter {
   stopNmRestartWatch() {
     this.#nmWatchGeneration += 1;
     this.#nmWatchPromise = null;
+    this.#nmWatchRetryRequested = false;
     const unsubscribe = this.#nmWatchUnsubscribe;
     this.#nmWatchUnsubscribe = null;
     try { unsubscribe?.(); } catch { /* already gone underneath us */ }
@@ -802,6 +835,12 @@ export class NetworkManagerDbusAdapter {
         0,
       );
     }
+    // Stage 4K-F-R1: NetworkManager/D-Bus provably answered, so this is
+    // the real opportunity to (re)install the restart watch. If the
+    // initial registration already settled failed, a fresh attempt
+    // starts now; if it is still pending, the retry latched by the
+    // reconcileStartupOnce entry point fires when it settles.
+    this.#ensureNmRestartWatch(false);
     for (let attempt = 1; ; attempt += 1) {
       try {
         const result = await this.#attemptStartupReconciliation();

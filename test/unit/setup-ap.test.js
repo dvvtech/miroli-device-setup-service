@@ -1864,3 +1864,182 @@ test("D10-R2-2: a signal during the trailing pass latches one further pass, sequ
   assert.equal(client.mutations().filter((c) => c.m === "activate").length, 0,
     "no trailing reconciliation activates the Setup AP");
 });
+
+// --- Stage 4K-F-R1: watch re-registration after a failed initial AddMatch ----
+
+/**
+ * FakeClient whose watchNmRestarts registrations are settled manually by
+ * the test: each call records its callback and returns a promise the
+ * test resolves (with an unsubscribe spy) or rejects. NetworkManager
+ * itself is available (readiness probe passes), mirroring the production
+ * sequence where the bus exists but the first AddMatch fails.
+ */
+function controllableWatchClient() {
+  const { client, state } = watchableClient();
+  state.available = true;
+  const watch = { calls: 0, callbacks: [], pending: [], unsubscribed: 0 };
+  client.watchNmRestarts = (callback) => {
+    watch.calls += 1;
+    watch.callbacks.push(callback);
+    return new Promise((resolve, reject) => {
+      watch.pending.push({
+        resolve: () => resolve(() => { watch.unsubscribed += 1; }),
+        reject,
+      });
+    });
+  };
+  return { client, state, watch };
+}
+
+function addMatchBoom() {
+  return Object.assign(new Error("AddMatch boom"), { code: "network_manager_unavailable" });
+}
+
+test("4K-F-R1-1: failed initial AddMatch is retried automatically once NM is available (production sequence)", async () => {
+  const logs = [];
+  const { client, state, watch } = controllableWatchClient();
+  const clock = fakeClock();
+  const adapter = startupAdapter(client, {
+    logger: {
+      info: () => {}, debug: () => {}, error: () => {},
+      warn: (...items) => logs.push(items.join(" ")),
+    },
+    startupOptions: {
+      sleep: clock.sleep, now: clock.nowFn,
+      readinessTimeoutMs: 300, readinessPollIntervalMs: 100, probeTimeoutMs: 50,
+    },
+  });
+
+  // Production order: watch first, reconciliation immediately after —
+  // the first registration is still pending when reconciliation starts.
+  adapter.startNmRestartWatch();
+  assert.equal(watch.calls, 1, "initial registration attempt started");
+  const reconciling = adapter.reconcileStartupOnce();
+
+  watch.pending[0].reject(addMatchBoom());
+  await until(() => watch.calls >= 2, "automatic retry registration started without another reconcile call");
+  assert.equal(watch.calls, 2, "exactly one automatic retry from the latched request");
+  assert.match(logs.join("\n"), /could not watch for NetworkManager restarts/u,
+    "the initial failure stays diagnosable");
+
+  watch.pending[1].resolve(); // replacement registration confirms
+  assert.equal((await reconciling).action, "idle", "startup reconciliation itself was unaffected");
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(watch.calls, 2, "successful retry does not register again");
+
+  // The retried watcher is the live one: its signal drives normal D10 recovery.
+  watch.callbacks[1]();
+  await until(() => state.closeCalls >= 1, "retried watcher triggered NM recovery");
+  assert.equal(watch.unsubscribed, 1, "recovery unsubscribed the retried watch before re-subscribing");
+  assert.equal(watch.calls, 3, "recovery re-subscribes exactly once");
+  watch.pending[2].resolve();
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(client.mutations().filter((c) => c.m === "activate").length, 0,
+    "NM (re)appearance alone never activates the Setup AP");
+});
+
+test("4K-F-R1-2: successful initial registration never re-registers (no duplicate AddMatch/callback)", async () => {
+  const { client, watch } = controllableWatchClient();
+  const adapter = d10Adapter(client);
+
+  adapter.startNmRestartWatch();
+  const reconciling = adapter.reconcileStartupOnce();
+  watch.pending[0].resolve();
+  assert.equal((await reconciling).action, "idle");
+  await new Promise((resolve) => setImmediate(resolve));
+
+  adapter.startNmRestartWatch(); // redundant explicit starts...
+  adapter.startNmRestartWatch();
+  await adapter.reconcileStartupOnce(); // ...and a repeat reconciliation entry
+  assert.equal(client.profiles.has("/Settings/91"), true);
+  assert.equal(watch.calls, 1, "installed watch is reused; no second registration");
+  assert.equal(watch.callbacks.length, 1, "exactly one live callback");
+});
+
+test("4K-F-R1-3: parallel installation requests share the single in-flight registration", async () => {
+  const { client, watch } = controllableWatchClient();
+  const adapter = d10Adapter(client);
+
+  adapter.startNmRestartWatch();
+  adapter.startNmRestartWatch();
+  const [a, b] = await Promise.all([
+    Promise.resolve(adapter.reconcileStartupOnce()),
+    Promise.resolve(adapter.reconcileStartupOnce()),
+    Promise.resolve().then(() => adapter.startNmRestartWatch()),
+  ].map((p) => p.catch(() => null)));
+  assert.equal(watch.calls, 1, "parallel starts/reconciles created no duplicate registration");
+  assert.ok(a?.action || b?.action, "callers still completed");
+
+  watch.pending[0].resolve();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(watch.calls, 1, "settling the shared registration installed exactly one watch");
+  assert.equal(watch.callbacks.length, 1);
+});
+
+test("4K-F-R1-4: repeated registration failures stay bounded (no infinite retry loop)", async () => {
+  const logs = [];
+  const { client, state } = watchableClient();
+  state.available = true;
+  let watchCalls = 0;
+  client.watchNmRestarts = async () => { watchCalls += 1; throw addMatchBoom(); };
+  const clock = fakeClock();
+  const adapter = startupAdapter(client, {
+    logger: {
+      info: () => {}, debug: () => {}, error: () => {},
+      warn: (...items) => logs.push(items.join(" ")),
+    },
+    startupOptions: {
+      sleep: clock.sleep, now: clock.nowFn,
+      readinessTimeoutMs: 300, readinessPollIntervalMs: 100, probeTimeoutMs: 50,
+    },
+  });
+
+  adapter.startNmRestartWatch();
+  const result = await adapter.reconcileStartupOnce();
+  assert.equal(result.action, "idle", "watch failure never blocks or fails startup reconciliation");
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  const settledCalls = watchCalls;
+  assert.ok(settledCalls >= 1 && settledCalls <= 3,
+    `bounded attempts only (initial + latched/readiness retry), got ${settledCalls}`);
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(watchCalls, settledCalls, "no further attempts without a new real opportunity");
+  assert.match(logs.join("\n"), /could not watch for NetworkManager restarts/u,
+    "failures remain diagnosable in the log");
+});
+
+test("4K-F-R1-5: shutdown during a pending retry leaves no subscription, callback or retry behind", async () => {
+  // (a) Close while the automatic retry registration is in flight.
+  const { client, state, watch } = controllableWatchClient();
+  const adapter = d10Adapter(client);
+  adapter.startNmRestartWatch();
+  const reconciling = adapter.reconcileStartupOnce();
+  watch.pending[0].reject(addMatchBoom());
+  await until(() => watch.calls >= 2, "retry registration in flight");
+  adapter.close();
+  assert.equal(state.closeCalls, 1, "adapter close reached the client");
+
+  watch.pending[1].resolve(); // late confirmation of the stopped attempt
+  await reconciling.catch(() => {});
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(watch.unsubscribed, 1, "late-arriving unsubscribe is invoked immediately, not stored");
+  assert.equal(watch.calls, 2, "no further registration after shutdown");
+
+  const closeCallsAfterClose = state.closeCalls;
+  watch.callbacks[1](); // a stale callback firing after shutdown is inert
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(state.closeCalls, closeCallsAfterClose, "stale callback triggers no recovery after close");
+  assert.deepEqual(await adapter.onNetworkManagerReappeared(), { action: "closed" });
+
+  // (b) Close while the INITIAL registration is pending, then it rejects:
+  // the latched retry request must not survive shutdown.
+  const second = controllableWatchClient();
+  const adapter2 = d10Adapter(second.client);
+  adapter2.startNmRestartWatch();
+  const reconciling2 = adapter2.reconcileStartupOnce();
+  adapter2.close();
+  second.watch.pending[0].reject(addMatchBoom());
+  await reconciling2.catch(() => {});
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(second.watch.calls, 1, "rejection after shutdown triggers no retry registration");
+  assert.equal(second.watch.unsubscribed, 0, "no subscription was ever installed");
+});
