@@ -59,6 +59,7 @@ class FakeNmClient {
     };
     this.apActivateGate = null; // deferred awaited only for AP activations
     this.staActivateGate = null; // deferred awaited only for STA activations
+    this.getActiveConnectionGate = null; // deferred awaited in getActiveConnection
     this.autoconnectProfilePath = null; // profile NM autoconnects on AP deactivate
     this.activateError = null;
     this.failTempActivation = false;
@@ -92,6 +93,16 @@ class FakeNmClient {
   // Test helper: activate an arbitrary profile path, bypassing gates.
   forceActive(connectionPath) { return this.#installActive(connectionPath); }
 
+  // Simulate a NetworkManager restart — all active connections of
+  // the old incarnation are gone; profiles (keyfiles) persist. Optionally
+  // the new incarnation already autoconnected the home profile.
+  simulateNmRestart({ homeActive = false } = {}) {
+    this.actives.clear();
+    this.device.state = 30;
+    this.device.mode = 2;
+    if (homeActive) this.#installActive("/Settings/Home");
+  }
+
   async getDevices() {
     if (this.devicesError) throw this.devicesError;
     return [
@@ -108,7 +119,15 @@ class FakeNmClient {
   async getActiveConnections() { return [...this.actives.values()]; }
 
   async getActiveConnection(path) {
-    const active = this.actives.get(path);
+    const live = this.actives.get(path);
+    // Capture the snapshot at call time: a gated read returns the
+    // pre-restart snapshot after the gate opens (straddling reply).
+    const active = live ? {
+      ...live,
+      devices: [...live.devices],
+      ipv4Addresses: live.ipv4Addresses.map((a) => ({ ...a })),
+    } : null;
+    if (this.getActiveConnectionGate) await this.getActiveConnectionGate.promise;
     if (!active) {
       const error = new Error("UnknownObject");
       error.name = "DBusError";
@@ -781,4 +800,179 @@ test("diagnostics: getFacts exposes last STA restore outcome and pending flag", 
   assert.equal(idle.apDeactivated, false);
   assert.equal(idle.staRestoreOutcome, "not-applicable");
   assert.equal((await adapter.getFacts()).staRestoreOutcome, null, "no-op does not rewrite history");
+});
+
+// =====================================================================
+// Stage 2A-R2: NM generation safety during STA restoration.
+// =====================================================================
+
+async function startGatedRestore(client, adapter) {
+  await adapter.activateSetupAp();
+  client.staActivateGate = deferred();
+  const promise = adapter.deactivateSetupAp();
+  assert.equal(
+    await waitUntil(() => client.calls.activateConnection.includes("/Settings/Home")),
+    true,
+    "raw STA activation was issued and is pending",
+  );
+  return { promise };
+}
+
+test("R2 late raw success after NM restart is discarded; no retry, no false restored", async () => {
+  const client = new FakeNmClient();
+  const adapter = makeAdapter(client);
+  const { promise: result } = await startGatedRestore(client, adapter);
+  client.simulateNmRestart({ homeActive: false });
+  await adapter.onNetworkManagerReappeared();
+  const facts = await result;
+  assert.equal(facts.apDeactivated, true);
+  assert.equal(facts.staRestoreOutcome, "restore-failed");
+  assert.equal(facts.staConfirmed, false);
+  // The orphaned pre-restart call now settles successfully in the fake
+  // (in reality its bus was dropped). It must not be retried, must not
+  // rewrite the recorded outcome, and must not crash anything.
+  client.staActivateGate.resolve();
+  await tick(30);
+  assert.equal(
+    client.calls.activateConnection.filter((p) => p === "/Settings/Home").length, 1,
+    "no automatic repeat of the mutating call",
+  );
+  assert.equal((await adapter.getFacts()).staRestoreOutcome, "restore-failed");
+});
+
+test("R2 late raw rejection after NM restart is swallowed, outcome stays honest", async () => {
+  const client = new FakeNmClient();
+  const adapter = makeAdapter(client);
+  const { promise: result } = await startGatedRestore(client, adapter);
+  client.simulateNmRestart({ homeActive: false });
+  await adapter.onNetworkManagerReappeared();
+  const facts = await result;
+  assert.equal(facts.staRestoreOutcome, "restore-failed");
+  const boom = new Error("late failure from dead incarnation");
+  boom.code = "network_manager_unavailable";
+  client.activateError = boom;
+  client.staActivateGate.resolve();
+  await tick(30); // an unhandled rejection here would fail the test run
+  assert.equal((await adapter.getFacts()).staRestoreOutcome, "restore-failed");
+  assert.equal(
+    client.calls.activateConnection.filter((p) => p === "/Settings/Home").length, 1,
+  );
+});
+
+test("R2 restart during confirmation polling: stale Activated snapshot cannot create restored", async () => {
+  const client = new FakeNmClient();
+  const adapter = makeAdapter(client);
+  await adapter.activateSetupAp();
+  client.getActiveConnectionGate = deferred();
+  const result = adapter.deactivateSetupAp();
+  // Restore raw call succeeds and installs STA; the first confirmation
+  // poll captures its Activated snapshot, then blocks on the gate.
+  assert.equal(await waitUntil(
+    () => client.calls.activateConnection.includes("/Settings/Home"),
+  ), true);
+  await tick(30);
+  client.simulateNmRestart({ homeActive: false });
+  await adapter.onNetworkManagerReappeared();
+  client.getActiveConnectionGate.resolve(); // stale snapshot delivered now
+  const facts = await result;
+  assert.equal(facts.apDeactivated, true);
+  assert.equal(facts.staRestoreOutcome, "restore-failed", "stale poll snapshot must not claim restored");
+  assert.equal(facts.staConfirmed, false);
+});
+
+test("R2 restart during polling with STA truly back in new incarnation: fresh facts confirm restored", async () => {
+  const client = new FakeNmClient();
+  const adapter = makeAdapter(client);
+  await adapter.activateSetupAp();
+  client.getActiveConnectionGate = deferred();
+  const result = adapter.deactivateSetupAp();
+  assert.equal(await waitUntil(
+    () => client.calls.activateConnection.includes("/Settings/Home"),
+  ), true);
+  await tick(30);
+  client.simulateNmRestart({ homeActive: true }); // new incarnation autoconnected Home
+  await adapter.onNetworkManagerReappeared();
+  client.getActiveConnectionGate.resolve();
+  const facts = await result;
+  assert.equal(facts.staRestoreOutcome, "restored");
+  assert.equal(facts.staConfirmed, true);
+  assert.equal(
+    client.calls.activateConnection.filter((p) => p === "/Settings/Home").length, 1,
+    "confirmation came from fresh facts, not a repeated mutation",
+  );
+});
+
+test("R2 several consecutive NM restarts during one restoration: generation advances, still no false restored", async () => {
+  const client = new FakeNmClient();
+  const adapter = makeAdapter(client);
+  const generationBefore = (await adapter.getFacts()).nmGeneration;
+  const { promise: result } = await startGatedRestore(client, adapter);
+  client.simulateNmRestart({ homeActive: false });
+  await adapter.onNetworkManagerReappeared();
+  client.simulateNmRestart({ homeActive: false });
+  await adapter.onNetworkManagerReappeared();
+  const facts = await result;
+  assert.equal(facts.staRestoreOutcome, "restore-failed");
+  assert.ok(
+    (await adapter.getFacts()).nmGeneration >= generationBefore + 2,
+    "each restart pass advances the NM generation",
+  );
+  client.staActivateGate.resolve();
+  await tick(30);
+  assert.equal(
+    client.calls.activateConnection.filter((p) => p === "/Settings/Home").length, 1,
+  );
+  // Adapter remains usable against the current incarnation.
+  assert.equal((await adapter.activateSetupAp()).apActive, true);
+});
+
+test("R2 NM restart reconciliation does not run parallel to pending STA restoration", async () => {
+  const client = new FakeNmClient();
+  const adapter = makeAdapter(client);
+  const { promise: result } = await startGatedRestore(client, adapter);
+  client.simulateNmRestart({ homeActive: false });
+  const recovery = await adapter.onNetworkManagerReappeared();
+  assert.equal(recovery.action, "reconciliation-deferred");
+  client.staActivateGate.resolve();
+  const facts = await result;
+  assert.equal(facts.apDeactivated, true);
+  // After the slot freed, the deferred forced reconciliation runs on
+  // its own; facts remain readable and consistent afterwards.
+  await tick(50);
+  const after = await adapter.getFacts();
+  assert.equal(after.apActive, false);
+  assert.equal(after.retryBlocked, false);
+});
+
+test("R2 shutdown during STA restoration wait: late rejection settles honestly, nothing claimed", async () => {
+  const client = new FakeNmClient();
+  const adapter = makeAdapter(client);
+  const { promise: result } = await startGatedRestore(client, adapter);
+  result.catch(() => {});
+  adapter.close();
+  const boom = new Error("bus gone at shutdown");
+  boom.code = "network_manager_unavailable";
+  client.activateError = boom;
+  client.staActivateGate.resolve();
+  assert.equal(
+    await waitUntil(async () => !(await adapter.getFacts()).connecting),
+    true,
+    "physical operation settles even after close()",
+  );
+  const facts = await adapter.getFacts();
+  assert.equal(facts.staRestorePending, false);
+  assert.equal(facts.staRestoreOutcome, "restore-failed");
+  assert.equal(facts.staConfirmed, false);
+});
+
+test("R2 raw success in same generation but STA not verified in fresh facts: no restored claim", async () => {
+  const client = new FakeNmClient();
+  const adapter = makeAdapter(client);
+  await adapter.activateSetupAp();
+  // Home profile stops verifying as STA before restoration runs.
+  client.profiles.get("/Settings/Home")["802-11-wireless"].mode = "ap";
+  const facts = await adapter.deactivateSetupAp();
+  assert.equal(facts.apDeactivated, true);
+  assert.equal(facts.staRestoreOutcome, "restore-failed");
+  assert.equal(facts.staConfirmed, false);
 });
