@@ -3,6 +3,7 @@ import { createNetworkManagerAdapter } from "../network/create-network-manager-a
 import { SetupSessionManager } from "../setup/session-manager.js";
 import { SetupStateMachine } from "../setup/state-machine.js";
 import { createSetupServer } from "./api-server.js";
+import { DynamicListenerController, SETUP_AP_ADDRESS } from "./dynamic-listener-controller.js";
 
 const DEFAULT_HOST = "192.168.4.1";
 const FORBIDDEN_HOSTS = new Set(["0.0.0.0", "::", "[::]", "localhost"]);
@@ -117,6 +118,10 @@ export function parseProductionConfig(env = process.env) {
     listenerGate: env.MIROLI_LISTENER_GATE === "1",
     setupMode: env.MIROLI_SETUP_MODE === "1",
     radioGate: env.MIROLI_RADIO_GATE === "1",
+    // Stage 2C: capability gate, exact "1" only, same env name the
+    // Helper uses. Web-side semantics are documented in
+    // docs/architecture/stage2c-web-integration.md (compatibility table).
+    setupControllerGate: env.MIROLI_SETUP_CONTROLLER_GATE === "1",
   });
 }
 
@@ -144,6 +149,12 @@ export function createProductionServer({
   listenerGate = false,
   setupMode = false,
   radioGate = false,
+  setupControllerGate = false,
+  // Test seam (mirrors loopbackTestHost): inject a fake network adapter
+  // instead of the Unix-socket Helper adapter. Production entrypoints
+  // never pass this; without it the adapter is ALWAYS the Helper IPC one.
+  networkAdapter = null,
+  dynamicPollIntervalMs = undefined,
   loopbackTestHost = null,
   logger = null,
   // D10 deferred bind; `false` restores the single-attempt behaviour.
@@ -155,19 +166,51 @@ export function createProductionServer({
   if (!Number.isInteger(port) || port < 0 || port > 65535) {
     throw configError("HTTP port must be an integer between 0 and 65535");
   }
-  const adapter = createNetworkManagerAdapter({ mode: "unix-socket", socketPath });
+  const adapter = networkAdapter ?? createNetworkManagerAdapter({ mode: "unix-socket", socketPath });
+  // Stage 2C dynamic mode (capability ON): the SMC — not env flags — is
+  // the setup-mode authority. The HTTP server is created with both
+  // legacy gates internally open so startListener() can be driven by the
+  // DynamicListenerController; the operator-facing MIROLI_LISTENER_GATE
+  // remains the master switch (checked in start() below), and
+  // MIROLI_SETUP_MODE is superseded by SMC state. With the capability
+  // OFF this block is inert and legacy semantics are unchanged.
+  const dynamic = setupControllerGate === true;
   const server = createSetupServer({
     adapter,
     sessions: new SetupSessionManager(),
-    stateMachine: new SetupStateMachine({ initialState: setupMode ? "SETUP_READY" : "NORMAL" }),
-    listenerGate,
-    setupMode,
+    stateMachine: new SetupStateMachine({
+      // Dynamic mode: routes are reachable only while bound (AP
+      // confirmed), so SETUP_READY is the honest boot state when the
+      // operator gate is open; with it closed nothing is reachable.
+      initialState: dynamic ? (listenerGate ? "SETUP_READY" : "NORMAL") : (setupMode ? "SETUP_READY" : "NORMAL"),
+    }),
+    listenerGate: dynamic ? true : listenerGate,
+    setupMode: dynamic ? true : setupMode,
     radioGate,
     host,
     port,
     ...(loopbackTestHost ? { loopbackTestHost, allowedHosts: [loopbackTestHost, "localhost"] } : {}),
     logger,
   });
+  const dynamicListener = dynamic
+    ? new DynamicListenerController({
+        getSetupModeStatus: typeof adapter.getSetupModeStatus === "function"
+          ? () => adapter.getSetupModeStatus()
+          : async () => null,
+        getFacts: () => adapter.getStatus(),
+        startListener: () => server.startListener(),
+        stopListener: () => server.stopListener(),
+        isListening: () => server.listening,
+        // Facts always describe the AP interface address (192.168.4.1);
+        // in loopback test mode only the BIND is redirected. In
+        // production a configured host other than the AP address fails
+        // the predicate's production pin and never binds.
+        expectedApAddress: loopbackTestHost ? SETUP_AP_ADDRESS : host,
+        requireProductionApAddress: !loopbackTestHost,
+        ...(dynamicPollIntervalMs !== undefined ? { pollIntervalMs: dynamicPollIntervalMs } : {}),
+        logger,
+      })
+    : null;
 
   const bindWaitOptions = bindWait === false ? null : {
     initialDelayMs: positiveDelay(bindWait?.initialDelayMs, DEFAULT_BIND_WAIT_INITIAL_DELAY_MS),
@@ -182,9 +225,22 @@ export function createProductionServer({
   return {
     adapter,
     server,
-    config: Object.freeze({ socketPath, host, port, listenerGate, setupMode, radioGate, loopbackTestHost }),
+    dynamicListener,
+    config: Object.freeze({
+      socketPath, host, port, listenerGate, setupMode, radioGate, loopbackTestHost, setupControllerGate,
+    }),
     get listening() { return server.listening; },
     async start() {
+      if (dynamic) {
+        // Stage 2C: stay alive and let the controller decide. With the
+        // operator listener gate closed the controller never binds —
+        // and, unlike legacy mode, this is NOT the exit-78 path: the
+        // process remains up (diagnostics/polling) with no listener.
+        if (listenerGate) dynamicListener.start();
+        return server.listening
+          ? server.address()
+          : { address: loopbackTestHost ?? host, port, listening: false };
+      }
       // ListenerBindingPolicy (inside createSetupServer) refuses to bind
       // unless both the listener gate and setup mode are on
       // (ListenerGateError, propagated immediately — never deferred).
@@ -209,6 +265,7 @@ export function createProductionServer({
     async stop() {
       if (stopped) return;
       stopped = true;
+      if (dynamicListener) await dynamicListener.stop();
       // Abort a pending deferred-bind wait so shutdown during the wait
       // rejects start() promptly instead of hanging until the next retry.
       bindAbortController?.abort();
@@ -236,7 +293,13 @@ export async function runProductionMain({
   onSignal("SIGTERM", shutdown);
   try {
     const address = await app.start();
-    log(`miroli-setup-web listening on http://${address.address}:${address.port}`);
+    if (app.config.setupControllerGate) {
+      // Dynamic mode: the listener binds/unbinds with SMC-confirmed AP
+      // state; "listening" at this instant is not the steady state.
+      log(`miroli-setup-web running with dynamic listener (configured http://${address.address}:${address.port}, bound=${app.listening})`);
+    } else {
+      log(`miroli-setup-web listening on http://${address.address}:${address.port}`);
+    }
     return app;
   } catch (error) {
     // Shutdown aborted a pending deferred-bind wait: the shutdown path

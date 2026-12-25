@@ -1,0 +1,291 @@
+// Stage 2C mock integration: real HelperService + SMC + MockSetupModeAdapter
+// behind a Web-shaped adapter (in-process transport, no sockets, no radio).
+// Exercises: dynamic listener bind/unbind, unified SMC connect path with
+// HTTP 202, preflight refusals, terminal recovery, helper-loss unbind/rebind.
+import test from "node:test";
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { SetupModeController } from "../../helper/setup-mode/controller.js";
+import { MockSetupModeAdapter, createDeferred } from "../../helper/setup-mode/mock-adapter.js";
+import { SetupModeControlService } from "../../helper/control/setup-mode-control-service.js";
+import { HelperService } from "../../helper/service/helper-service.js";
+import { encodeHelperRequest, parseHelperResponse } from "../../helper/protocol/helper-protocol.js";
+import { createProductionServer } from "../../src/server/production-main.js";
+
+const tick = (ms = 10) => new Promise((resolve) => setTimeout(resolve, ms));
+async function waitUntil(predicate, timeoutMs = 4000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await predicate()) return true;
+    await tick(10);
+  }
+  return false;
+}
+
+// Web-facing adapter whose operations travel the actual legacy Helper
+// wire protocol (encode → HelperService.handle → parse), exactly like
+// UnixSocketNetworkManagerAdapter does over the socket.
+class HarnessAdapter {
+  #helper;
+  #smcAdapter;
+  outcome = null;
+  helperDown = false;
+
+  constructor(helper, smcAdapter) {
+    this.#helper = helper;
+    this.#smcAdapter = smcAdapter;
+  }
+
+  async #call(operation, payload = {}) {
+    if (this.helperDown) {
+      throw Object.assign(new Error("helper down"), { code: "helper_unavailable" });
+    }
+    const requestId = randomUUID();
+    const frame = await this.#helper.handle(encodeHelperRequest({ requestId, operation, payload }));
+    if (!frame) throw Object.assign(new Error("helper down"), { code: "helper_unavailable" });
+    return parseHelperResponse(frame, requestId);
+  }
+
+  getStatus() { return this.#call("get-status"); }
+  getSetupModeStatus() { return this.#call("get-setup-mode-status"); }
+  async scanWifi() { return []; }
+  tryConnect(credentials) { return this.#call("try-connect", credentials); }
+  // Web must NEVER gain mode mutations through this surface.
+  enterSetupMode = undefined;
+  exitSetupMode = undefined;
+}
+
+async function makeStack(adapterOptions = {}) {
+  const smcAdapter = new MockSetupModeAdapter(adapterOptions);
+  const harnessHolder = {};
+  // Adapter-port getStatus for HelperService "get-status": shaped like the
+  // production adapter's status, sourced from mock snapshot + tracked outcome.
+  smcAdapter.getStatus = async () => {
+    const s = smcAdapter.snapshot();
+    return {
+      available: s.available,
+      wifiState: s.apActive ? "ap" : "managed",
+      interface: "wlan0",
+      activeConnection: null,
+      ipv4Address: s.ipv4Address,
+      deviceState: s.deviceState,
+      connecting: s.connecting,
+      connectGeneration: s.connectGeneration,
+      connectOutcome: harnessHolder.outcome ?? null,
+      apActive: s.apActive,
+    };
+  };
+  const originalWait = smcAdapter.waitForConnectOutcome.bind(smcAdapter);
+  smcAdapter.waitForConnectOutcome = async () => {
+    const result = await originalWait();
+    harnessHolder.outcome = result.outcome;
+    return result;
+  };
+  const controller = new SetupModeController({ adapter: smcAdapter });
+  const control = new SetupModeControlService({ controller });
+  await control.reconcileAndNote();
+  const helper = new HelperService({
+    adapter: smcAdapter,
+    getSetupModeStatus: () => control.getStatusSnapshot(),
+    setupController: controller,
+    smcConnectAcceptanceMs: 2_000,
+    smcConnectPollMs: 5,
+  });
+  const harness = new HarnessAdapter(helper, smcAdapter);
+  return { smcAdapter, controller, control, helper, harness };
+}
+
+async function makeApp(t, adapterOptions = {}, appOptions = {}) {
+  const stack = await makeStack(adapterOptions);
+  const app = createProductionServer({
+    socketPath: "/unused/helper.sock",
+    networkAdapter: stack.harness,
+    setupControllerGate: true,
+    listenerGate: true,
+    radioGate: true,
+    loopbackTestHost: "127.0.0.1",
+    port: 0,
+    dynamicPollIntervalMs: 15,
+    ...appOptions,
+  });
+  t.after(() => app.stop());
+  return { ...stack, app };
+}
+
+async function sessionCookie(baseUrl) {
+  const bootstrap = await (await fetch(`${baseUrl}/api/v1/bootstrap`)).json();
+  const res = await fetch(`${baseUrl}/api/v1/session`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ token: bootstrap.token }),
+  });
+  assert.equal(res.status, 201);
+  return res.headers.get("set-cookie").split(";", 1)[0];
+}
+
+function baseUrlOf(app) {
+  const address = app.server.server.address();
+  return `http://127.0.0.1:${address.port}`;
+}
+
+async function connectPost(baseUrl, cookie, password = "synthetic-test-secret") {
+  return fetch(`${baseUrl}/api/v1/wifi/connect`, {
+    method: "POST",
+    headers: { cookie, "content-type": "application/json" },
+    body: JSON.stringify({ ssid: "Example-Home", password, security: "WPA2-PSK" }),
+  });
+}
+
+test("capability ON + SMC NORMAL: Web process alive, listener absent until SMC enters setup", async (t) => {
+  const { app, controller } = await makeApp(t);
+  const address = await app.start();
+  assert.equal(address.listening, false);
+  await tick(80);
+  assert.equal(app.listening, false, "NORMAL never binds");
+  assert.equal(app.dynamicListener.bound, false);
+
+  await controller.enterSetupMode();
+  assert.equal(await waitUntil(() => app.listening), true, "binds once SETUP_ACTIVE + facts confirm");
+  const cookie = await sessionCookie(baseUrlOf(app));
+  const status = await (await fetch(`${baseUrlOf(app)}/api/v1/status`, { headers: { cookie } })).json();
+  assert.equal(status.state, "SETUP_READY");
+});
+
+test("capability ON + listener gate closed: alive, never binds, no exit-78 path", async (t) => {
+  const { app, controller } = await makeApp(t, {}, { listenerGate: false });
+  const address = await app.start();
+  assert.equal(address.listening, false);
+  await controller.enterSetupMode();
+  await tick(100);
+  assert.equal(app.listening, false);
+  assert.equal(app.dynamicListener.running, false, "controller poll loop not started when master gate closed");
+});
+
+test("unconfirmed AP facts never bind even when SMC says SETUP_ACTIVE", async (t) => {
+  const { app, smcAdapter, controller } = await makeApp(t);
+  await app.start();
+  await controller.enterSetupMode();
+  assert.equal(await waitUntil(() => app.listening), true);
+  // AP address disappears from facts while SMC still reports SETUP_ACTIVE.
+  smcAdapter.setFacts({ ipv4Address: "192.168.0.99" });
+  assert.equal(await waitUntil(() => !app.listening), true, "unconfirmed facts unbind");
+  smcAdapter.setFacts({ ipv4Address: "192.168.4.1" });
+  assert.equal(await waitUntil(() => app.listening), true, "rebinds when facts confirm again");
+});
+
+test("unified connect path: HTTP 202 before physical outcome, SMC drives outcome to failed+AP recovery", async (t) => {
+  const gate = createDeferred();
+  const { app, smcAdapter, controller } = await makeApp(t, {
+    connectOutcome: "failed", // confirmed AP recovery after failure
+    connectOutcomeGate: gate.promise,
+  });
+  await app.start();
+  await controller.enterSetupMode();
+  assert.equal(await waitUntil(() => app.listening), true);
+  const base = baseUrlOf(app);
+  const cookie = await sessionCookie(base);
+
+  const started = Date.now();
+  const res = await connectPost(base, cookie);
+  assert.equal(res.status, 202);
+  assert.deepEqual(await res.json(), { accepted: true });
+  assert.ok(Date.now() - started < 1_500, "202 not held for the physical outcome");
+
+  // While the SMC connect is gated in flight: a second connect is busy,
+  // and a direct SMC enter is busy too (single-flight, one path).
+  const second = await connectPost(base, cookie);
+  assert.equal(second.status, 409);
+  await assert.rejects(controller.enterSetupMode(), { code: "operation_busy" });
+  assert.equal(smcAdapter.maxConcurrentMutations, 1);
+
+  gate.resolve();
+  // Outcome arrives via get-status reconciliation: failed → SETUP_READY,
+  // SMC back in SETUP_ACTIVE with AP recovered, listener stays bound.
+  assert.equal(await waitUntil(async () => {
+    const body = await (await fetch(`${base}/api/v1/status`, { headers: { cookie } })).json();
+    return body.state === "SETUP_READY" && body.connectOutcome === "failed";
+  }), true);
+  assert.equal(controller.getSetupModeStatus().state, "SETUP_ACTIVE");
+  assert.equal(app.listening, true);
+});
+
+test("connect while SMC not in SETUP_ACTIVE is refused preflight (409), no attempt accepted", async (t) => {
+  const { app, smcAdapter, controller, harness } = await makeApp(t, {}, {});
+  await app.start();
+  await controller.enterSetupMode();
+  assert.equal(await waitUntil(() => app.listening), true);
+  const base = baseUrlOf(app);
+  const cookie = await sessionCookie(base);
+
+  // SMC leaves SETUP_ACTIVE out-of-band (e.g. reconciled NORMAL) while
+  // facts still claim an AP: preflight must refuse, not accept blindly.
+  await controller.reconcile({ ...smcAdapter.snapshot(), apActive: false });
+  assert.equal(controller.getSetupModeStatus().state, "NORMAL");
+  const generationBefore = smcAdapter.snapshot().connectGeneration;
+  await assert.rejects(
+    harness.tryConnect({ ssid: "Example-Home", password: "synthetic-test-secret", security: "WPA2-PSK" }),
+    { code: "connect_busy" },
+  );
+  assert.equal(smcAdapter.snapshot().connectGeneration, generationBefore, "no generation consumed");
+  assert.equal(smcAdapter.calls.beginConnect, 0);
+});
+
+test("terminal recovery_failed: SMC locks, listener unbinds, no retry", async (t) => {
+  const { app, controller } = await makeApp(t, { connectOutcome: "recovery_failed" });
+  await app.start();
+  await controller.enterSetupMode();
+  assert.equal(await waitUntil(() => app.listening), true);
+  const base = baseUrlOf(app);
+  const cookie = await sessionCookie(base);
+
+  const res = await connectPost(base, cookie);
+  assert.equal(res.status, 202);
+  assert.equal(
+    await waitUntil(() => controller.getSetupModeStatus().state === "RECOVERY_FAILED"),
+    true,
+  );
+  assert.equal(await waitUntil(() => !app.listening), true, "listener closed on RECOVERY_FAILED");
+  await assert.rejects(controller.enterSetupMode(), { code: "recovery_failed_latched" });
+  await assert.rejects(fetch(`${base}/api/v1/status`, { headers: { cookie } }), "unreachable while unbound");
+});
+
+test("helper IPC loss unbinds; recovery rebinds only after a fresh confirmed poll", async (t) => {
+  const { app, harness, controller } = await makeApp(t);
+  await app.start();
+  await controller.enterSetupMode();
+  assert.equal(await waitUntil(() => app.listening), true);
+
+  harness.helperDown = true;
+  assert.equal(await waitUntil(() => !app.listening), true, "IPC loss unbinds fail-closed");
+
+  harness.helperDown = false;
+  assert.equal(await waitUntil(() => app.listening), true, "rebinds after helper recovery poll");
+  assert.equal(controller.getSetupModeStatus().state, "SETUP_ACTIVE");
+});
+
+test("Web-facing surface has no enter/exit; legacy wire status works and stays read-only", async (t) => {
+  const { harness, helper } = await makeStack();
+  assert.equal(typeof harness.enterSetupMode, "undefined");
+  assert.equal(typeof harness.exitSetupMode, "undefined");
+  assert.equal(typeof harness.getSetupModeStatus, "function");
+  const status = await harness.getSetupModeStatus();
+  assert.equal(status.state, "NORMAL");
+  assert.equal(status.reconciled, true);
+  assert.equal("password" in status, false);
+
+  // enter/exit operations do not exist on the legacy wire at all.
+  for (const operation of ["enter-setup-mode", "exit-setup-mode"]) {
+    const frame = await helper.handle(Buffer.from(JSON.stringify({
+      version: 2, requestId: randomUUID(), deviceEpoch: null, operation, payload: {},
+    }), "utf8"));
+    assert.equal(frame, null, `${operation} unknown on legacy IPC`);
+  }
+});
+
+test("restarted Web does not bind from env alone; binds only after fresh SMC+facts poll", async (t) => {
+  const { app, controller } = await makeApp(t);
+  await controller.enterSetupMode(); // SMC already active before Web starts
+  await app.start();
+  assert.equal(app.listening, false, "no synchronous bind at start");
+  assert.equal(await waitUntil(() => app.listening), true, "binds after first confirmed poll");
+});

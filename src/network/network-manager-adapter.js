@@ -3,6 +3,10 @@ export class NetworkManagerAdapter {
     throw new Error("getStatus() is not implemented");
   }
 
+  async getSetupModeStatus() {
+    throw new Error("getSetupModeStatus() is not implemented");
+  }
+
   async scanWifi() {
     throw new Error("scanWifi() is not implemented");
   }

@@ -194,6 +194,28 @@ export function createSetupServer({
       activeConnectGeneration = null;
       return true;
     }
+    // Stage 2C: an SMC connect that was refused BEFORE it physically
+    // began never advances the adapter generation, so no terminal
+    // get-status outcome will ever appear for it. If the SMC is idle
+    // again in SETUP_ACTIVE with a recorded denial, land in the same
+    // retryable "failed" state a pre-temp legacy failure produces
+    // instead of wedging in CONNECTING until the watch expires. The
+    // non-null operation guard excludes a genuine in-flight attempt.
+    if (typeof adapter.getSetupModeStatus === "function") {
+      try {
+        const smc = await adapter.getSetupModeStatus();
+        if (epoch !== connectEpoch) return true;
+        if (smc?.state === "SETUP_ACTIVE" && smc?.operation == null
+            && smc?.reconciled === true && typeof smc?.lastErrorCode === "string" && smc.lastErrorCode) {
+          transitionIfAllowed(stateMachine, "RECOVERY");
+          transitionIfAllowed(stateMachine, "SETUP_READY");
+          lastConnectOutcome = "failed";
+          adoptedGeneration = generation;
+          activeConnectGeneration = null;
+          return true;
+        }
+      } catch { /* SMC status unavailable: keep polling get-status */ }
+    }
     return false;
   }
 

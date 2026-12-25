@@ -74,9 +74,15 @@ const setupControlService = setupController
 const service = new HelperService({
   adapter,
   logger: console,
-  // Read-only SMC status for the future Web integration (Stage 2C);
-  // the legacy surface has no enter/exit mutation.
+  // Read-only SMC status for the Web integration (Stage 2C); the legacy
+  // surface has no enter/exit mutation.
   getSetupModeStatus: setupControlService ? () => setupControlService.getStatusSnapshot() : null,
+  // Stage 2C unified connect path: legacy try-connect runs through the
+  // SMC only when BOTH independent gates are open here (capability and
+  // MIROLI_ENABLE_TRY_CONNECT). With either closed the pre-2C adapter
+  // path (and its radio_mutations_disabled refusal) is unchanged. Web
+  // still cannot enter/exit setup mode — those stay control-IPC only.
+  setupController: setupController && tryConnectEnabled ? setupController : null,
 });
 let shuttingDown = false;
 if (setupControlService && adapterMode === "dbus-next") {
