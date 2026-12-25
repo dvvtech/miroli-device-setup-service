@@ -7,6 +7,10 @@ import { validateWifiCredentials } from "../setup/wifi-credentials.js";
 import { ListenerBindingPolicy } from "./listener-binding.js";
 import { RequestRateLimiter } from "./request-rate-limiter.js";
 
+const SMC_STATES = new Set([
+  "NORMAL", "ENTERING_SETUP", "SETUP_ACTIVE", "CONNECTING", "EXITING_SETUP", "RECOVERY_FAILED",
+]);
+
 const WEB_DIR = new URL("../../web/", import.meta.url);
 const COOKIE_NAME = "miroli_setup";
 const MAX_BODY_BYTES = 16 * 1024;
@@ -96,6 +100,32 @@ export function createSetupServer({
   // generation even before uncertainty tracking engages.
   let uncertainAttempt = null; // { baseline: number|null }
 
+  // Stage 2C-R5 (F8): classify SMC evidence for adoption decisions,
+  // strictly separating three cases that must never be conflated:
+  //  - "absent":      adapter has no getSetupModeStatus method at all
+  //                   (legacy architecture — no SMC exists to consult;
+  //                   generation proofs stand alone, no false block).
+  //  - "idle":        SMC reachable, reconciled, known state other than
+  //                   CONNECTING, and no operation in flight.
+  //  - "busy":        SMC reachable but a connect operation is active.
+  //  - "unavailable": SMC is expected (method exists) but the read
+  //                   failed, the snapshot is malformed/unreconciled, or
+  //                   the state is unknown — fail closed, adopt nothing.
+  async function smcEvidence() {
+    if (typeof adapter.getSetupModeStatus !== "function") return { kind: "absent" };
+    let smc;
+    try {
+      smc = await adapter.getSetupModeStatus();
+    } catch {
+      return { kind: "unavailable" };
+    }
+    if (!smc || typeof smc !== "object" || Array.isArray(smc)) return { kind: "unavailable" };
+    if (smc.reconciled !== true) return { kind: "unavailable" };
+    if (!SMC_STATES.has(smc.state)) return { kind: "unavailable" };
+    if (smc.operation != null || smc.state === "CONNECTING") return { kind: "busy" };
+    return { kind: "idle" };
+  }
+
   function stopOutcomeWatch() {
     if (outcomeTimer !== null) {
       clearTimeout(outcomeTimer);
@@ -138,18 +168,16 @@ export function createSetupServer({
         // outcome stays unknown until a Web restart (fresh adoption
         // path, no local uncertainty record).
         const generation = helperStatus?.connectGeneration;
-        let smcActiveConnect = false;
-        if (typeof adapter.getSetupModeStatus === "function") {
-          try {
-            const smc = await adapter.getSetupModeStatus();
-            if (epoch !== connectEpoch) return true;
-            smcActiveConnect = smc?.operation != null || smc?.state === "CONNECTING";
-          } catch { smcActiveConnect = false; /* legacy adapter: generation proof stands alone */ }
-        }
+        // F8: SMC unavailable/malformed/unreconciled BLOCKS adoption
+        // (fail-closed); only positively-idle SMC, or a genuinely
+        // SMC-less legacy adapter, lets the generation proof stand.
+        const evidence = await smcEvidence();
+        if (epoch !== connectEpoch) return true;
+        const smcAllows = evidence.kind === "idle" || evidence.kind === "absent";
         const provenNew = uncertainAttempt.baseline !== null
           && Number.isInteger(generation) && generation > uncertainAttempt.baseline
           && helperStatus.connecting !== true
-          && !smcActiveConnect;
+          && smcAllows;
         if (!provenNew) return true;
         const { baseline } = uncertainAttempt;
         uncertainAttempt = null;
@@ -429,13 +457,12 @@ export function createSetupServer({
           // advanced without adoption) stays blocked fail-closed.
           let helperStatus = null;
           try { helperStatus = await adapter.getStatus(); } catch { helperStatus = null; }
-          let smcStatus = null;
-          let smcKnown = false;
-          if (typeof adapter.getSetupModeStatus === "function") {
-            try { smcStatus = await adapter.getSetupModeStatus(); smcKnown = true; } catch { smcStatus = null; }
-          }
-          const smcBusy = !smcKnown || smcStatus?.reconciled !== true
-            || smcStatus?.operation != null || smcStatus?.state === "CONNECTING";
+          // F8: "absent" (legacy adapter without the SMC API) does not
+          // block clearance on generation evidence alone; "unavailable"
+          // (SMC expected but unreachable/malformed/unreconciled) and
+          // "busy" both block fail-closed.
+          const evidence = await smcEvidence();
+          const smcBusy = evidence.kind === "busy" || evidence.kind === "unavailable";
           if (!helperStatus || helperStatus.connecting === true || smcBusy) {
             throw Object.assign(new Error("Previous connect attempt outcome is still unresolved"), { code: "connect_busy" });
           }

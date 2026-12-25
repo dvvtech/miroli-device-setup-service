@@ -97,7 +97,13 @@ and credential validation as before). Behind legacy `try-connect`:
   correlation proof: nothing is adopted or cleared in-process
   (fail-closed until a Web restart, whose fresh adoption path is
   unchanged). A fresh Web process with no local attempt history keeps
-  the restart-adoption behaviour above.
+  the restart-adoption behaviour above. Adoption under uncertainty
+  additionally requires positive SMC evidence (Stage 2C-R5):
+  reconciled, known state other than `CONNECTING`, no operation in
+  flight. An SMC-backed adapter whose status read fails, is malformed,
+  or is unreconciled blocks adoption fail-closed — distinct from a
+  legacy adapter with genuinely no SMC API, where the generation proof
+  stands alone.
 
 ## Race discipline (listener)
 

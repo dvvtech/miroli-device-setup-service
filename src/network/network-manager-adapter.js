@@ -3,9 +3,10 @@ export class NetworkManagerAdapter {
     throw new Error("getStatus() is not implemented");
   }
 
-  async getSetupModeStatus() {
-    throw new Error("getSetupModeStatus() is not implemented");
-  }
+  // NOTE: no getSetupModeStatus() here by design (Stage 2C-R5): legacy
+  // adapters genuinely lack the SMC API, and callers distinguish that
+  // architecture absence from an SMC-backed adapter whose IPC failed.
+  // Only UnixSocketNetworkManagerAdapter (Helper-backed) defines it.
 
   async scanWifi() {
     throw new Error("scanWifi() is not implemented");

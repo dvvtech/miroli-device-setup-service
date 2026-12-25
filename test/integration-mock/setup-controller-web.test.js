@@ -402,9 +402,19 @@ async function makeStubServer(t, { acceptedGeneration, statusRef, tryConnectImpl
       if (statusRef.down) throw Object.assign(new Error("helper down"), { code: "helper_unavailable" });
       return statusRef.current;
     },
-    getSetupModeStatus: async () => statusRef.smcStatus ?? ({
-      state: "SETUP_ACTIVE", reconciled: true, operation: null, lastErrorCode: null,
-    }),
+    getSetupModeStatus: async () => {
+      if (statusRef.smcMode === "throw") {
+        throw Object.assign(new Error("smc ipc down"), { code: "helper_unavailable" });
+      }
+      if (statusRef.smcMode === "malformed") return { state: "BOGUS_STATE", reconciled: true, operation: null };
+      if (statusRef.smcMode === "null") return null;
+      if (statusRef.smcMode === "unreconciled") {
+        return { state: "SETUP_ACTIVE", reconciled: false, operation: null, lastErrorCode: null };
+      }
+      return statusRef.smcStatus ?? ({
+        state: "SETUP_ACTIVE", reconciled: true, operation: null, lastErrorCode: null,
+      });
+    },
     scanWifi: async () => [],
     tryConnect: async (credentials) => {
       adapter.tryConnectCalls += 1;
@@ -424,6 +434,7 @@ async function makeStubServer(t, { acceptedGeneration, statusRef, tryConnectImpl
     port: 0,
   });
   statusRef.adapter = adapter;
+  if (statusRef.absentSmc) delete adapter.getSetupModeStatus;
   await server.startListener();
   t.after(() => server.stopListener());
   const address = server.server.address();
@@ -675,6 +686,72 @@ test("F7: baseline=null + observed connecting is NOT adoption proof; restart ado
   const adopted = await statusBody(base2, cookie2);
   assert.equal(adopted.state, "CONNECTED");
   assert.equal(adopted.connectOutcome, "connected");
+});
+
+// --- Stage 2C-R5 (F8): fail-closed SMC evidence for adoption ----------------
+
+test("F8: SMC IPC error blocks adoption of a proven-new generation until SMC is reachable idle", async (t) => {
+  const statusRef = { current: stubStatus(4, "failed", false) };
+  const base = await makeStubServer(t, { statusRef, tryConnectImpl: unknownTryConnect });
+  const cookie = await sessionCookie(base);
+  assert.equal((await connectPost(base, cookie)).status, 503);
+
+  statusRef.current = stubStatus(5, "connected", false);
+  statusRef.smcMode = "throw";
+  let body = await statusBody(base, cookie);
+  assert.equal(body.connectOutcome, undefined, "SMC IPC error must block adoption (fail-closed)");
+  assert.equal(body.state, "RECOVERY");
+  assert.equal((await connectPost(base, cookie)).status, 409, "retry also blocked while SMC evidence unavailable");
+
+  delete statusRef.smcMode; // SMC reachable + idle again
+  body = await statusBody(base, cookie);
+  assert.equal(body.state, "CONNECTED");
+  assert.equal(body.connectOutcome, "connected");
+});
+
+test("F8: unreconciled or malformed SMC status blocks adoption", async (t) => {
+  const statusRef = { current: stubStatus(4, "failed", false) };
+  const base = await makeStubServer(t, { statusRef, tryConnectImpl: unknownTryConnect });
+  const cookie = await sessionCookie(base);
+  assert.equal((await connectPost(base, cookie)).status, 503);
+  statusRef.current = stubStatus(5, "connected", false);
+
+  for (const mode of ["unreconciled", "malformed", "null"]) {
+    statusRef.smcMode = mode;
+    const body = await statusBody(base, cookie);
+    assert.equal(body.connectOutcome, undefined, `SMC mode ${mode} must block adoption`);
+    assert.equal(body.state, "RECOVERY");
+  }
+  delete statusRef.smcMode;
+  const adopted = await statusBody(base, cookie);
+  assert.equal(adopted.state, "CONNECTED");
+  assert.equal(adopted.connectOutcome, "connected");
+});
+
+test("F8: legacy adapter without SMC API adopts on generation proof alone (no false block)", async (t) => {
+  const statusRef = { current: stubStatus(4, "connected", false), absentSmc: true };
+  const base = await makeStubServer(t, { statusRef, tryConnectImpl: unknownTryConnect });
+  assert.equal(typeof statusRef.adapter.getSetupModeStatus, "undefined");
+  const cookie = await sessionCookie(base);
+  assert.equal((await connectPost(base, cookie)).status, 503);
+
+  // Old generation still not adopted (baseline floor applies)…
+  let body = await statusBody(base, cookie);
+  assert.equal(body.connectOutcome, undefined);
+  // …but a proven-new generation adopts without any SMC evidence to consult.
+  statusRef.current = stubStatus(5, "failed", false);
+  body = await statusBody(base, cookie);
+  assert.equal(body.state, "SETUP_READY");
+  assert.equal(body.connectOutcome, "failed");
+});
+
+test("F8: fresh legacy Web adoption without uncertainty is unchanged", async (t) => {
+  const statusRef = { current: stubStatus(3, "connected", false), absentSmc: true };
+  const base = await makeStubServer(t, { statusRef });
+  const cookie = await sessionCookie(base);
+  const body = await statusBody(base, cookie);
+  assert.equal(body.state, "CONNECTED");
+  assert.equal(body.connectOutcome, "connected");
 });
 
 test("F2: attempt completing before the HTTP response is not lost", async (t) => {
