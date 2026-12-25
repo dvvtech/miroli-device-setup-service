@@ -586,10 +586,10 @@ mechanism, no entrypoint/protocol/Web wiring). Baseline:
   against `operationTimeoutMs` (default 30 s): a timeout rejects that
   caller with `operation_timeout`/`callTimeout` but never releases the
   slot and never counts as completion — subsequent mutations stay
-  `connect_busy` until NM actually settles. (Exception, documented:
-  the best-effort previous-STA restoration inside deactivation uses the
-  existing bounded-call semantics and abandons a timed-out tail call;
-  it runs only after the AP is already confirmed gone.)
+  `connect_busy` until NM actually settles. (Stage 2A-R1 removed the
+  documented exception for the previous-STA restoration tail: that
+  `ActivateConnection` call is now also awaited to actual settlement —
+  see §15.6.)
 - Latches are never cleared by the new primitives: `retryBlocked` /
   `startupBlocked` are read-only in facts, activation is refused while
   either is set, and only the existing confirmed-recovery/reconciliation
@@ -632,3 +632,81 @@ flow with generation tagging across two attempts; recovery draining
 preservation; failed STA restoration not failing deactivation; SMC
 end-to-end over the production adapter (enter/connect/exit, restart
 reconcile, failed-connect confirmed recovery).
+
+## 16. Stage 2A-R1: radio serialization and STA recovery hardening
+
+### 16.1 F1 — late `ActivateConnection` in STA restoration
+
+`#restorePreviousSta` previously raced the raw `ActivateConnection`
+against `boundedCall`: on timeout the bounded wrapper threw and the
+Setup AP slot was released while NetworkManager might still complete
+the activation late, colliding with the next radio operation. The raw
+call is now awaited to actual settlement inside the physical operation
+(matching `activateSetupAp`/deactivation): the *caller* may still time
+out at `operationTimeoutMs`, but the slot stays occupied — and new
+mutations keep failing `connect_busy` — until NM answers, late success
+or late rejection is observed and logged by the still-running physical
+operation. A never-answering NM therefore leaves the slot in an
+explicit blocked-uncertainty state (`getFacts().staRestorePending`),
+never a guessed release. `close()` does not cancel the in-flight call
+(D-Bus has no cancellation) and refuses new operations; the physical
+operation settles whenever the pending call does. An NM restart
+surfaces as a rejection of that call (`restore-failed`), after which
+the deferred forced reconciliation (latched while the slot was held)
+runs from the slot-clearing hook. Read-only calls (profile reads,
+confirmation polls) still use bounded calls — abandoning a late read
+cannot mutate the radio.
+
+### 16.2 F2 — STA restoration policy after a Helper restart
+
+`#previousStaConnection` is memory-only: no passwords and no SMC
+runtime state are persisted, and no profile is ever selected by SSID.
+On `exitSetupMode()` (deactivate) after a restart, restoration follows
+exactly one of these paths, reported in `staRestoreOutcome`:
+
+| Outcome | Meaning |
+|---|---|
+| `restored` | Remembered STA (same process) re-verified and re-activated |
+| `restored-saved` | No memory; exactly one strictly eligible saved profile existed and was activated + confirmed |
+| `restored-autoconnect` | NetworkManager's own autoconnect produced a verified STA during the bounded wait; we activated nothing |
+| `no-eligible-saved-sta` | No remembered STA and no eligible saved profile; nothing activated by us |
+| `ambiguous-saved-sta` | Several eligible saved profiles; we never guess one |
+| `restore-failed` | A restoration attempt/enumeration was made and failed |
+| `not-applicable` | Deactivate was an idempotent no-op (no AP was active) |
+
+Eligible saved profile (strict): `802-11-wireless`, mode
+`infrastructure`, `interface-name` exactly the configured device,
+non-empty UUID ≠ anchor, id ≠ `miroli-setup-ap`, not an own temp
+profile, and `autoconnect !== false` (absence is NM's default-true).
+The remembered-STA path has no autoconnect requirement — that profile
+was verifiably connected before we displaced it. Diagnostics: the
+deactivate return carries `apDeactivated` (AP provably gone) separately
+from `staRestoreOutcome`; `getFacts()` exposes `staRestoreOutcome`
+(last attempt) and `staRestorePending`. SMC `normalizeFacts` ignores
+the extra keys; when restoration did not happen, `staConfirmed` stays
+false and nothing claims the STA is back.
+
+### 16.3 F3 — strict STA identity in `getFacts().staConfirmed`
+
+All terms must hold on the same read: strict Wi-Fi device
+(`deviceType 2`, configured interface); exactly one Activated non-AP
+connection on that device; no trusted AP owning the device; device
+Wireless Mode 2 (`infrastructure`, not AP mode 3) and device state 100;
+IPv4 present; and the active connection's profile strictly verified —
+type `802-11-wireless`, mode `infrastructure`, profile UUID equal to
+the active connection's UUID, `interface-name` absent or exactly this
+device, not the Setup AP profile/UUID, not an own temp profile. A
+profile that cannot be read or does not verify yields
+`staConfirmed: false` (never a confirmation). Only a verified STA is
+remembered by `activateSetupAp` for later restoration.
+
+### 16.4 Stage 2A-R1 tests
+
+`test/unit/setup-mode-production-adapter.test.js` grows from 19 to 37
+tests: F1 late success/rejection/NM-restart/`close()`/hung call with
+slot retention and single physical activation; F2 restart restoration
+(single saved), missing profile, multiple eligible profiles,
+autoconnect disabled, NM-autoconnect restoration, remembered-path
+autoconnect independence, AP-off vs STA-restored diagnostics; F3
+AP-mode profile, temp profile, UUID mismatch, vanished profile, AP-mode
+device, AP+STA contradiction. All 19 Stage 2A tests pass unchanged.

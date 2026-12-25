@@ -43,7 +43,7 @@ class FakeNmClient {
       ["/Settings/Home", {
         connection: {
           id: "home", uuid: HOME_UUID, type: "802-11-wireless",
-          "interface-name": "wlan0",
+          "interface-name": "wlan0", autoconnect: true,
         },
         "802-11-wireless": { mode: "infrastructure", ssid: Buffer.from("HomeNet") },
       }],
@@ -58,6 +58,8 @@ class FakeNmClient {
       activateConnection: [], deactivateConnection: 0, addConnection2: 0, deleteConnection: 0,
     };
     this.apActivateGate = null; // deferred awaited only for AP activations
+    this.staActivateGate = null; // deferred awaited only for STA activations
+    this.autoconnectProfilePath = null; // profile NM autoconnects on AP deactivate
     this.activateError = null;
     this.failTempActivation = false;
     this.devicesError = null;
@@ -132,6 +134,8 @@ class FakeNmClient {
     this.calls.activateConnection.push(connectionPath);
     if (connectionPath === "/Settings/AP" && this.apActivateGate) {
       await this.apActivateGate.promise;
+    } else if (connectionPath !== "/Settings/AP" && this.staActivateGate) {
+      await this.staActivateGate.promise;
     }
     if (this.activateError) throw this.activateError;
     const settings = this.profiles.get(connectionPath);
@@ -149,6 +153,10 @@ class FakeNmClient {
     this.actives.delete(activePath);
     this.device.state = 30;
     this.device.mode = 2;
+    // Simulate NetworkManager's own autoconnect after the AP goes away.
+    if (this.autoconnectProfilePath && this.profiles.has(this.autoconnectProfilePath)) {
+      this.#installActive(this.autoconnectProfilePath);
+    }
   }
 
   async addConnection2(settings) {
@@ -440,6 +448,8 @@ test("failed STA restoration does not fail deactivation", async () => {
   client.profiles.delete("/Settings/Home"); // remembered STA vanished meanwhile
   const facts = await adapter.deactivateSetupAp();
   assert.equal(facts.apActive, false);
+  assert.equal(facts.apDeactivated, true, "AP-off is reported separately from STA restoration");
+  assert.equal(facts.staRestoreOutcome, "restore-failed");
   assert.equal(facts.staConfirmed, false);
   assert.equal(client.calls.deactivateConnection, 1);
 });
@@ -489,4 +499,286 @@ test("SMC over production adapter: failed connect returns to SETUP_ACTIVE via co
   const facts = await adapter.getFacts();
   assert.equal(facts.apActive, true);
   assert.equal(facts.retryBlocked, false);
+});
+
+// =====================================================================
+// Stage 2A-R1: F1 late ActivateConnection, F2 STA after Helper restart,
+// F3 strict STA identity verification.
+// =====================================================================
+
+function addSavedStaProfile(client, path, { uuid, autoconnect = true, interfaceName = "wlan0", mode = "infrastructure" } = {}) {
+  const connection = {
+    id: `saved-${path.split("/").pop().toLowerCase()}`, uuid, type: "802-11-wireless",
+  };
+  if (interfaceName !== null) connection["interface-name"] = interfaceName;
+  if (autoconnect !== null) connection.autoconnect = autoconnect;
+  client.profiles.set(path, {
+    connection,
+    "802-11-wireless": { mode, ssid: Buffer.from("SomeNet") },
+  });
+}
+
+test("F1 late success: caller times out but slot stays busy until NM settles, then STA restored once", async () => {
+  const client = new FakeNmClient();
+  const adapter = makeAdapter(client, { setupModeOptions: { operationTimeoutMs: 60 } });
+  await adapter.activateSetupAp();
+  client.staActivateGate = deferred();
+  await assert.rejects(adapter.deactivateSetupAp(), { code: "operation_timeout" });
+  // Caller-visible timeout != physical completion: slot still held.
+  let facts = await adapter.getFacts();
+  assert.equal(facts.apActive, false, "AP is already off");
+  assert.equal(facts.connecting, true, "radio slot still occupied by pending STA activation");
+  assert.equal(facts.staRestorePending, true);
+  assert.equal(facts.staConfirmed, false);
+  await assert.rejects(adapter.activateSetupAp(), { code: "connect_busy" });
+  await assert.rejects(
+    adapter.beginConnect({ ssid: "HomeNet", password: "secret" }),
+    { code: "connect_busy" },
+  );
+  // Late success of the original D-Bus call is observed by the still-held
+  // physical operation — no new activation is issued.
+  client.staActivateGate.resolve();
+  assert.equal(await waitUntil(async () => {
+    const f = await adapter.getFacts();
+    return !f.connecting && f.staConfirmed;
+  }), true);
+  facts = await adapter.getFacts();
+  assert.equal(facts.staRestoreOutcome, "restored");
+  assert.equal(facts.staRestorePending, false);
+  assert.equal(
+    client.calls.activateConnection.filter((p) => p === "/Settings/Home").length, 1,
+    "exactly one physical STA activation",
+  );
+});
+
+test("F1 late rejection: slot frees only after NM answers, later operations proceed", async () => {
+  const client = new FakeNmClient();
+  const adapter = makeAdapter(client, { setupModeOptions: { operationTimeoutMs: 60 } });
+  await adapter.activateSetupAp();
+  client.staActivateGate = deferred();
+  await assert.rejects(adapter.deactivateSetupAp(), { code: "operation_timeout" });
+  const boom = new Error("nm went away");
+  boom.code = "network_manager_unavailable";
+  client.activateError = boom;
+  client.staActivateGate.resolve(); // late rejection now reaches the physical op
+  assert.equal(await waitUntil(async () => !(await adapter.getFacts()).connecting), true);
+  let facts = await adapter.getFacts();
+  assert.equal(facts.apActive, false);
+  assert.equal(facts.staRestoreOutcome, "restore-failed");
+  assert.equal(facts.staConfirmed, false);
+  client.activateError = null;
+  facts = await adapter.activateSetupAp();
+  assert.equal(facts.apActive, true, "slot was released after physical settlement, not before");
+});
+
+test("F1 NM restart during STA restoration: rejection handled, facts stay honest, adapter reusable", async () => {
+  const client = new FakeNmClient();
+  const adapter = makeAdapter(client, { setupModeOptions: { operationTimeoutMs: 60 } });
+  await adapter.activateSetupAp();
+  client.staActivateGate = deferred();
+  await assert.rejects(adapter.deactivateSetupAp(), { code: "operation_timeout" });
+  // Simulate NM restarting underneath the pending call: the bus call made
+  // before the restart rejects when it finally settles.
+  const restartError = new Error("connection reset by restart");
+  restartError.code = "network_manager_unavailable";
+  client.activateError = restartError;
+  client.staActivateGate.resolve();
+  assert.equal(await waitUntil(async () => !(await adapter.getFacts()).connecting), true);
+  const facts = await adapter.getFacts();
+  assert.equal(facts.apActive, false);
+  assert.equal(facts.staRestoreOutcome, "restore-failed");
+  assert.equal(facts.retryBlocked, false, "NM restart during restore does not set recovery latch");
+  client.activateError = null;
+  assert.equal((await adapter.activateSetupAp()).apActive, true);
+});
+
+test("F1 close() during pending STA restoration: no hang, no stray completion, new ops refused", async () => {
+  const client = new FakeNmClient();
+  const adapter = makeAdapter(client, { setupModeOptions: { operationTimeoutMs: 60 } });
+  await adapter.activateSetupAp();
+  client.staActivateGate = deferred();
+  await assert.rejects(adapter.deactivateSetupAp(), { code: "operation_timeout" });
+  assert.equal((await adapter.getFacts()).connecting, true);
+  adapter.close();
+  await assert.rejects(adapter.activateSetupAp(), { code: "network_manager_unavailable" });
+  // The in-flight physical operation cannot be cancelled; releasing the
+  // pending D-Bus call lets it settle and free the slot without hanging.
+  client.staActivateGate.resolve();
+  assert.equal(await waitUntil(async () => !(await adapter.getFacts()).connecting), true);
+  const facts = await adapter.getFacts();
+  assert.equal(facts.staRestorePending, false);
+});
+
+test("F1 hung call: caller still times out (no unbounded wait), slot remains blocked-uncertain", async () => {
+  const client = new FakeNmClient();
+  const adapter = makeAdapter(client, { setupModeOptions: { operationTimeoutMs: 50 } });
+  await adapter.activateSetupAp();
+  client.staActivateGate = deferred(); // never resolved within this test's window
+  const started = Date.now();
+  await assert.rejects(adapter.deactivateSetupAp(), { code: "operation_timeout" });
+  assert.ok(Date.now() - started < 2000, "caller-visible wait is bounded");
+  const facts = await adapter.getFacts();
+  assert.equal(facts.connecting, true, "slot not released on timeout");
+  assert.equal(facts.staRestorePending, true);
+  client.staActivateGate.resolve(); // cleanup so no activity leaks past the test
+  assert.equal(await waitUntil(async () => !(await adapter.getFacts()).connecting), true);
+});
+
+test("F2 Helper restart in Setup Mode: single eligible saved STA restored without memory or SSID choice", async () => {
+  const client = new FakeNmClient();
+  const adapter1 = makeAdapter(client);
+  await adapter1.activateSetupAp(); // remembers Home in adapter1 memory only
+  // Helper restarts: a fresh adapter over the same NM state has no memory.
+  const adapter2 = makeAdapter(client);
+  assert.equal((await adapter2.getFacts()).apActive, true);
+  const facts = await adapter2.deactivateSetupAp();
+  assert.equal(facts.apDeactivated, true);
+  assert.equal(facts.staRestoreOutcome, "restored-saved");
+  assert.equal(facts.staConfirmed, true);
+  assert.equal(facts.ipv4Address, "192.168.0.10");
+});
+
+test("F2 Helper restart, previous STA profile gone: honest no-eligible outcome, nothing activated", async () => {
+  const client = new FakeNmClient();
+  const adapter1 = makeAdapter(client);
+  await adapter1.activateSetupAp();
+  client.profiles.delete("/Settings/Home");
+  const adapter2 = makeAdapter(client, { setupModeOptions: { waitTimeoutMs: 80 } });
+  const before = client.calls.activateConnection.length;
+  const facts = await adapter2.deactivateSetupAp();
+  assert.equal(facts.apDeactivated, true);
+  assert.equal(facts.staRestoreOutcome, "no-eligible-saved-sta");
+  assert.equal(facts.staConfirmed, false, "STA is never claimed when none was restored");
+  assert.equal(client.calls.activateConnection.length, before, "no profile guessed or activated");
+});
+
+test("F2 several eligible saved profiles: ambiguous, we activate none", async () => {
+  const client = new FakeNmClient();
+  addSavedStaProfile(client, "/Settings/Home2", {
+    uuid: "33333333-3333-4333-8333-333333333333",
+  });
+  const adapter1 = makeAdapter(client);
+  await adapter1.activateSetupAp();
+  const adapter2 = makeAdapter(client, { setupModeOptions: { waitTimeoutMs: 80 } });
+  const before = client.calls.activateConnection.length;
+  const facts = await adapter2.deactivateSetupAp();
+  assert.equal(facts.apDeactivated, true);
+  assert.equal(facts.staRestoreOutcome, "ambiguous-saved-sta");
+  assert.equal(facts.staConfirmed, false);
+  assert.equal(client.calls.activateConnection.length, before, "no arbitrary choice among saved profiles");
+});
+
+test("F2 autoconnect disabled on the only saved profile: not eligible, not activated", async () => {
+  const client = new FakeNmClient();
+  client.profiles.get("/Settings/Home").connection.autoconnect = false;
+  const adapter1 = makeAdapter(client);
+  await adapter1.activateSetupAp();
+  const adapter2 = makeAdapter(client, { setupModeOptions: { waitTimeoutMs: 80 } });
+  const before = client.calls.activateConnection.length;
+  const facts = await adapter2.deactivateSetupAp();
+  assert.equal(facts.staRestoreOutcome, "no-eligible-saved-sta");
+  assert.equal(facts.staConfirmed, false);
+  assert.equal(client.calls.activateConnection.length, before);
+});
+
+test("F2 NM autoconnect (profile without interface-name) restores STA without us choosing it", async () => {
+  const client = new FakeNmClient({ apActive: true, staActive: false });
+  client.profiles.delete("/Settings/Home");
+  addSavedStaProfile(client, "/Settings/Cafe", {
+    uuid: "44444444-4444-4444-8444-444444444444", interfaceName: null,
+  });
+  client.autoconnectProfilePath = "/Settings/Cafe"; // NM itself reconnects it
+  const adapter = makeAdapter(client);
+  const before = client.calls.activateConnection.length;
+  const facts = await adapter.deactivateSetupAp();
+  assert.equal(facts.apDeactivated, true);
+  assert.equal(facts.staRestoreOutcome, "restored-autoconnect");
+  assert.equal(facts.staConfirmed, true);
+  assert.equal(client.calls.activateConnection.length, before, "restoration was NM autoconnect, not our activation");
+});
+
+test("F2 remembered STA in same process is restored regardless of its autoconnect flag", async () => {
+  const client = new FakeNmClient();
+  const adapter = makeAdapter(client);
+  await adapter.activateSetupAp();
+  client.profiles.get("/Settings/Home").connection.autoconnect = false;
+  const facts = await adapter.deactivateSetupAp();
+  assert.equal(facts.staRestoreOutcome, "restored");
+  assert.equal(facts.staConfirmed, true);
+});
+
+test("F3 fake non-AP active connection with IPv4 but AP-mode profile is not STA", async () => {
+  const client = new FakeNmClient({ staActive: false });
+  addSavedStaProfile(client, "/Settings/FakeSta", {
+    uuid: "55555555-5555-4555-8555-555555555555", mode: "ap",
+  });
+  client.forceActive("/Settings/FakeSta");
+  const adapter = makeAdapter(client);
+  const facts = await adapter.getFacts();
+  assert.equal(facts.staConfirmed, false);
+  assert.equal(facts.apActive, false);
+});
+
+test("F3 own setup temp profile active with IPv4 is not STA proof", async () => {
+  const client = new FakeNmClient({ staActive: false });
+  const tempUuid = "66666666-6666-4666-8666-666666666666";
+  client.profiles.set("/Settings/Temp1", {
+    connection: {
+      id: `miroli-setup-${tempUuid}`, uuid: tempUuid, type: "802-11-wireless",
+      "interface-name": "wlan0", autoconnect: false,
+    },
+    "802-11-wireless": { mode: "infrastructure", ssid: Buffer.from("HomeNet") },
+  });
+  client.forceActive("/Settings/Temp1");
+  const adapter = makeAdapter(client);
+  assert.equal((await adapter.getFacts()).staConfirmed, false);
+});
+
+test("F3 active UUID not matching its profile UUID is not STA", async () => {
+  const client = new FakeNmClient();
+  const [active] = client.actives.values();
+  active.uuid = OTHER_UUID; // active object lies about its connection UUID
+  const adapter = makeAdapter(client);
+  assert.equal((await adapter.getFacts()).staConfirmed, false);
+});
+
+test("F3 active connection whose profile vanished is not STA (and getFacts still resolves)", async () => {
+  const client = new FakeNmClient();
+  client.profiles.delete("/Settings/Home");
+  const adapter = makeAdapter(client);
+  const facts = await adapter.getFacts();
+  assert.equal(facts.staConfirmed, false);
+  assert.equal(facts.available, true);
+});
+
+test("F3 device in AP mode contradicts an STA claim", async () => {
+  const client = new FakeNmClient();
+  client.device.mode = 3;
+  const adapter = makeAdapter(client);
+  assert.equal((await adapter.getFacts()).staConfirmed, false);
+});
+
+test("F3 trusted AP active plus a second non-AP active is never STA-confirmed", async () => {
+  const client = new FakeNmClient({ apActive: true, staActive: false });
+  // Inject a contradictory second active connection on the same device.
+  client.actives.set("/ActiveConnection/extra", {
+    path: "/ActiveConnection/extra", connection: "/Settings/Home", uuid: HOME_UUID,
+    id: "home", state: 2, devices: [DEVICE_PATH],
+    ipv4Addresses: [{ address: "192.168.0.10", prefix: 24 }],
+  });
+  const adapter = makeAdapter(client);
+  const facts = await adapter.getFacts();
+  assert.equal(facts.apActive, true);
+  assert.equal(facts.staConfirmed, false);
+});
+
+test("diagnostics: getFacts exposes last STA restore outcome and pending flag", async () => {
+  const adapter = makeAdapter(new FakeNmClient());
+  let facts = await adapter.getFacts();
+  assert.equal(facts.staRestoreOutcome, null);
+  assert.equal(facts.staRestorePending, false);
+  const idle = await adapter.deactivateSetupAp(); // no AP: no-op
+  assert.equal(idle.apDeactivated, false);
+  assert.equal(idle.staRestoreOutcome, "not-applicable");
+  assert.equal((await adapter.getFacts()).staRestoreOutcome, null, "no-op does not rewrite history");
 });

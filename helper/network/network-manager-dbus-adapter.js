@@ -250,6 +250,11 @@ export class NetworkManagerDbusAdapter {
   // explicit Setup AP activation ({ path, uuid }), restored best-effort
   // after a later deactivation. In-memory only; never persisted.
   #previousStaConnection = null;
+  // Stage 2A-R1 diagnostics: outcome of the last STA-restoration attempt
+  // (null before any) and whether a restoration tail is physically
+  // still running inside a Setup AP operation. Exposed via getFacts().
+  #lastStaRestoreOutcome = null;
+  #staRestorePending = false;
   #setupModeMutationsEnabled = false;
   #setupModeOptions;
 
@@ -586,12 +591,23 @@ export class NetworkManagerDbusAdapter {
         "An AP-shaped active connection could not be verified against the anchored Setup AP UUID/device/IPv4");
     }
     const staCandidate = onDevice.find((a) => a?.state === ACTIVATED && !isApCandidate(a)) ?? null;
-    // Adapter-computed STA proof (mock-adapter contract): managed-mode
-    // device, Activated non-AP connection owning the device with IPv4,
-    // and connected device state. Absence of the AP or an IPv4 address
-    // alone never counts.
-    const staConfirmed = Boolean(staCandidate && working(staCandidate)
-      && device.mode !== 3 && device.state === 100);
+    // Adapter-computed STA proof (Stage 2A-R1, F3): every term must hold
+    // on this same read — exactly one Activated non-AP connection on
+    // this device, infrastructure mode (NM Wireless Mode 2) with
+    // connected device state (100), IPv4 present, no AP owning the
+    // device, and the active connection's profile strictly verified by
+    // #verifyStaProfile. Absence of the AP or an IPv4 address alone
+    // never counts; anything unverifiable is simply not STA-confirmed.
+    const activatedNonAp = onDevice.filter(
+      (a) => a?.state === ACTIVATED && !isApCandidate(a),
+    );
+    const verifiedSta = (!apConn && staCandidate && working(staCandidate)
+      && activatedNonAp.length === 1 && activatedNonAp[0] === staCandidate
+      && device.mode === 2 && device.state === 100
+      && await this.#verifyStaProfile(staCandidate, expectedApUuid))
+      ? staCandidate
+      : null;
+    const staConfirmed = Boolean(verifiedSta);
     const facts = {
       available: true,
       apActive: Boolean(apConn),
@@ -602,6 +618,11 @@ export class NetworkManagerDbusAdapter {
       retryBlocked: this.#retryBlocked,
       startupBlocked: this.#startupBlocked,
       connectGeneration: this.#connectGeneration,
+      // Stage 2A-R1 diagnostics (extra keys; SMC normalizeFacts ignores
+      // them): distinguishes "AP deactivated" from "previous STA
+      // restored" and exposes a still-running STA restoration tail.
+      staRestoreOutcome: this.#lastStaRestoreOutcome,
+      staRestorePending: this.#staRestorePending,
       ...(Number.isInteger(device.state) ? { deviceState: device.state } : {}),
       ipv4Address: (apConn ?? staCandidate)?.ipv4Addresses?.[0]?.address
         ?? (onDevice.find((a) => a?.state === ACTIVATED)?.ipv4Addresses?.[0]?.address ?? null),
@@ -609,7 +630,41 @@ export class NetworkManagerDbusAdapter {
     return {
       facts, device, apProfile, expectedApUuid, apConn,
       staCandidate: working(staCandidate) ? staCandidate : null,
+      verifiedSta,
     };
+  }
+
+  /**
+   * F3: strictly verify that an active connection's profile is a real
+   * station (infrastructure) Wi-Fi profile for this device: type
+   * 802-11-wireless, mode infrastructure, profile UUID equal to the
+   * active connection's UUID, interface-name absent or exactly the
+   * configured interface, and neither the trusted Setup AP profile nor
+   * an own setup temp profile. A profile that cannot be read proves
+   * nothing (false), never a confirmation.
+   */
+  async #verifyStaProfile(active, expectedApUuid) {
+    const { callTimeoutMs } = this.#setupModeOptions;
+    let settings;
+    try {
+      settings = await boundedCall("get-facts",
+        () => this.#client.getProfileSettings(active.connection), callTimeoutMs);
+    } catch (error) {
+      this.#logger?.warn?.("active connection profile could not be verified as STA; not confirmed",
+        { code: error?.code, stage: "get-facts" });
+      return false;
+    }
+    const con = settings?.connection;
+    const wireless = settings?.["802-11-wireless"];
+    if (!con || con.type !== "802-11-wireless" || wireless?.mode !== "infrastructure") return false;
+    const profileUuidLc = String(con.uuid ?? "").toLowerCase();
+    const activeUuidLc = String(active?.uuid ?? "").toLowerCase();
+    if (!profileUuidLc || !activeUuidLc || profileUuidLc !== activeUuidLc) return false;
+    if (con["interface-name"] && con["interface-name"] !== this.#interfaceName) return false;
+    if (con.id === SETUP_AP_PROFILE_ID) return false;
+    if (expectedApUuid && profileUuidLc === String(expectedApUuid).toLowerCase()) return false;
+    if (isOwnTempProfile(settings, { expectedUuid: String(con.uuid) })) return false;
+    return true;
   }
 
   /** SMC port: confirmed radio facts (see #readRadioFacts). */
@@ -645,6 +700,9 @@ export class NetworkManagerDbusAdapter {
     // this derived promise always resolves (clear never throws).
     const clearEntry = () => {
       if (this.#setupApOperation === entry) this.#setupApOperation = null;
+      // Stage 2A-R1: a forced reconciliation deferred while this physical
+      // operation owned the radio may run only now that it has settled.
+      this.#runPendingForcedReconciliationIfIdle();
     };
     entry.physical.then(clearEntry, clearEntry);
     return this.#withOperationTimeout(entry);
@@ -699,9 +757,11 @@ export class NetworkManagerDbusAdapter {
         throw this.#setupModeError("setup_ap_unavailable", "find-ap",
           "Trusted Setup AP profile not found for the anchored UUID");
       }
-      if (before.staCandidate) {
+      // Only a strictly verified STA (F3) is remembered for restoration;
+      // an unverifiable active connection is never captured.
+      if (before.verifiedSta) {
         this.#previousStaConnection = {
-          path: before.staCandidate.connection, uuid: before.staCandidate.uuid,
+          path: before.verifiedSta.connection, uuid: before.verifiedSta.uuid,
         };
       }
       const activePath = await Promise.resolve()
@@ -730,7 +790,9 @@ export class NetworkManagerDbusAdapter {
     this.#assertSetupModeOpen();
     return this.#runSetupApOperation("deactivate", async () => {
       const before = await this.#readRadioFacts();
-      if (!before.apConn) return before.facts;
+      if (!before.apConn) {
+        return { ...before.facts, apDeactivated: false, staRestoreOutcome: "not-applicable" };
+      }
       const { callTimeoutMs, waitTimeoutMs, pollIntervalMs, sleep, now } = this.#setupModeOptions;
       await Promise.resolve()
         .then(() => this.#client.deactivateConnection(before.apConn.path));
@@ -750,16 +812,61 @@ export class NetworkManagerDbusAdapter {
         await sleep(Math.min(pollIntervalMs, Math.max(0, deadline - now())));
       }
       this.#inSetupSession = false;
-      await this.#restorePreviousSta(before);
-      return (await this.#readRadioFacts()).facts;
+      const staRestoreOutcome = await this.#restorePreviousSta(before);
+      const facts = (await this.#readRadioFacts()).facts;
+      // Explicit split (F2): apDeactivated proves only that the trusted
+      // AP is gone; staRestoreOutcome says whether any STA came back.
+      return { ...facts, apDeactivated: true, staRestoreOutcome };
     });
   }
 
-  /** Best-effort, verified restoration of the pre-activation STA connection. Never throws. */
+  /**
+   * Stage 2A-R1 (F1/F2): restore a station connection after the Setup AP
+   * is confirmed gone. Never throws; the outcome string is recorded in
+   * #lastStaRestoreOutcome and returned to the deactivate caller:
+   *  - "restored"               remembered STA (same Helper process) back
+   *  - "restored-saved"         after a restart, the single strictly
+   *                             eligible saved autoconnect profile was
+   *                             explicitly activated and confirmed
+   *  - "restored-autoconnect"   NetworkManager's own autoconnect produced
+   *                             a verified STA during the bounded wait
+   *  - "no-eligible-saved-sta"  no remembered STA and no eligible saved
+   *                             profile; nothing was activated by us
+   *  - "ambiguous-saved-sta"    several eligible saved profiles; we
+   *                             never guess one (NM autoconnect may act)
+   *  - "restore-failed"         a restoration attempt was made and failed
+   *
+   * F1: the raw ActivateConnection call is awaited to its actual
+   * settlement — deliberately NOT raced with boundedCall. A caller of
+   * deactivateSetupAp() may still time out at the operation level, but
+   * this physical function (and therefore the radio slot) only finishes
+   * once NM has answered; a late success or rejection is observed here,
+   * logged, and can never collide with a later radio operation. If NM
+   * never answers, the slot stays occupied (blocked uncertainty,
+   * fail-closed) instead of being released on a guess.
+   */
   async #restorePreviousSta(before) {
-    const prev = this.#previousStaConnection;
-    if (!prev?.path) return;
-    this.#previousStaConnection = null;
+    this.#staRestorePending = true;
+    let outcome;
+    try {
+      const prev = this.#previousStaConnection;
+      this.#previousStaConnection = null;
+      outcome = prev?.path
+        ? await this.#restoreRememberedSta(before, prev)
+        : await this.#restoreSavedSta(before);
+    } catch (error) {
+      this.#logger?.warn?.("STA restoration did not complete; Setup AP deactivation already completed",
+        { code: error?.code, stage: error?.stage ?? "restore-sta" });
+      outcome = "restore-failed";
+    } finally {
+      this.#staRestorePending = false;
+      this.#lastStaRestoreOutcome = outcome;
+    }
+    return outcome;
+  }
+
+  /** F1/F2: restore the remembered pre-activation STA. Returns outcome. */
+  async #restoreRememberedSta(before, prev) {
     const { callTimeoutMs } = this.#setupModeOptions;
     try {
       const settings = await boundedCall("restore-sta",
@@ -776,17 +883,111 @@ export class NetworkManagerDbusAdapter {
         || isOwnTempProfile(settings, { expectedUuid: prev.uuid })) {
         this.#logger?.warn?.("previous STA connection not restored: profile no longer verifies as the remembered STA connection",
           { stage: "restore-sta" });
-        return;
+        return "restore-failed";
       }
-      const activePath = await boundedCall("restore-sta",
-        () => this.#client.activateConnection(prev.path, before.device.path), callTimeoutMs);
+      // F1: await the raw call itself (see #restorePreviousSta doc).
+      const activePath = await Promise.resolve()
+        .then(() => this.#client.activateConnection(prev.path, before.device.path));
       await this.#waitForActivated(activePath, {
         connectionPath: prev.path, devicePath: before.device.path,
         uuid: prev.uuid, stage: "restore-sta",
       });
+      return "restored";
     } catch (error) {
       this.#logger?.warn?.("previous STA connection could not be restored; Setup AP deactivation already completed",
         { code: error?.code, stage: error?.stage ?? "restore-sta" });
+      return "restore-failed";
+    }
+  }
+
+  /**
+   * F2: no remembered STA (e.g. Helper restarted while in Setup Mode).
+   * Nothing is persisted and no profile is ever chosen by SSID. A saved
+   * profile is eligible for explicit activation only when it is
+   * strictly verified (wireless, infrastructure, interface-name exactly
+   * this device, UUID present, not the Setup AP, not an own temp) AND
+   * autoconnect is not disabled (`autoconnect !== false`; absence is
+   * NetworkManager's default-true). Exactly one eligible profile is
+   * activated; with zero or several, we activate nothing ourselves and
+   * only give NetworkManager's own autoconnect a bounded window to
+   * produce a verified STA, reporting honestly if it did not.
+   */
+  async #restoreSavedSta(before) {
+    const { callTimeoutMs } = this.#setupModeOptions;
+    const anchorLc = before.expectedApUuid ? String(before.expectedApUuid).toLowerCase() : null;
+    let candidates = [];
+    let enumerationFailed = false;
+    try {
+      const paths = await boundedCall("restore-sta",
+        () => this.#client.listProfilePaths(), callTimeoutMs);
+      for (const path of paths ?? []) {
+        let settings;
+        try {
+          settings = await boundedCall("restore-sta",
+            () => this.#client.getProfileSettings(path), callTimeoutMs);
+        } catch {
+          enumerationFailed = true;
+          continue;
+        }
+        if (this.#isEligibleSavedSta(settings, anchorLc)) {
+          candidates.push({ path: String(path), uuid: String(settings.connection.uuid) });
+        }
+      }
+    } catch (error) {
+      this.#logger?.warn?.("saved STA profile enumeration failed; not guessing a profile",
+        { code: error?.code, stage: "restore-sta" });
+      enumerationFailed = true;
+    }
+    if (candidates.length === 1 && !enumerationFailed) {
+      const [only] = candidates;
+      try {
+        // F1: await the raw call itself, as in #restoreRememberedSta.
+        const activePath = await Promise.resolve()
+          .then(() => this.#client.activateConnection(only.path, before.device.path));
+        await this.#waitForActivated(activePath, {
+          connectionPath: only.path, devicePath: before.device.path,
+          uuid: only.uuid, stage: "restore-sta",
+        });
+        return "restored-saved";
+      } catch (error) {
+        this.#logger?.warn?.("saved STA connection could not be restored; Setup AP deactivation already completed",
+          { code: error?.code, stage: error?.stage ?? "restore-sta" });
+        return "restore-failed";
+      }
+    }
+    if (await this.#waitForAutoconnectedSta()) return "restored-autoconnect";
+    if (enumerationFailed) return "restore-failed";
+    return candidates.length === 0 ? "no-eligible-saved-sta" : "ambiguous-saved-sta";
+  }
+
+  #isEligibleSavedSta(settings, anchorLc) {
+    const con = settings?.connection;
+    const wireless = settings?.["802-11-wireless"];
+    if (!con || con.type !== "802-11-wireless" || wireless?.mode !== "infrastructure") return false;
+    // Selection is stricter than remembered-path verification: the
+    // profile must name exactly this interface (no guessing across
+    // devices), and autoconnect must not be disabled.
+    if (con["interface-name"] !== this.#interfaceName) return false;
+    if (con.autoconnect === false) return false;
+    const uuidLc = String(con.uuid ?? "").toLowerCase();
+    if (!uuidLc || (anchorLc && uuidLc === anchorLc)) return false;
+    if (con.id === SETUP_AP_PROFILE_ID) return false;
+    if (isOwnTempProfile(settings, { expectedUuid: String(con.uuid) })) return false;
+    return true;
+  }
+
+  /** Bounded wait for NM's own autoconnect to yield a verified STA (F3 facts). */
+  async #waitForAutoconnectedSta() {
+    const { waitTimeoutMs, pollIntervalMs, sleep, now } = this.#setupModeOptions;
+    const deadline = now() + waitTimeoutMs;
+    for (;;) {
+      try {
+        if ((await this.#readRadioFacts()).facts.staConfirmed === true) return true;
+      } catch {
+        // NM may be mid-restart; keep polling until the bounded deadline.
+      }
+      if (now() >= deadline) return false;
+      await sleep(Math.min(pollIntervalMs, Math.max(0, deadline - now())));
     }
   }
 
