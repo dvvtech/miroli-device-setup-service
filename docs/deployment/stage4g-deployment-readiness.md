@@ -593,8 +593,8 @@ systemd-analyze verify /etc/systemd/system/miroli-helper.service /etc/systemd/sy
 systemctl enable miroli-helper.service miroli-setup-web.service
 systemctl is-enabled miroli-helper.service miroli-setup-web.service   # PASS после enable: enabled
 ls -l /etc/systemd/system/multi-user.target.wants/ | grep miroli     # PASS: симлинки обоих юнитов есть
-systemctl show miroli-helper.service -p User,Group,Environment,EnvironmentFiles,Restart,RestartSec,StartLimitIntervalSec,StartLimitBurst
-systemctl show miroli-setup-web.service -p User,Group,Environment,EnvironmentFiles,Restart,RestartSec,RestartPreventExitStatus,StartLimitIntervalSec,StartLimitBurst
+systemctl show miroli-helper.service -p User,Group,Environment,EnvironmentFiles,Restart,RestartSec,StartLimitIntervalUSec,StartLimitBurst
+systemctl show miroli-setup-web.service -p User,Group,Environment,EnvironmentFiles,Restart,RestartSec,RestartPreventExitStatus,StartLimitIntervalUSec,StartLimitBurst
 ```
 
 - `enable` выполняется только здесь и только как часть одобренного deployment; сам по себе
