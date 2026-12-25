@@ -499,6 +499,12 @@ export class NetworkManagerDbusAdapter {
    * read-only status remains available while connect stays blocked.
    */
   async reconcileStartupOnce({ force = false } = {}) {
+    // Stage 4K-F (F3): if an earlier watch registration failed (AddMatch
+    // rejected), this explicit reconciliation is the next real
+    // opportunity to re-install it — one bounded attempt per call, never
+    // a retry loop. A watch already installed or still registering is
+    // left untouched, and a client without the watch is unaffected.
+    this.#ensureNmRestartWatch();
     // Stage 4J (D9): concurrent callers share the single in-flight startup
     // reconciliation (readiness wait + bounded retries) — reconciliation
     // never runs in parallel with itself.
@@ -561,7 +567,7 @@ export class NetworkManagerDbusAdapter {
         });
       });
     } catch (error) {
-      this.#logger?.warn?.("could not watch for NetworkManager restarts; recovery stays manual until restart",
+      this.#logger?.warn?.("could not watch for NetworkManager restarts; will retry at the next reconciliation",
         { code: error?.code ?? error?.name });
       return () => {};
     }
@@ -583,12 +589,20 @@ export class NetworkManagerDbusAdapter {
       (error) => {
         if (generation === this.#nmWatchGeneration) this.#nmWatchPromise = null;
         if (!this.#adapterClosed) {
-          this.#logger?.warn?.("could not watch for NetworkManager restarts; recovery stays manual until restart",
+          this.#logger?.warn?.("could not watch for NetworkManager restarts; will retry at the next reconciliation",
             { code: error?.code ?? error?.name });
         }
       },
     );
     return () => this.stopNmRestartWatch();
+  }
+
+  /** Re-install the NM restart watch when none is installed/registering. */
+  #ensureNmRestartWatch() {
+    if (this.#adapterClosed) return;
+    if (this.#nmWatchUnsubscribe || this.#nmWatchPromise) return;
+    if (typeof this.#client.watchNmRestarts !== "function") return;
+    this.startNmRestartWatch();
   }
 
   stopNmRestartWatch() {

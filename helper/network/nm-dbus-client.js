@@ -127,12 +127,19 @@ export class NmDbusClient {
   #busFactory;
   #bus = null;
   #proxies = new Map();
-  // Active watchNmRestarts entries { bus, handler, active, registered },
-  // plus a refcount for the shared match rule above (the daemon keeps a
-  // single registration per rule; RemoveMatch must only be sent when
-  // the last watcher on this client goes away).
+  // Active watchNmRestarts entries { bus, handler, active, registered,
+  // holdsMatch, matchReleased }, plus per-bus match state for the shared
+  // rule above: { refCount, registered, busy, queue }. Match state is per
+  // bus connection (a close() drops the old connection, so state settled
+  // on the old bus can never corrupt the refcount of a fresh bus), and
+  // AddMatch/RemoveMatch operations are serialized per bus through a
+  // small job queue, so parallel watchers can never issue duplicate
+  // AddMatch calls or race the refcount. The daemon keeps a single
+  // registration per rule; RemoveMatch is sent only when the last
+  // watcher holding a reference on that bus goes away.
   #nmWatches = new Set();
-  #nmMatchRefCount = 0;
+  #nmMatchStates = new WeakMap();
+  #nmMatchFallbackState = null;
 
   constructor({ busFactory = null } = {}) {
     this.#busFactory = busFactory;
@@ -172,8 +179,13 @@ export class NmDbusClient {
     // whose AddMatch is still in flight is marked inactive; when its
     // registration settles it is removed without ever firing the
     // callback (and never reuses the closed bus as a live client).
+    // A failure tearing down one watch (or the disconnect below) must
+    // never block creating the next bus: #bus was already cleared above,
+    // so the next operation lazily opens a fresh connection regardless.
     for (const entry of [...this.#nmWatches]) {
-      this.#teardownNmWatch(entry, { removeMatch: entry.registered });
+      try {
+        this.#teardownNmWatch(entry);
+      } catch { /* keep tearing down the remaining watches */ }
     }
     try {
       bus?.disconnect?.();
@@ -182,22 +194,96 @@ export class NmDbusClient {
     }
   }
 
-  #teardownNmWatch(entry, { removeMatch = true } = {}) {
-    if (!entry.active && !entry.registered) {
-      this.#nmWatches.delete(entry);
-      return;
-    }
-    const wasRegistered = entry.registered;
+  #teardownNmWatch(entry) {
     entry.active = false;
     entry.registered = false;
     this.#removeBusMessageHandler(entry.bus, entry.handler);
     this.#nmWatches.delete(entry);
-    if (removeMatch && wasRegistered) {
-      void this.#removeNmMatch(entry.bus).catch(() => {
+    if (entry.holdsMatch) {
+      void this.#releaseEntryMatch(entry).catch(() => {
         // Best effort on a closing/broken bus: the daemon drops the
         // match when the connection goes away anyway.
       });
     }
+  }
+
+  /** Release the single match reference an entry acquired, at most once. */
+  #releaseEntryMatch(entry) {
+    if (!entry.holdsMatch || entry.matchReleased) return Promise.resolve();
+    entry.matchReleased = true;
+    entry.holdsMatch = false;
+    return this.#removeNmMatch(entry.bus);
+  }
+
+  #nmMatchStateFor(bus) {
+    const fresh = () => ({ refCount: 0, registered: false, busy: false, queue: [] });
+    if (bus && (typeof bus === "object" || typeof bus === "function")) {
+      let state = this.#nmMatchStates.get(bus);
+      if (!state) {
+        state = fresh();
+        this.#nmMatchStates.set(bus, state);
+      }
+      return state;
+    }
+    this.#nmMatchFallbackState ??= fresh();
+    return this.#nmMatchFallbackState;
+  }
+
+  /**
+   * Serialize match operations per bus. An idle bus runs its job
+   * synchronously up to the first await (so a last-watch RemoveMatch is
+   * issued before close() disconnects); a busy bus queues jobs in
+   * arrival order. A failed job rejects only its own caller and never
+   * wedges the queue.
+   */
+  #enqueueNmMatchOp(state, operation) {
+    return new Promise((resolve, reject) => {
+      const job = { operation, resolve, reject };
+      if (state.busy) {
+        state.queue.push(job);
+        return;
+      }
+      this.#runNmMatchJob(state, job);
+    });
+  }
+
+  #runNmMatchJob(state, job) {
+    state.busy = true;
+    let outcome;
+    try {
+      outcome = job.operation();
+    } catch (error) {
+      state.busy = false;
+      job.reject(error);
+      this.#drainNmMatchQueue(state);
+      return;
+    }
+    if (outcome && typeof outcome.then === "function") {
+      outcome.then(
+        (value) => {
+          job.resolve(value);
+          state.busy = false;
+          this.#drainNmMatchQueue(state);
+        },
+        (error) => {
+          job.reject(error);
+          state.busy = false;
+          this.#drainNmMatchQueue(state);
+        },
+      );
+      return;
+    }
+    // Synchronous outcome (refcount-only step): complete and drain
+    // immediately, so back-to-back unsubscribes in the same tick still
+    // issue the final RemoveMatch synchronously.
+    state.busy = false;
+    job.resolve(outcome);
+    this.#drainNmMatchQueue(state);
+  }
+
+  #drainNmMatchQueue(state) {
+    const next = state.queue.shift();
+    if (next) this.#runNmMatchJob(state, next);
   }
 
   #removeBusMessageHandler(bus, handler) {
@@ -207,21 +293,44 @@ export class NmDbusClient {
     } catch { /* handler already gone */ }
   }
 
-  /** Send AddMatch/RemoveMatch for the NM NameOwnerChanged rule, refcounted per client. */
-  async #addNmMatch(bus) {
-    if (this.#nmMatchRefCount > 0) {
-      this.#nmMatchRefCount += 1;
-      return;
-    }
-    await this.#callBusDriver(bus, "AddMatch", NM_NAME_OWNER_CHANGED_MATCH_RULE);
-    this.#nmMatchRefCount = 1;
+  /**
+   * Acquire one reference to the NM NameOwnerChanged match on `bus`.
+   * Serialized per bus: concurrent acquirers share the single in-flight
+   * AddMatch (exactly one daemon registration), and a failed AddMatch
+   * leaves the state untouched (refCount 0, not registered), so the next
+   * acquire — the next real opportunity to watch — retries cleanly
+   * instead of believing a dead subscription is active.
+   */
+  #addNmMatch(bus) {
+    const state = this.#nmMatchStateFor(bus);
+    return this.#enqueueNmMatchOp(state, () => {
+      if (state.registered) {
+        state.refCount += 1;
+        return undefined;
+      }
+      return this.#callBusDriver(bus, "AddMatch", NM_NAME_OWNER_CHANGED_MATCH_RULE)
+        .then(() => {
+          state.registered = true;
+          state.refCount = 1;
+        });
+    });
   }
 
-  async #removeNmMatch(bus) {
-    if (this.#nmMatchRefCount <= 0) return;
-    this.#nmMatchRefCount -= 1;
-    if (this.#nmMatchRefCount > 0) return;
-    await this.#callBusDriver(bus, "RemoveMatch", NM_NAME_OWNER_CHANGED_MATCH_RULE);
+  /**
+   * Release one match reference on `bus`. Serialized per bus; RemoveMatch
+   * is sent only when the last reference goes away. The state is cleared
+   * before the daemon call, so a failed RemoveMatch cannot leave a stuck
+   * "registered" flag: the next acquire re-adds the match.
+   */
+  #removeNmMatch(bus) {
+    const state = this.#nmMatchStateFor(bus);
+    return this.#enqueueNmMatchOp(state, () => {
+      if (state.refCount <= 0) return undefined;
+      state.refCount -= 1;
+      if (state.refCount > 0 || !state.registered) return undefined;
+      state.registered = false;
+      return this.#callBusDriver(bus, "RemoveMatch", NM_NAME_OWNER_CHANGED_MATCH_RULE);
+    });
   }
 
   /**
@@ -324,7 +433,7 @@ export class NmDbusClient {
     if (typeof bus.on !== "function") {
       throw new NmDbusUnavailableError("NetworkManager restart watch is unavailable: bus cannot deliver messages");
     }
-    const entry = { bus, handler: null, active: true, registered: false };
+    const entry = { bus, handler: null, active: true, registered: false, holdsMatch: false, matchReleased: false };
     entry.handler = (message) => {
       if (!entry.active || !entry.registered) return;
       if (message?.type === "signal" && message?.member === "NameOwnerChanged"
@@ -337,18 +446,25 @@ export class NmDbusClient {
     try {
       await this.#addNmMatch(bus);
     } catch (error) {
+      // The serialized acquire left no reference behind on failure:
+      // the watch is simply not installed, and a later watchNmRestarts
+      // call retries AddMatch from a clean state.
       entry.active = false;
+      entry.holdsMatch = false;
       this.#removeBusMessageHandler(bus, entry.handler);
       this.#nmWatches.delete(entry);
       throw new NmDbusUnavailableError(
         "NetworkManager restart watch registration (AddMatch) failed", { cause: error },
       );
     }
+    entry.holdsMatch = true;
     if (!entry.active) {
       // close()/teardown ran while AddMatch was in flight: never mark
-      // registered, never fire, and undo the match best-effort.
+      // registered, never fire, and undo the match best-effort. The
+      // release touches only this (old) bus's match state, so a watch
+      // already re-established on a fresh bus stays intact.
       this.#nmWatches.delete(entry);
-      await this.#removeNmMatch(bus).catch(() => {});
+      await this.#releaseEntryMatch(entry).catch(() => {});
       return () => {};
     }
     entry.registered = true;

@@ -155,6 +155,96 @@ test("D10 production main: any closed gate exits 78 (listener_gate_closed), neve
   }
 });
 
+// --- Stage 4K-F (F5): deferred-bind scenarios not covered above -------------
+
+test("4K-F deferred bind: production server waits out a missing bind address, then listens once it appears", async (t) => {
+  const app = createProductionServer({
+    socketPath: SOCKET,
+    host: "192.168.4.1",
+    port: 0,
+    listenerGate: true,
+    setupMode: true,
+    loopbackTestHost: "127.0.0.1",
+    bindWait: { initialDelayMs: 5, maxDelayMs: 10 },
+  });
+  t.after(() => app.stop());
+  // Simulate the AP address appearing later: the first binds fail exactly
+  // as a bind to a not-yet-assigned 192.168.4.1 would, then the real
+  // (loopback test) listener is allowed through.
+  const realStartListener = app.server.startListener;
+  let attempts = 0;
+  app.server.startListener = async (...args) => {
+    attempts += 1;
+    if (attempts <= 3) throw bindError("EADDRNOTAVAIL");
+    return realStartListener(...args);
+  };
+  const address = await app.start();
+  assert.equal(attempts, 4, "bind retried until the address appeared");
+  assert.equal(address.address, "127.0.0.1");
+  assert.equal(app.listening, true);
+  await app.stop();
+  assert.equal(app.listening, false);
+});
+
+test("4K-F deferred bind: a bind error unrelated to a missing address propagates immediately from the production server", async (t) => {
+  const app = createProductionServer({
+    socketPath: SOCKET,
+    host: "192.168.4.1",
+    port: 0,
+    listenerGate: true,
+    setupMode: true,
+    loopbackTestHost: "127.0.0.1",
+    bindWait: { initialDelayMs: 5, maxDelayMs: 10 },
+  });
+  t.after(() => app.stop());
+  let attempts = 0;
+  app.server.startListener = async () => {
+    attempts += 1;
+    throw bindError("EACCES");
+  };
+  await assert.rejects(app.start(), { code: "EACCES" });
+  assert.equal(attempts, 1, "no deferred retry for non-address bind errors");
+  assert.equal(app.listening, false);
+});
+
+test("4K-F deferred bind: SIGTERM and SIGINT end a pending bind wait instead of hanging", async (t) => {
+  // Reserve then release a port so the production config gets a valid one;
+  // binding itself targets 192.168.4.1, which is absent in test/CI, so
+  // start() stays in the deferred-bind wait until the signal aborts it.
+  const probe = createServer();
+  await new Promise((resolve) => probe.listen(0, "127.0.0.1", resolve));
+  const port = probe.address().port;
+  await new Promise((resolve) => probe.close(resolve));
+  t.after(() => probe.close());
+
+  for (const signal of ["SIGTERM", "SIGINT"]) {
+    const handlers = {};
+    const exits = [];
+    const running = runProductionMain({
+      env: {
+        MIROLI_HELPER_SOCKET: SOCKET,
+        MIROLI_HTTP_HOST: "192.168.4.1",
+        MIROLI_HTTP_PORT: String(port),
+        MIROLI_LISTENER_GATE: "1",
+        MIROLI_SETUP_MODE: "1",
+      },
+      log: () => {},
+      onSignal: (name, handler) => { handlers[name] = handler; },
+      exit: (code) => exits.push(code),
+    });
+    assert.equal(typeof handlers[signal], "function", `${signal} handler registered before start`);
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    handlers[signal]();
+    const settled = await Promise.race([
+      running.then(() => "settled"),
+      new Promise((resolve) => setTimeout(() => resolve("hung"), 2_000)),
+    ]);
+    assert.equal(settled, "settled", `${signal} terminated the pending bind wait`);
+    assert.equal(await running, null, `${signal}: shutdown-aborted startup reports no app`);
+    assert.deepEqual(exits, [0], `${signal}: clean shutdown exit`);
+  }
+});
+
 test("production server always uses the Unix socket helper adapter, never mock or direct D-Bus", () => {
   const app = createProductionServer({ socketPath: SOCKET });
   assert.ok(app.adapter instanceof UnixSocketNetworkManagerAdapter);

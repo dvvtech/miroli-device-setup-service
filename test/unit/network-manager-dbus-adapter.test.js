@@ -206,18 +206,24 @@ class FakeWatchBus {
     this.calls = [];
     this.addMatchGate = null;
     this.addMatchError = null;
+    this.removeMatchError = null;
+    this.disconnectError = null;
     this.disconnected = false;
   }
   on(event, fn) { this.emitter.on(event, fn); return this; }
   removeListener(event, fn) { this.emitter.removeListener(event, fn); return this; }
   off(event, fn) { return this.removeListener(event, fn); }
-  disconnect() { this.disconnected = true; }
+  disconnect() {
+    this.disconnected = true;
+    if (this.disconnectError) throw this.disconnectError;
+  }
   async call(msg) {
     this.calls.push({ member: msg.member, path: msg.path, destination: msg.destination, body: [...(msg.body ?? [])] });
     if (msg.member === "AddMatch") {
       if (this.addMatchError) throw this.addMatchError;
       if (this.addMatchGate) await this.addMatchGate;
     }
+    if (msg.member === "RemoveMatch" && this.removeMatchError) throw this.removeMatchError;
     return {};
   }
   emitMessage(msg) { this.emitter.emit("message", msg); }
@@ -306,4 +312,163 @@ test("D10-R1 watch: close() during a pending AddMatch never fires the callback a
   assert.deepEqual(bus.members(), ["AddMatch", "RemoveMatch"]);
   bus.emitMessage(nmAppeared());
   assert.equal(calls, 0, "a watch closed mid-registration must never fire");
+});
+
+// --- Stage 4K-F (F3): AddMatch failure recovery and refcount races ----------
+
+test("4K-F watch: a failed initial AddMatch leaves no active subscription; the next watch retries and succeeds", async () => {
+  const bus = new FakeWatchBus();
+  bus.addMatchError = new Error("AddMatch boom");
+  const client = new NmDbusClient({ busFactory: () => bus });
+  let calls = 0;
+  await assert.rejects(client.watchNmRestarts(() => { calls += 1; }), { code: "network_manager_unavailable" });
+  assert.deepEqual(bus.members(), ["AddMatch"]);
+  bus.emitMessage(nmAppeared());
+  assert.equal(calls, 0, "failed registration never fires and is not considered active");
+
+  bus.addMatchError = null; // bus recovers: next real opportunity retries
+  const unsubscribe = await client.watchNmRestarts(() => { calls += 1; });
+  assert.deepEqual(bus.members(), ["AddMatch", "AddMatch"], "retry issues a fresh AddMatch");
+  bus.emitMessage(nmAppeared());
+  assert.equal(calls, 1, "retried subscription is live");
+  unsubscribe();
+  assert.deepEqual(bus.members(), ["AddMatch", "AddMatch", "RemoveMatch"]);
+});
+
+test("4K-F watch: two parallel installs share one AddMatch and a correct refcount", async () => {
+  const bus = new FakeWatchBus();
+  let releaseAdd;
+  bus.addMatchGate = new Promise((resolve) => { releaseAdd = resolve; });
+  const client = new NmDbusClient({ busFactory: () => bus });
+  let callsA = 0; let callsB = 0;
+  // Both installs start before the daemon confirms the first AddMatch.
+  const pendingA = client.watchNmRestarts(() => { callsA += 1; });
+  const pendingB = client.watchNmRestarts(() => { callsB += 1; });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(bus.members(), ["AddMatch"], "exactly one AddMatch for parallel installs");
+  releaseAdd();
+  const [unsubscribeA, unsubscribeB] = await Promise.all([pendingA, pendingB]);
+  assert.deepEqual(bus.members(), ["AddMatch"], "second install reuses the confirmed match");
+  bus.emitMessage(nmAppeared());
+  assert.equal(callsA, 1);
+  assert.equal(callsB, 1);
+
+  unsubscribeA(); // one of several watchers goes away
+  assert.deepEqual(bus.members(), ["AddMatch"], "no premature RemoveMatch while a watcher remains");
+  bus.emitMessage(nmAppeared());
+  assert.equal(callsA, 1, "unsubscribed handler is gone");
+  assert.equal(callsB, 2, "remaining watcher still receives the signal");
+
+  unsubscribeB();
+  assert.deepEqual(bus.members(), ["AddMatch", "RemoveMatch"], "last unsubscribe sends the single RemoveMatch");
+});
+
+test("4K-F watch: removing one of several watchers never sends RemoveMatch; the last release sends exactly one", async () => {
+  const bus = new FakeWatchBus();
+  const client = new NmDbusClient({ busFactory: () => bus });
+  const unsubscribe1 = await client.watchNmRestarts(() => {});
+  const unsubscribe2 = await client.watchNmRestarts(() => {});
+  const unsubscribe3 = await client.watchNmRestarts(() => {});
+  assert.deepEqual(bus.members(), ["AddMatch"], "three watchers, one daemon registration");
+
+  unsubscribe1();
+  unsubscribe2();
+  assert.deepEqual(bus.members(), ["AddMatch"], "no RemoveMatch before the last watcher leaves");
+
+  unsubscribe3();
+  unsubscribe3(); // idempotent: a repeated unsubscribe must not double-release
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(bus.members(), ["AddMatch", "RemoveMatch"], "exactly one RemoveMatch for the last watcher");
+});
+
+test("4K-F watch: parallel installs against a failing AddMatch both reject fail-closed, then a later watch succeeds", async () => {
+  const bus = new FakeWatchBus();
+  bus.addMatchError = new Error("AddMatch boom");
+  const client = new NmDbusClient({ busFactory: () => bus });
+  const results = await Promise.allSettled([
+    client.watchNmRestarts(() => {}),
+    client.watchNmRestarts(() => {}),
+  ]);
+  assert.ok(results.every((r) => r.status === "rejected" && r.reason.code === "network_manager_unavailable"),
+    "both parallel installs fail closed");
+  assert.equal(bus.members().filter((m) => m === "AddMatch").length, 2,
+    "each queued install made one bounded attempt; no infinite retry");
+
+  bus.addMatchError = null;
+  let calls = 0;
+  const unsubscribe = await client.watchNmRestarts(() => { calls += 1; });
+  bus.emitMessage(nmAppeared());
+  assert.equal(calls, 1, "refcount was not corrupted by the failures: a later watch registers cleanly");
+  unsubscribe();
+  assert.equal(bus.members().filter((m) => m === "RemoveMatch").length, 1);
+});
+
+test("4K-F watch: cleanup failure while closing the old bus (RemoveMatch + disconnect throw) does not block a fresh bus", async () => {
+  const oldBus = new FakeWatchBus();
+  oldBus.removeMatchError = new Error("RemoveMatch boom");
+  oldBus.disconnectError = new Error("disconnect boom");
+  const newBus = new FakeWatchBus();
+  const buses = [oldBus, newBus];
+  const client = new NmDbusClient({ busFactory: () => buses.shift() ?? newBus });
+  let calls = 0;
+  await client.watchNmRestarts(() => { calls += 1; });
+  oldBus.emitMessage(nmAppeared());
+  assert.equal(calls, 1);
+
+  assert.doesNotThrow(() => client.close(), "close() must not propagate cleanup failures");
+  assert.equal(oldBus.disconnected, true);
+  await new Promise((resolve) => setImmediate(resolve)); // let the failed RemoveMatch settle
+
+  const unsubscribe = await client.watchNmRestarts(() => { calls += 1; });
+  assert.deepEqual(newBus.members(), ["AddMatch"], "fresh bus gets its own AddMatch despite old-bus cleanup failure");
+  newBus.emitMessage(nmAppeared());
+  assert.equal(calls, 2, "watch on the new connection is live");
+  unsubscribe();
+  assert.deepEqual(newBus.members(), ["AddMatch", "RemoveMatch"]);
+});
+
+test("4K-F watch: a RemoveMatch failure on unsubscribe does not wedge the next subscription", async () => {
+  const bus = new FakeWatchBus();
+  const client = new NmDbusClient({ busFactory: () => bus });
+  const unsubscribe = await client.watchNmRestarts(() => {});
+  bus.removeMatchError = new Error("RemoveMatch boom");
+  unsubscribe();
+  await new Promise((resolve) => setImmediate(resolve));
+  bus.removeMatchError = null;
+
+  let calls = 0;
+  const unsubscribe2 = await client.watchNmRestarts(() => { calls += 1; });
+  assert.deepEqual(bus.members(), ["AddMatch", "RemoveMatch", "AddMatch"],
+    "failed RemoveMatch left no stuck registered state; next watch re-adds");
+  bus.emitMessage(nmAppeared());
+  assert.equal(calls, 1);
+  unsubscribe2();
+  assert.deepEqual(bus.members(), ["AddMatch", "RemoveMatch", "AddMatch", "RemoveMatch"]);
+});
+
+test("4K-F watch: a watch closed mid-AddMatch on the old bus cannot corrupt a fresh bus subscription", async () => {
+  const oldBus = new FakeWatchBus();
+  let releaseOld;
+  oldBus.addMatchGate = new Promise((resolve) => { releaseOld = resolve; });
+  const newBus = new FakeWatchBus();
+  const buses = [oldBus, newBus];
+  const client = new NmDbusClient({ busFactory: () => buses.shift() ?? newBus });
+  let oldCalls = 0; let newCalls = 0;
+  const pendingOld = client.watchNmRestarts(() => { oldCalls += 1; });
+  await new Promise((resolve) => setImmediate(resolve));
+  client.close(); // old bus dropped while its AddMatch is still in flight
+
+  const unsubscribeNew = await client.watchNmRestarts(() => { newCalls += 1; });
+  assert.deepEqual(newBus.members(), ["AddMatch"]);
+
+  releaseOld(); // old AddMatch lands late and is undone on the old bus only
+  await pendingOld;
+  assert.deepEqual(oldBus.members(), ["AddMatch", "RemoveMatch"], "stale registration undone on the old bus");
+  assert.equal(oldCalls, 0, "closed-mid-registration watch never fires");
+
+  newBus.emitMessage(nmAppeared());
+  assert.equal(newCalls, 1, "fresh-bus watcher unaffected by the old bus settling late");
+  unsubscribeNew();
+  assert.deepEqual(newBus.members(), ["AddMatch", "RemoveMatch"],
+    "fresh-bus refcount intact: its last unsubscribe still sends RemoveMatch");
 });
