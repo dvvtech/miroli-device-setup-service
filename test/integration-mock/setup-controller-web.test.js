@@ -402,8 +402,8 @@ async function makeStubServer(t, { acceptedGeneration, statusRef, tryConnectImpl
       if (statusRef.down) throw Object.assign(new Error("helper down"), { code: "helper_unavailable" });
       return statusRef.current;
     },
-    getSetupModeStatus: async () => ({
-      state: "CONNECTING", reconciled: true, operation: { id: 1, type: "connect" }, lastErrorCode: null,
+    getSetupModeStatus: async () => statusRef.smcStatus ?? ({
+      state: "SETUP_ACTIVE", reconciled: true, operation: null, lastErrorCode: null,
     }),
     scanWifi: async () => [],
     tryConnect: async (credentials) => {
@@ -575,6 +575,106 @@ test("F5: NORMAL transition unbinds with the default poll interval", async (t) =
   await stack.controller.exitSetupMode();
   assert.equal(stack.controller.getSetupModeStatus().state, "NORMAL");
   assert.equal(await waitUntil(() => !app.listening, 6_000), true, "unbinds after NORMAL within normal polling");
+});
+
+// --- Stage 2C-R4 (F6/F7): strict uncertainty resolution ---------------------
+
+const smcConnecting = {
+  state: "CONNECTING", reconciled: true, operation: { id: 7, type: "connect" }, lastErrorCode: null,
+};
+const smcIdle = {
+  state: "SETUP_ACTIVE", reconciled: true, operation: null, lastErrorCode: null,
+};
+
+test("F6: SMC operation still active blocks adoption and retry even though generation has not advanced", async (t) => {
+  // beginConnect was invoked in the Helper (hence unknown), but the
+  // adapter generation has NOT advanced yet and connecting=false.
+  const statusRef = { current: stubStatus(4, "connected", false), smcStatus: smcConnecting };
+  let mode = "unknown";
+  const base = await makeStubServer(t, {
+    statusRef,
+    tryConnectImpl: async () => {
+      if (mode === "unknown") throw Object.assign(new Error("acceptance unknown"), { code: "connect_outcome_unknown" });
+      return { accepted: true, connectGeneration: 5 };
+    },
+  });
+  const cookie = await sessionCookie(base);
+  assert.equal((await connectPost(base, cookie)).status, 503);
+
+  const body = await statusBody(base, cookie);
+  assert.equal(body.state, "RECOVERY");
+  assert.equal(body.connectOutcome, undefined, "old gen-4 outcome not adopted while SMC operation active");
+
+  const callsBefore = statusRef.adapter.tryConnectCalls;
+  const retry = await connectPost(base, cookie);
+  assert.equal(retry.status, 409, "retry blocked while SMC operation may still begin physically");
+  assert.equal(statusRef.adapter.tryConnectCalls, callsBefore);
+
+  // SMC operation settles WITHOUT ever beginning (generation still 4):
+  // uncertainty clears only now, on SMC-idle + generation evidence.
+  statusRef.smcStatus = smcIdle;
+  mode = "ok";
+  const ok = await connectPost(base, cookie);
+  assert.equal(ok.status, 202, "retry allowed after proven never-began resolution");
+});
+
+test("F6: active SMC operation blocks adoption even when a newer generation terminal is visible", async (t) => {
+  const statusRef = { current: stubStatus(4, "failed", false), smcStatus: smcIdle };
+  const base = await makeStubServer(t, { statusRef, tryConnectImpl: unknownTryConnect });
+  const cookie = await sessionCookie(base);
+  assert.equal((await connectPost(base, cookie)).status, 503);
+
+  statusRef.current = stubStatus(5, "connected", false);
+  statusRef.smcStatus = smcConnecting;
+  let body = await statusBody(base, cookie);
+  assert.equal(body.connectOutcome, undefined, "no adoption while SMC operation still active");
+  assert.equal((await connectPost(base, cookie)).status, 409);
+
+  statusRef.smcStatus = smcIdle;
+  body = await statusBody(base, cookie);
+  assert.equal(body.state, "CONNECTED");
+  assert.equal(body.connectOutcome, "connected");
+});
+
+test("F7: baseline=null + observed connecting is NOT adoption proof; restart adoption still works", async (t) => {
+  const statusRef = { current: stubStatus(4, "connected", false), smcStatus: smcIdle };
+  let failFirstRead = true;
+  const base = await makeStubServer(t, {
+    statusRef,
+    tryConnectImpl: async () => {
+      if (failFirstRead) { /* baseline read already failed by getStatus hook below */ }
+      throw Object.assign(new Error("acceptance unknown"), { code: "connect_outcome_unknown" });
+    },
+  });
+  // Make the pre-POST baseline read fail exactly once: wrap adapter getStatus.
+  const adapter = statusRef.adapter;
+  const originalGetStatus = adapter.getStatus.bind(adapter);
+  let baselineReadFailed = false;
+  adapter.getStatus = async () => {
+    if (!baselineReadFailed) { baselineReadFailed = true; throw Object.assign(new Error("down"), { code: "helper_unavailable" }); }
+    return originalGetStatus();
+  };
+  const cookie = await sessionCookie(base);
+  assert.equal((await connectPost(base, cookie)).status, 503);
+
+  // Observe connecting, then a settled old-generation success: still no adoption.
+  statusRef.current = stubStatus(4, null, true);
+  statusRef.smcStatus = smcConnecting;
+  assert.equal((await statusBody(base, cookie)).connectOutcome, undefined);
+  statusRef.current = stubStatus(4, "connected", false);
+  statusRef.smcStatus = smcIdle;
+  const body = await statusBody(base, cookie);
+  assert.equal(body.state, "RECOVERY");
+  assert.equal(body.connectOutcome, undefined, "sawConnecting without generation proof must not adopt");
+  assert.equal((await connectPost(base, cookie)).status, 409, "still blocked fail-closed in-process");
+
+  // Fresh Web (no local history): restart adoption works as before.
+  const restarted = { current: stubStatus(4, "connected", false), smcStatus: smcIdle };
+  const base2 = await makeStubServer(t, { statusRef: restarted });
+  const cookie2 = await sessionCookie(base2);
+  const adopted = await statusBody(base2, cookie2);
+  assert.equal(adopted.state, "CONNECTED");
+  assert.equal(adopted.connectOutcome, "connected");
 });
 
 test("F2: attempt completing before the HTTP response is not lost", async (t) => {

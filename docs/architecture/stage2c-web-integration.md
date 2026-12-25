@@ -80,16 +80,24 @@ and credential validation as before). Behind legacy `try-connect`:
   radio-mutation path; SMC single-flight, latch and generation
   confirmation apply inside it.
 
-  Unknown acceptance (`connect_outcome_unknown`, Stage 2C-R3): Web
+  Unknown acceptance (`connect_outcome_unknown`, Stage 2C-R3/R4): Web
   records the generation baseline read before the POST and raises its
   adoption floor to it. While unresolved, no terminal outcome at or
   below the baseline is adopted (whatever it was), no outcome is
   guessed, and a repeat POST is `connect_busy` while the Helper reports
-  the physical attempt running (or is unreachable). A later generation
-  above the baseline with a confirmed terminal outcome adopts normally;
-  if the generation never advances past the baseline, uncertainty
-  clears safely on a subsequent POST. A fresh Web process with no local
-  attempt history keeps the restart-adoption behaviour above.
+  the physical attempt running (or is unreachable). Uncertainty clears
+  only on combined evidence (Stage 2C-R4): SMC status shows no active
+  operation and is reconciled, the adapter is not connecting, and the
+  generation is still exactly the baseline (the attempt provably never
+  began) — generation equality with `connecting=false` alone is NOT
+  sufficient, because the SMC may have invoked `beginConnect` before
+  the adapter advanced its generation. A later generation above the
+  baseline with a confirmed terminal outcome and idle SMC adopts
+  normally. With no baseline (`null`), observing `connecting` is not
+  correlation proof: nothing is adopted or cleared in-process
+  (fail-closed until a Web restart, whose fresh adoption path is
+  unchanged). A fresh Web process with no local attempt history keeps
+  the restart-adoption behaviour above.
 
 ## Race discipline (listener)
 

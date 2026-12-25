@@ -94,7 +94,7 @@ export function createSetupServer({
   // afterwards). adoptedGeneration is additionally raised to the
   // baseline so the pre-existing generation guard blocks the old
   // generation even before uncertainty tracking engages.
-  let uncertainAttempt = null; // { baseline: number|null, sawConnecting: boolean }
+  let uncertainAttempt = null; // { baseline: number|null }
 
   function stopOutcomeWatch() {
     if (outcomeTimer !== null) {
@@ -129,18 +129,31 @@ export function createSetupServer({
       // never adopted for the uncertain attempt, and no outcome is
       // guessed while proof is absent.
       if (uncertainAttempt) {
-        if (helperStatus?.connecting === true) uncertainAttempt.sawConnecting = true;
+        // Stage 2C-R4 (F6/F7): a terminal outcome is adoptable for the
+        // uncertain attempt only with generation proof: a KNOWN baseline
+        // and generation > baseline, settled (adapter not connecting),
+        // and no SMC connect operation still active. Observing
+        // "connecting" (F7) is NOT correlation proof, and with
+        // baseline === null nothing in-process proves freshness — the
+        // outcome stays unknown until a Web restart (fresh adoption
+        // path, no local uncertainty record).
         const generation = helperStatus?.connectGeneration;
-        const provenNew = Number.isInteger(generation) && generation > 0
+        let smcActiveConnect = false;
+        if (typeof adapter.getSetupModeStatus === "function") {
+          try {
+            const smc = await adapter.getSetupModeStatus();
+            if (epoch !== connectEpoch) return true;
+            smcActiveConnect = smc?.operation != null || smc?.state === "CONNECTING";
+          } catch { smcActiveConnect = false; /* legacy adapter: generation proof stands alone */ }
+        }
+        const provenNew = uncertainAttempt.baseline !== null
+          && Number.isInteger(generation) && generation > uncertainAttempt.baseline
           && helperStatus.connecting !== true
-          && ((uncertainAttempt.baseline !== null && generation > uncertainAttempt.baseline)
-            || (uncertainAttempt.baseline === null && uncertainAttempt.sawConnecting));
+          && !smcActiveConnect;
         if (!provenNew) return true;
         const { baseline } = uncertainAttempt;
         uncertainAttempt = null;
-        if (baseline !== null) {
-          adoptedGeneration = adoptedGeneration === null ? baseline : Math.max(adoptedGeneration, baseline);
-        }
+        adoptedGeneration = adoptedGeneration === null ? baseline : Math.max(adoptedGeneration, baseline);
         // Fall through: normal guards apply to the proven-new generation.
       }
       // Web restarted while the helper kept running: adopt the helper's
@@ -405,21 +418,33 @@ export function createSetupServer({
           await reconcileConnectOutcome(connectEpoch).catch(() => false);
         }
         if (uncertainAttempt) {
+          // Stage 2C-R4 (F6): generation equality + adapter
+          // connecting=false is NOT proof the attempt is finished —
+          // the SMC may have invoked beginConnect while the adapter
+          // has not yet reserved/advanced its generation. Clearance
+          // requires fresh SMC evidence: reconciled, no connect
+          // operation active, adapter not connecting, AND generation
+          // still at the baseline (attempt never began). Anything else
+          // (SMC active, SMC unreachable, baseline unknown, generation
+          // advanced without adoption) stays blocked fail-closed.
           let helperStatus = null;
           try { helperStatus = await adapter.getStatus(); } catch { helperStatus = null; }
-          if (!helperStatus || helperStatus.connecting === true) {
-            if (helperStatus?.connecting === true) uncertainAttempt.sawConnecting = true;
+          let smcStatus = null;
+          let smcKnown = false;
+          if (typeof adapter.getSetupModeStatus === "function") {
+            try { smcStatus = await adapter.getSetupModeStatus(); smcKnown = true; } catch { smcStatus = null; }
+          }
+          const smcBusy = !smcKnown || smcStatus?.reconciled !== true
+            || smcStatus?.operation != null || smcStatus?.state === "CONNECTING";
+          if (!helperStatus || helperStatus.connecting === true || smcBusy) {
             throw Object.assign(new Error("Previous connect attempt outcome is still unresolved"), { code: "connect_busy" });
           }
-          const generationNow = helperStatus.connectGeneration;
-          if (uncertainAttempt.baseline !== null && generationNow === uncertainAttempt.baseline) {
-            // Proven: the unknown attempt never advanced the generation
-            // (never physically began). Uncertainty resolved safely.
+          if (uncertainAttempt.baseline !== null
+              && helperStatus.connectGeneration === uncertainAttempt.baseline) {
+            // SMC idle + generation unchanged: the unknown attempt
+            // provably never began. Uncertainty resolved safely.
             uncertainAttempt = null;
           } else {
-            // A newer generation exists but its outcome was not adopted
-            // above (or no baseline exists to prove freshness): stay
-            // blocked rather than race a possibly-running physical op.
             throw Object.assign(new Error("Previous connect attempt outcome is still unresolved"), { code: "connect_busy" });
           }
         }
@@ -433,7 +458,8 @@ export function createSetupServer({
         // Baseline generation BEFORE this attempt (F5): proves later
         // whether a terminal outcome belongs to this attempt or to a
         // predecessor. Best-effort: a failed read leaves baseline null
-        // and the sawConnecting evidence path applies instead.
+        // and the strict R4 rule applies: without a baseline nothing
+        // in-process can prove a later outcome belongs to this attempt.
         try {
           const beforeStatus = await adapter.getStatus();
           if (Number.isInteger(beforeStatus?.connectGeneration)) {
@@ -480,7 +506,7 @@ export function createSetupServer({
             // and raise the adoption floor to it, so the predecessor's
             // terminal outcome can never be adopted for this attempt.
             // A later proven-new generation still adopts normally.
-            uncertainAttempt = { baseline: generationBeforePost, sawConnecting: false };
+            uncertainAttempt = { baseline: generationBeforePost };
             if (generationBeforePost !== null) {
               adoptedGeneration = adoptedGeneration === null
                 ? generationBeforePost
