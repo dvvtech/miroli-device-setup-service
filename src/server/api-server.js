@@ -85,6 +85,16 @@ export function createSetupServer({
   // reachable-after-outage failure.
   let lastConnectOutcome = null;
   let outcomeTimer = null;
+  // Stage 2C-R3 (F5): a connect attempt whose acceptance is UNKNOWN
+  // (connect_outcome_unknown — beginConnect was invoked in the Helper
+  // but its result could not be proven within the deadline). While this
+  // record is pending, NO terminal outcome may be adopted unless its
+  // generation is proven newer than the pre-attempt baseline (or, when
+  // no baseline could be read, a physical attempt was actually observed
+  // afterwards). adoptedGeneration is additionally raised to the
+  // baseline so the pre-existing generation guard blocks the old
+  // generation even before uncertainty tracking engages.
+  let uncertainAttempt = null; // { baseline: number|null, sawConnecting: boolean }
 
   function stopOutcomeWatch() {
     if (outcomeTimer !== null) {
@@ -111,6 +121,28 @@ export function createSetupServer({
     }
     if (epoch !== connectEpoch) return true;
     if (!connecting) {
+      // Stage 2C-R3 (F5): an unresolved unknown-acceptance attempt
+      // blocks ALL adoption until a generation is proven newer than the
+      // pre-attempt baseline (or, with no baseline, a physical attempt
+      // was observed connecting after the unknown POST and has now
+      // settled). The old generation's outcome — whatever it was — is
+      // never adopted for the uncertain attempt, and no outcome is
+      // guessed while proof is absent.
+      if (uncertainAttempt) {
+        if (helperStatus?.connecting === true) uncertainAttempt.sawConnecting = true;
+        const generation = helperStatus?.connectGeneration;
+        const provenNew = Number.isInteger(generation) && generation > 0
+          && helperStatus.connecting !== true
+          && ((uncertainAttempt.baseline !== null && generation > uncertainAttempt.baseline)
+            || (uncertainAttempt.baseline === null && uncertainAttempt.sawConnecting));
+        if (!provenNew) return true;
+        const { baseline } = uncertainAttempt;
+        uncertainAttempt = null;
+        if (baseline !== null) {
+          adoptedGeneration = adoptedGeneration === null ? baseline : Math.max(adoptedGeneration, baseline);
+        }
+        // Fall through: normal guards apply to the proven-new generation.
+      }
       // Web restarted while the helper kept running: adopt the helper's
       // latest terminal outcome (all three) through the existing
       // get-status, without creating a new attempt. Guards: valid
@@ -356,6 +388,7 @@ export function createSetupServer({
         return;
       }
       let credentials;
+      let generationBeforePost = null;
       try {
         credentials = validateWifiCredentials(await readJsonBody(request));
       } catch (error) {
@@ -364,6 +397,32 @@ export function createSetupServer({
       }
 
       try {
+        // Stage 2C-R3 (F5): only when uncertainty is pending, settle any
+        // proven-new outcome first (reconcile may clear the uncertainty
+        // by adopting a proven-new generation), then apply the guard.
+        // Fresh-boot/legacy POSTs without uncertainty are unchanged.
+        if (uncertainAttempt) {
+          await reconcileConnectOutcome(connectEpoch).catch(() => false);
+        }
+        if (uncertainAttempt) {
+          let helperStatus = null;
+          try { helperStatus = await adapter.getStatus(); } catch { helperStatus = null; }
+          if (!helperStatus || helperStatus.connecting === true) {
+            if (helperStatus?.connecting === true) uncertainAttempt.sawConnecting = true;
+            throw Object.assign(new Error("Previous connect attempt outcome is still unresolved"), { code: "connect_busy" });
+          }
+          const generationNow = helperStatus.connectGeneration;
+          if (uncertainAttempt.baseline !== null && generationNow === uncertainAttempt.baseline) {
+            // Proven: the unknown attempt never advanced the generation
+            // (never physically began). Uncertainty resolved safely.
+            uncertainAttempt = null;
+          } else {
+            // A newer generation exists but its outcome was not adopted
+            // above (or no baseline exists to prove freshness): stay
+            // blocked rather than race a possibly-running physical op.
+            throw Object.assign(new Error("Previous connect attempt outcome is still unresolved"), { code: "connect_busy" });
+          }
+        }
         // Fail-closed latch from a recovery_failed outcome: the Setup AP
         // was not verifiably restored, so no new attempt may start (the
         // helper latches the same block; this keeps the API honest even
@@ -371,6 +430,16 @@ export function createSetupServer({
         if (lastConnectOutcome === "recovery_failed") {
           throw Object.assign(new Error("Connection attempt is blocked after an unrecovered outcome"), { code: "connect_busy" });
         }
+        // Baseline generation BEFORE this attempt (F5): proves later
+        // whether a terminal outcome belongs to this attempt or to a
+        // predecessor. Best-effort: a failed read leaves baseline null
+        // and the sawConnecting evidence path applies instead.
+        try {
+          const beforeStatus = await adapter.getStatus();
+          if (Number.isInteger(beforeStatus?.connectGeneration)) {
+            generationBeforePost = beforeStatus.connectGeneration;
+          }
+        } catch { generationBeforePost = null; }
         // The helper accepts the attempt and continues it in the background;
         // this request never waits for the connection outcome and there is
         // no operation id or polling endpoint to observe it afterwards.
@@ -393,6 +462,7 @@ export function createSetupServer({
           : null;
         adoptedGeneration = null;
         lastConnectOutcome = null;
+        uncertainAttempt = null; // proven acceptance supersedes any resolved uncertainty
         if (stateMachine.snapshot().state === "CONNECTING") startOutcomeWatch(connectEpoch);
         sendJson(response, 202, { accepted: true });
       } catch (error) {
@@ -405,6 +475,28 @@ export function createSetupServer({
           connectEpoch += 1;
           stopOutcomeWatch();
           lastConnectOutcome = null;
+          if (code === "connect_outcome_unknown") {
+            // F5: acceptance is UNKNOWN — record the pre-attempt baseline
+            // and raise the adoption floor to it, so the predecessor's
+            // terminal outcome can never be adopted for this attempt.
+            // A later proven-new generation still adopts normally.
+            uncertainAttempt = { baseline: generationBeforePost, sawConnecting: false };
+            if (generationBeforePost !== null) {
+              adoptedGeneration = adoptedGeneration === null
+                ? generationBeforePost
+                : Math.max(adoptedGeneration, generationBeforePost);
+            }
+          } else if (code === "operation_timeout" && generationBeforePost !== null) {
+            // Safely-cancelled-before-begin (or otherwise unproven):
+            // same adoption floor — the pre-attempt outcome is not this
+            // attempt's outcome. No uncertainty record: begin was
+            // proven not to have happened for the SMC path, and any
+            // actually-begun legacy attempt's newer generation remains
+            // adoptable above the floor.
+            adoptedGeneration = adoptedGeneration === null
+              ? generationBeforePost
+              : Math.max(adoptedGeneration, generationBeforePost);
+          }
           transitionIfAllowed(stateMachine, "RECOVERY");
           sendSafeError(response, 503, code);
         }

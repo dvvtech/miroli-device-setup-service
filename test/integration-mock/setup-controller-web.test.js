@@ -395,14 +395,22 @@ test("F2: helper IPC loss during connect unbinds; outcome still adopted after re
 // Generation binding at the Web layer with a scripted stub adapter:
 // the previous attempt's terminal outcome must never be adopted for a
 // new POST, and an instantly-completed attempt must not be lost.
-async function makeStubServer(t, { acceptedGeneration, statusRef }) {
+async function makeStubServer(t, { acceptedGeneration, statusRef, tryConnectImpl = null }) {
   const adapter = {
-    getStatus: async () => statusRef.current,
+    tryConnectCalls: 0,
+    getStatus: async () => {
+      if (statusRef.down) throw Object.assign(new Error("helper down"), { code: "helper_unavailable" });
+      return statusRef.current;
+    },
     getSetupModeStatus: async () => ({
       state: "CONNECTING", reconciled: true, operation: { id: 1, type: "connect" }, lastErrorCode: null,
     }),
     scanWifi: async () => [],
-    tryConnect: async () => ({ accepted: true, connectGeneration: acceptedGeneration }),
+    tryConnect: async (credentials) => {
+      adapter.tryConnectCalls += 1;
+      if (tryConnectImpl) return tryConnectImpl(credentials);
+      return { accepted: true, connectGeneration: acceptedGeneration };
+    },
   };
   const server = createSetupServer({
     adapter,
@@ -415,6 +423,7 @@ async function makeStubServer(t, { acceptedGeneration, statusRef }) {
     allowedHosts: ["127.0.0.1", "localhost"],
     port: 0,
   });
+  statusRef.adapter = adapter;
   await server.startListener();
   t.after(() => server.stopListener());
   const address = server.server.address();
@@ -438,6 +447,134 @@ test("F2: previous generation's terminal outcome is never adopted for a new POST
   const body2 = await (await fetch(`${base}/api/v1/status`, { headers: { cookie } })).json();
   assert.equal(body2.state, "CONNECTED");
   assert.equal(body2.connectOutcome, "connected");
+});
+
+// --- Stage 2C-R3 (F5): unknown-acceptance adoption guard -------------------
+
+const unknownTryConnect = async () => {
+  throw Object.assign(new Error("acceptance unknown"), { code: "connect_outcome_unknown" });
+};
+
+async function statusBody(base, cookie) {
+  return (await fetch(`${base}/api/v1/status`, { headers: { cookie } })).json();
+}
+
+test("F5: unknown acceptance never adopts the pre-attempt generation (old connected); later gen5 adopts", async (t) => {
+  const statusRef = { current: stubStatus(4, "connected", false) };
+  const base = await makeStubServer(t, { statusRef, tryConnectImpl: unknownTryConnect });
+  const cookie = await sessionCookie(base);
+  const res = await connectPost(base, cookie);
+  assert.equal(res.status, 503);
+  assert.equal((await res.json()).error, "connect_outcome_unknown");
+
+  for (let i = 0; i < 2; i += 1) {
+    const body = await statusBody(base, cookie);
+    assert.equal(body.state, "RECOVERY");
+    assert.equal(body.connectOutcome, undefined, "gen-4 connected must not be adopted for the unknown attempt");
+  }
+  statusRef.current = stubStatus(5, "connected", false);
+  const adopted = await statusBody(base, cookie);
+  assert.equal(adopted.state, "CONNECTED");
+  assert.equal(adopted.connectOutcome, "connected");
+});
+
+test("F5: unknown acceptance does not adopt old failed; later gen5 failed lands retryable", async (t) => {
+  const statusRef = { current: stubStatus(4, "failed", false) };
+  const base = await makeStubServer(t, { statusRef, tryConnectImpl: unknownTryConnect });
+  const cookie = await sessionCookie(base);
+  assert.equal((await connectPost(base, cookie)).status, 503);
+  const body = await statusBody(base, cookie);
+  assert.equal(body.state, "RECOVERY");
+  assert.equal(body.connectOutcome, undefined);
+  statusRef.current = stubStatus(5, "failed", false);
+  const adopted = await statusBody(base, cookie);
+  assert.equal(adopted.state, "SETUP_READY");
+  assert.equal(adopted.connectOutcome, "failed");
+});
+
+test("F5: unknown acceptance does not adopt old recovery_failed latch; later gen5 failed adopts", async (t) => {
+  const statusRef = { current: stubStatus(4, "recovery_failed", false) };
+  const base = await makeStubServer(t, { statusRef, tryConnectImpl: unknownTryConnect });
+  const cookie = await sessionCookie(base);
+  assert.equal((await connectPost(base, cookie)).status, 503);
+  const body = await statusBody(base, cookie);
+  assert.equal(body.state, "RECOVERY");
+  assert.equal(body.connectOutcome, undefined, "old recovery_failed must not become this attempt's latch");
+  statusRef.current = stubStatus(5, "failed", false);
+  const adopted = await statusBody(base, cookie);
+  assert.equal(adopted.state, "SETUP_READY");
+  assert.equal(adopted.connectOutcome, "failed");
+});
+
+test("F5: helper unavailable during uncertainty declares no outcome and blocks repeat POST (busy)", async (t) => {
+  const statusRef = { current: stubStatus(4, "connected", false) };
+  const base = await makeStubServer(t, { statusRef, tryConnectImpl: unknownTryConnect });
+  const cookie = await sessionCookie(base);
+  assert.equal((await connectPost(base, cookie)).status, 503);
+  const callsBefore = statusRef.adapter.tryConnectCalls;
+
+  statusRef.down = true;
+  const body = await statusBody(base, cookie);
+  assert.equal(body.state, "RECOVERY");
+  assert.equal(body.connectOutcome, undefined, "no false outcome while helper is down");
+  const repeat = await connectPost(base, cookie);
+  assert.equal(repeat.status, 409, "repeat connect blocked while outcome unresolved + helper down");
+  assert.equal(statusRef.adapter.tryConnectCalls, callsBefore, "tryConnect not invoked");
+});
+
+test("F5: repeat POST while helper reports the unknown attempt connecting is busy", async (t) => {
+  const statusRef = { current: stubStatus(4, "failed", false) };
+  const base = await makeStubServer(t, { statusRef, tryConnectImpl: unknownTryConnect });
+  const cookie = await sessionCookie(base);
+  assert.equal((await connectPost(base, cookie)).status, 503);
+  const callsBefore = statusRef.adapter.tryConnectCalls;
+
+  statusRef.current = stubStatus(5, null, true); // physical attempt running
+  assert.equal((await statusBody(base, cookie)).connectOutcome, undefined);
+  const repeat = await connectPost(base, cookie);
+  assert.equal(repeat.status, 409);
+  assert.equal(statusRef.adapter.tryConnectCalls, callsBefore);
+
+  statusRef.current = stubStatus(5, "connected", false);
+  const adopted = await statusBody(base, cookie);
+  assert.equal(adopted.state, "CONNECTED");
+});
+
+test("F5: safely cancelled intent (operation_timeout) also blocks adopting the pre-attempt outcome", async (t) => {
+  const statusRef = { current: stubStatus(4, "connected", false) };
+  const base = await makeStubServer(t, {
+    statusRef,
+    tryConnectImpl: async () => { throw Object.assign(new Error("cancelled"), { code: "operation_timeout" }); },
+  });
+  const cookie = await sessionCookie(base);
+  assert.equal((await connectPost(base, cookie)).status, 503);
+  const body = await statusBody(base, cookie);
+  assert.equal(body.state, "RECOVERY");
+  assert.equal(body.connectOutcome, undefined);
+  statusRef.current = stubStatus(5, "failed", false);
+  const adopted = await statusBody(base, cookie);
+  assert.equal(adopted.state, "SETUP_READY");
+  assert.equal(adopted.connectOutcome, "failed");
+});
+
+test("F5: fresh Web without local history still adopts a confirmed terminal outcome (restart adoption preserved)", async (t) => {
+  const statusRef = { current: stubStatus(3, "connected", false) };
+  const base = await makeStubServer(t, { statusRef });
+  const cookie = await sessionCookie(base);
+  const body = await statusBody(base, cookie);
+  assert.equal(body.state, "CONNECTED");
+  assert.equal(body.connectOutcome, "connected");
+});
+
+test("F5: NORMAL transition unbinds with the default poll interval", async (t) => {
+  const stack = await makeStack();
+  const app = appFor(t, stack, { dynamicPollIntervalMs: undefined }); // controller default (1s)
+  await app.start();
+  await stack.controller.enterSetupMode();
+  assert.equal(await waitUntil(() => app.listening, 6_000), true);
+  await stack.controller.exitSetupMode();
+  assert.equal(stack.controller.getSetupModeStatus().state, "NORMAL");
+  assert.equal(await waitUntil(() => !app.listening, 6_000), true, "unbinds after NORMAL within normal polling");
 });
 
 test("F2: attempt completing before the HTTP response is not lost", async (t) => {
