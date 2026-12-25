@@ -21,7 +21,6 @@
     "node-gyp": "^11.2.0"
   },
   "dependencies": {
-    "better-sqlite3": "^12.11.1",
     "dbus-next": "^0.10.2"
   }
 }

@@ -34,7 +34,6 @@ const SAFE_ERROR_CODES = new Set([
   "invalid_device_epoch",
   "device_epoch_mismatch",
   "identity_unavailable",
-  "ledger_unavailable",
   "operation_outcome_unknown",
   "operation_timeout",
   "unsupported_version",
@@ -176,7 +175,7 @@ export function parseHelperRequest(payload) {
   if (raw.operation === "get-identity") {
     if (raw.deviceEpoch !== null) throw new HelperProtocolError("invalid_device_epoch", "get-identity requires a null deviceEpoch");
   } else if (raw.deviceEpoch !== null && !UUID_RE.test(raw.deviceEpoch ?? "")) {
-    // No durable device epoch exists without the ledger; null is the norm,
+    // No durable device epoch exists; null is the norm,
     // a UUID is still accepted for wire compatibility but never verified.
     throw new HelperProtocolError("invalid_device_epoch", "deviceEpoch must be a UUID or null");
   }
