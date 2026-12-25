@@ -1017,8 +1017,17 @@ function fakeClock(start = 1_000) {
   return clock;
 }
 
+/** NmDbusUnavailableError carrying a typed dbus-next style cause, as the real client produces. */
+function nmDbusError(errorName) {
+  const cause = new Error(errorName);
+  cause.name = "DBusError";
+  cause.type = errorName;
+  cause.reply = { errorName };
+  return new NmDbusUnavailableError("NetworkManager is unavailable", { cause });
+}
+
 function nmUnavailable() {
-  return new NmDbusUnavailableError("NetworkManager is unavailable");
+  return nmDbusError("org.freedesktop.DBus.Error.ServiceUnknown");
 }
 
 test("D9-1: NetworkManager available immediately — reconciliation runs exactly once", async () => {
@@ -1147,7 +1156,26 @@ test("D9-5: all reconciliation attempts fail transiently — stays startup-block
 
 test("D9-6: permanent errors are not retried (ambiguous AP, anchor, timeout, permanent-May-remain)", async () => {
   // Classifier contract (whitelist, fail-closed default).
-  assert.equal(isTransientStartupReconciliationError(nmUnavailable()), true);
+  assert.equal(isTransientStartupReconciliationError(nmUnavailable()), true,
+    "ServiceUnknown (NM name has no owner yet) is confirmed unavailability");
+  assert.equal(isTransientStartupReconciliationError(nmDbusError("org.freedesktop.DBus.Error.NameHasNoOwner")), true);
+  assert.equal(isTransientStartupReconciliationError(nmDbusError(DBUS_UNKNOWN_OBJECT_ERROR)), true,
+    "the NM object itself is not on the bus yet");
+  // Stage 4J-R1: the NmDbusUnavailableError wrapper alone proves nothing —
+  // NmDbusClient wraps almost any D-Bus failure into it. Only confirmed
+  // unavailability names are transient; everything else fails closed.
+  assert.equal(isTransientStartupReconciliationError(nmDbusError("org.freedesktop.DBus.Error.AccessDenied")), false,
+    "AccessDenied is permanent, not NM-still-starting");
+  assert.equal(isTransientStartupReconciliationError(nmDbusError("org.freedesktop.DBus.Error.UnknownMethod")), false,
+    "UnknownMethod is permanent");
+  assert.equal(isTransientStartupReconciliationError(nmDbusError("org.freedesktop.DBus.Error.InvalidArgs")), false);
+  assert.equal(isTransientStartupReconciliationError(nmDbusError("org.freedesktop.DBus.Error.NoReply")), false,
+    "NoReply is an unknown outcome, not confirmed unavailability");
+  assert.equal(isTransientStartupReconciliationError(nmDbusError("org.freedesktop.NetworkManager.UnknownConnection")), false);
+  assert.equal(isTransientStartupReconciliationError(new NmDbusUnavailableError("no typed name")), false,
+    "a wrapper without a typed D-Bus name proves nothing");
+  assert.equal(isTransientStartupReconciliationError({ code: "network_manager_unavailable" }), false,
+    "the bare code without a confirmed D-Bus name is not transient");
   assert.equal(isTransientStartupReconciliationError(new SetupApError("wifi_device_not_found", "x")), true);
   assert.equal(isTransientStartupReconciliationError(new SetupApError("setup_ap_ambiguous", "x")), false);
   assert.equal(isTransientStartupReconciliationError(new SetupApError("setup_ap_unavailable", "x")), false);
@@ -1326,4 +1354,96 @@ test("D9-anchor: unreadable anchor is permanent — one attempt, fail-closed, no
   assert.equal(lists, 0, "reconciliation body never ran without a trusted anchor");
   assert.equal(client.mutations().length, 0);
   assertConnectBlocked(adapter);
+});
+
+// --- Stage 4J-R1: Setup AP lookup errors are never swallowed as "absent" ----
+
+test("D9-R1: genuine absence of the Setup AP profile stays null and reconciles idle", async () => {
+  const client = new FakeClient();
+  client.profiles.delete("/Settings/50");
+  assert.equal(await findSetupApProfile(client, AP_UUID), null, "absent profile is a plain null");
+  const result = await reconcileStartup({ client, expectedApUuid: AP_UUID });
+  assert.equal(result.action, "idle");
+  assert.deepEqual(client.mutations().filter((c) => c.m === "delete").map((c) => c.path), ["/Settings/90"],
+    "only the verified temp was deleted");
+  assert.equal(client.mutations().filter((c) => c.m === "activate").length, 0, "no AP activation on absence alone");
+});
+
+test("D9-R1: a NetworkManager read error during AP lookup propagates instead of becoming idle", async () => {
+  const client = new FakeClient();
+  client.profiles.delete("/Settings/90");
+  const realList = client.listProfilePaths.bind(client);
+  let lists = 0;
+  // 1st list: temp scan; 2nd list: findSetupApProfile — NM drops out there.
+  client.listProfilePaths = async () => {
+    lists += 1;
+    if (lists === 2) throw nmUnavailable();
+    return realList();
+  };
+  await assert.rejects(
+    reconcileStartup({ client, expectedApUuid: AP_UUID }),
+    (e) => e.code === "network_manager_unavailable",
+    "the lookup error must surface, not be swallowed into ap=null → idle",
+  );
+  assert.equal(client.mutations().length, 0, "nothing deleted or activated on unverified state");
+  assert.ok(client.profiles.has("/Settings/50"), "AP profile untouched");
+});
+
+test("D9-R1: transient AP-lookup error retries the whole reconciliation and then succeeds", async () => {
+  const client = new FakeClient();
+  client.profiles.delete("/Settings/90");
+  client.getVersion = async () => "1.52";
+  const realList = client.listProfilePaths.bind(client);
+  let lists = 0;
+  client.listProfilePaths = async () => {
+    lists += 1;
+    if (lists === 2) throw nmUnavailable();
+    return realList();
+  };
+  const clock = fakeClock();
+  const adapter = startupAdapter(client, {
+    startupOptions: {
+      sleep: clock.sleep, now: clock.nowFn,
+      readinessTimeoutMs: 5_000, readinessPollIntervalMs: 100,
+      maxAttempts: 3, retryDelayMs: 700,
+    },
+  });
+  const result = await adapter.reconcileStartupOnce();
+  assert.equal(result.action, "idle");
+  assert.equal(result.attempts, 2, "first attempt failed at AP lookup; bounded retry re-read NM facts");
+  assert.deepEqual(clock.sleeps, [700]);
+  assert.equal(client.mutations().length, 0, "no deletion/activation around the unverified lookup");
+  assert.ok(client.profiles.has("/Settings/50"), "AP profile kept");
+  assert.equal((await adapter.getStatus()).connectOutcome, null);
+});
+
+test("D9-R1: permanent AP-lookup error (AccessDenied) fails closed without retries or mutations", async () => {
+  const client = new FakeClient();
+  client.profiles.delete("/Settings/90");
+  client.getVersion = async () => "1.52";
+  const realList = client.listProfilePaths.bind(client);
+  let lists = 0;
+  client.listProfilePaths = async () => {
+    lists += 1;
+    if (lists === 2) throw nmDbusError("org.freedesktop.DBus.Error.AccessDenied");
+    return realList();
+  };
+  const clock = fakeClock();
+  const adapter = startupAdapter(client, {
+    startupOptions: {
+      sleep: clock.sleep, now: clock.nowFn,
+      readinessTimeoutMs: 5_000, readinessPollIntervalMs: 100,
+      maxAttempts: 3, retryDelayMs: 700,
+    },
+  });
+  const result = await adapter.reconcileStartupOnce();
+  assert.equal(result.action, "reconciliation-failed");
+  assert.equal(result.errorCode, "network_manager_unavailable");
+  assert.equal(result.attempts, 1, "AccessDenied is permanent: no retries (classified by D-Bus name, not wrapper)");
+  assert.deepEqual(clock.sleeps, [], "no retry delay spent");
+  assert.equal(client.mutations().length, 0, "no profile deleted, Setup AP not activated");
+  assert.ok(client.profiles.has("/Settings/50"), "AP profile intact");
+  assert.ok(client.profiles.has("/Settings/1"), "user profile intact");
+  assertConnectBlocked(adapter);
+  assert.equal((await adapter.getStatus()).connectOutcome, "recovery_failed");
 });

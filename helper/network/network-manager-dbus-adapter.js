@@ -1,5 +1,5 @@
 import {
-  NmDbusClient, NmDbusUnavailableError,
+  NmDbusClient, NmDbusUnavailableError, DBUS_UNKNOWN_OBJECT_ERROR, dbusErrorNameOf,
 } from "./nm-dbus-client.js";
 import { TryConnector } from "./try-connect.js";
 import {
@@ -50,9 +50,30 @@ export const DEFAULT_STARTUP_RECONCILE_ATTEMPTS = 3;
 export const DEFAULT_STARTUP_RECONCILE_RETRY_DELAY_MS = 1_000;
 
 /**
+ * D-Bus error names that confirm NetworkManager is simply not there yet
+ * (stage 4J-R1). NmDbusClient wraps nearly every D-Bus failure into
+ * NmDbusUnavailableError, so the wrapper class/code alone proves nothing
+ * about transience: only the original wire error name does. ServiceUnknown /
+ * NameHasNoOwner mean the NM name has no owner on the bus yet (NM still
+ * starting); UnknownObject means the NM object itself is not on the bus yet.
+ * Everything else — AccessDenied, UnknownMethod, InvalidArgs, NM-specific
+ * errors, NoReply (unknown outcome, like a call timeout), and failures with
+ * no typed D-Bus name at all — is unknown/permanent for startup purposes
+ * and fails closed without retries. (The readiness probe phase is separate:
+ * it treats any probe failure as "not ready yet" until its deadline, which
+ * is what covers a system bus that is not up at all.)
+ */
+const TRANSIENT_DBUS_ERROR_NAMES = new Set([
+  "org.freedesktop.DBus.Error.ServiceUnknown",
+  "org.freedesktop.DBus.Error.NameHasNoOwner",
+  DBUS_UNKNOWN_OBJECT_ERROR,
+]);
+
+/**
  * Transient-vs-permanent classification for startup reconciliation retries
- * (whitelist, fail-closed default): only NetworkManager unavailability and
- * a not-yet-visible Wi-Fi device may resolve by waiting/retrying while NM
+ * (whitelist, fail-closed default): only confirmed NetworkManager
+ * unavailability (by original D-Bus error name, see above) and a
+ * not-yet-visible Wi-Fi device may resolve by waiting/retrying while NM
  * starts. Everything else is permanent for this startup sequence — anchor
  * problems (setup_ap_unavailable), ownership mismatches
  * (temp_profile_mismatch), ambiguous AP state (setup_ap_ambiguous),
@@ -68,9 +89,11 @@ export function isTransientStartupReconciliationError(error) {
   if (!error || typeof error !== "object") return false;
   if (error.callTimeout === true) return false;
   if (permanentCandidateMayRemain(error)) return false;
-  if (error instanceof NmDbusUnavailableError) return true;
-  return error.code === "network_manager_unavailable"
-    || error.code === "wifi_device_not_found"
+  if (error instanceof NmDbusUnavailableError || error.code === "network_manager_unavailable") {
+    const name = error.dbusErrorName ?? dbusErrorNameOf(error);
+    return name != null && TRANSIENT_DBUS_ERROR_NAMES.has(name);
+  }
+  return error.code === "wifi_device_not_found"
     || error.code === "wifi_device_unavailable";
 }
 

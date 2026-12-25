@@ -370,7 +370,12 @@ export async function reconcileStartup({
     logger?.warn?.("reconcileStartup: deleted leftover temp profile", { path: temp.path });
   }
 
-  const ap = expectedApUuid ? await findSetupApProfile(client, expectedApUuid).catch(() => null) : null;
+  // Stage 4J-R1: a genuine absence of the AP profile is findSetupApProfile's
+  // own null result. A NetworkManager read failure must NOT be swallowed
+  // into that null: it propagates so startup reconciliation retries a
+  // transient failure or fails closed on a permanent one, instead of
+  // reporting a confidently-idle state that was never actually verified.
+  const ap = expectedApUuid ? await findSetupApProfile(client, expectedApUuid) : null;
   const apUuidLc = expectedApUuid ? String(expectedApUuid).toLowerCase() : null;
   const isApActiveCandidate = (a) => a.id === SETUP_AP_PROFILE_ID
     || (ap && a.connection === ap.path)
