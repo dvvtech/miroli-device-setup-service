@@ -302,7 +302,7 @@ Stage 4I (D3 закрыт) и в deployment отсутствуют.
 | `MIROLI_HELPER_ALLOWED_GIDS` | нет (обязателен) | аналогично | Аналогично; проверяется egid пира | Ровно один GID: primary gid `miroli-web` (= gid группы `miroli-helper`) |
 | `MIROLI_ENABLE_TRY_CONNECT` | off (всё, кроме ровно `"1"`) | только `"1"` включает | `"1"` открывает по проводу реальную попытку подключения к Wi-Fi через TryConnector | **Abs=strict: absent.** Любое присутствие — FAIL аудита шага 4 |
 | `MIROLI_SETUP_AP_UUID` | `undefined` → читается anchor-файл | любая строка (без валидации в entry!) | **Непустое значение полностью обходит anchor**: не проверяются ни существование, ни владелец, ни режим файла | **Absent обязателен** (раздел 4.1). Проверка grep + `systemctl show` |
-| `MIROLI_SETUP_AP_ANCHOR_PATH` | `/etc/miroli/setup-ap-uuid` | путь к файлу | Иное значение = якорь доверяется другому файлу с теми же проверками reader'а | Absent (используется умолчание) либо ровно значение по умолчанию |
+| `MIROLI_SETUP_AP_ANCHOR_PATH` | `/etc/miroli/setup-ap-uuid` | путь к файлу | Иное значение = якорь доверяется другому файлу с теми же проверками reader'а | **Absent обязателен для deployment-аудита** (Stage 4M/A-02): любое присутствие строки, включая значение по умолчанию, — FAIL аудита §3.4; используется умолчание кода |
 | `MIROLI_MOCK_SCENARIO` | `success` | сценарии mock-адаптера | Имеет смысл только в mock-режиме; в проде игнорируется веткой кода | Absent |
 | `MIROLI_MOCK_DELAY_MS`, `MIROLI_MOCK_CONNECT_DELAY_MS` | `0` | числа | Только mock | Absent |
 
@@ -327,14 +327,53 @@ Stage 4I (D3 закрыт) и в deployment отсутствуют.
 
 Provisioning запускает только root; не-root — выход с кодом 2.
 
-### 3.4 Переменные, которых в production env-файлах быть не должно
+### 3.4 Аудит запрещённых переменных (Stage 4M/A-02, канонический список)
 
-- `MIROLI_NETWORK_ADAPTER` — читается только dev-входом `src/server/main.js`; production-main его игнорирует. Присутствие создаёт ложное ощущение конфигурации.
-- `MIROLI_MOCK_PORT`, mock-переменные Web — только mock-main/dev.
-- `MIROLI_ALLOW_MOCK_ROLLBACK` — в текущем production-коде не читается; упоминание в `README.md`
-  помечено устаревшим в Stage 4K-E. В env-файлы первого запуска не включать.
-- Любые дубли `MIROLI_HELPER_SOCKET`/`MIROLI_NM_ADAPTER` в env-файлах: не полагаться на порядок
-  `Environment=` vs `EnvironmentFile=` в юните — в env не задавать, проверять эффективное значение юнита.
+Аудит выполняется **в шаге 4, повторно перед `enable` в шаге 6 и в шаге 12** — всегда по
+этому списку и всегда только по именам переменных (значения не выводятся). Проверяются оба
+источника: файлы `/etc/miroli/helper.env`/`web.env` **и** эффективное окружение юнитов
+systemd (`systemctl show -p Environment`) — переменная может попасть в процесс не только из
+env-файла.
+
+**Запрещены в env-файлах (любое присутствие строки, независимо от значения, — FAIL):**
+
+- Обход доверия к Setup AP: `MIROLI_SETUP_AP_UUID` (§4), `MIROLI_SETUP_AP_ANCHOR_PATH`.
+- Production gates: `MIROLI_ENABLE_TRY_CONNECT`, `MIROLI_RADIO_GATE`, `MIROLI_LISTENER_GATE`,
+  `MIROLI_SETUP_MODE`.
+- Устаревший флаг: `MIROLI_ALLOW_MOCK_ROLLBACK` (production-кодом не читается; в env-файлы
+  первого запуска не включать).
+- Mock/dev-пути, читаемые актуальным кодом вне production: `MIROLI_MOCK_SCENARIO`,
+  `MIROLI_MOCK_DELAY_MS`, `MIROLI_MOCK_CONNECT_DELAY_MS` (`helper-entry.js`, ветка mock),
+  `MIROLI_MOCK_PORT` (`mock-main.js`), `MIROLI_NETWORK_ADAPTER` (только dev-вход
+  `src/server/main.js`; production-main игнорирует — присутствие создаёт ложную конфигурацию).
+- Дубли юнитных переменных: `MIROLI_HELPER_SOCKET`, `MIROLI_NM_ADAPTER` задаёт юнит через
+  `Environment=`; в env-файлах их быть не должно, на порядок `Environment=` vs
+  `EnvironmentFile=` не полагаться — проверять эффективное окружение (ниже).
+- Provisioning-only: `MIROLI_SETUP_AP_CHANNEL`, `MIROLI_SETUP_AP_INTERFACE` читает только
+  одноразовый `scripts/provision-setup-ap.js`; в runtime env-файлах отсутствуют.
+
+**Разрешены в env-файлах первого запуска:** helper.env — только `MIROLI_HELPER_ALLOWED_UIDS`,
+`MIROLI_HELPER_ALLOWED_GIDS`; web.env — только `MIROLI_HTTP_HOST`, `MIROLI_HTTP_PORT`
+(gates отсутствуют, D1). **Разрешено в эффективном окружении юнитов** (задаёт юнит):
+`MIROLI_HELPER_SOCKET` в обоих; дополнительно `MIROLI_NM_ADAPTER` у helper.
+
+Канонические команды аудита (вывод — только имена; PASS по файлам = пустой вывод grep,
+код возврата 1 у grep при отсутствии совпадений ожидаем):
+
+```sh
+# 1) Имена всех переменных в env-файлах (PASS: ровно разрешённый набор §3.4):
+grep -hE '^[A-Za-z_][A-Za-z0-9_]*=' /etc/miroli/helper.env /etc/miroli/web.env \
+  | cut -d= -f1 | sort -u
+# 2) Запрещённые имена в env-файлах (PASS: пустой вывод):
+grep -hE '^(MIROLI_SETUP_AP_ANCHOR_PATH|MIROLI_SETUP_AP_UUID|MIROLI_ENABLE_TRY_CONNECT|MIROLI_RADIO_GATE|MIROLI_LISTENER_GATE|MIROLI_SETUP_MODE|MIROLI_ALLOW_MOCK_ROLLBACK|MIROLI_MOCK_SCENARIO|MIROLI_MOCK_DELAY_MS|MIROLI_MOCK_CONNECT_DELAY_MS|MIROLI_MOCK_PORT|MIROLI_NETWORK_ADAPTER|MIROLI_NM_ADAPTER|MIROLI_HELPER_SOCKET|MIROLI_SETUP_AP_CHANNEL|MIROLI_SETUP_AP_INTERFACE)=' \
+  /etc/miroli/helper.env /etc/miroli/web.env | cut -d= -f1 | sort -u
+# 3) Эффективное окружение юнитов — только имена (PASS: helper = HELPER_SOCKET+NM_ADAPTER,
+#    web = только HELPER_SOCKET; любое запрещённое имя из п.2 здесь — FAIL):
+systemctl show miroli-helper.service -p Environment | sed 's/^Environment=//' | tr ' ' '\n' \
+  | grep -E '^MIROLI_[A-Za-z0-9_]*=' | cut -d= -f1 | sort -u
+systemctl show miroli-setup-web.service -p Environment | sed 's/^Environment=//' | tr ' ' '\n' \
+  | grep -E '^MIROLI_[A-Za-z0-9_]*=' | cut -d= -f1 | sort -u
+```
 
 ---
 
@@ -362,8 +401,11 @@ Anchor `/etc/miroli/setup-ap-uuid` (`root:root 0600`) — единственны
 Проверка (будущие команды, шаг 4 и шаг 12):
 
 ```sh
-grep -n 'MIROLI_SETUP_AP_UUID' /etc/miroli/helper.env   # PASS: нет строк (exit 1)
-systemctl show miroli-helper.service -p Environment    # PASS: нет MIROLI_SETUP_AP_UUID
+# Аудит — по каноническому списку §3.4, только имена переменных (значения не выводятся):
+grep -hE '^(MIROLI_SETUP_AP_ANCHOR_PATH|MIROLI_SETUP_AP_UUID|MIROLI_ENABLE_TRY_CONNECT|MIROLI_RADIO_GATE|MIROLI_LISTENER_GATE|MIROLI_SETUP_MODE|MIROLI_ALLOW_MOCK_ROLLBACK|MIROLI_MOCK_SCENARIO|MIROLI_MOCK_DELAY_MS|MIROLI_MOCK_CONNECT_DELAY_MS|MIROLI_MOCK_PORT|MIROLI_NETWORK_ADAPTER|MIROLI_NM_ADAPTER|MIROLI_HELPER_SOCKET|MIROLI_SETUP_AP_CHANNEL|MIROLI_SETUP_AP_INTERFACE)=' \
+  /etc/miroli/helper.env /etc/miroli/web.env | cut -d= -f1 | sort -u   # PASS: пустой вывод
+systemctl show miroli-helper.service -p Environment | sed 's/^Environment=//' | tr ' ' '\n' \
+  | grep -E '^MIROLI_[A-Za-z0-9_]*=' | cut -d= -f1 | sort -u          # PASS: только HELPER_SOCKET, NM_ADAPTER
 cat /etc/miroli/setup-ap-uuid                          # сверить с nmcli UUID профиля (шаг 5)
 ```
 
@@ -429,8 +471,17 @@ cat /etc/miroli/setup-ap-uuid                          # сверить с nmcli
 восстановление, принятый риск потери удалённого доступа зафиксирован в
 [stage4h-owner-decisions.md](stage4h-owner-decisions.md) (D8); независимый канал при его
 наличии по-прежнему предпочтителен, но не является предусловием PASS. Секреты (PSK AP)
-в командах этого плана не печатаются и не логируются. Эта последовательность не разрешает
-выполнение deployment — она выполняется только по отдельному решению владельца.
+в командах этого плана не печатаются и не логируются; аудит переменных окружения (§3.4,
+шаги 4, 6 и 12) выводит только имена переменных, не их значения. Эта последовательность не
+разрешает выполнение deployment — она выполняется только по отдельному решению владельца.
+
+**До начала deployment (precondition, Stage 4M/A-12):** владелец фиксирует в записи
+deployment ожидаемый коммит — полный 40-символьный hex SHA утверждённого коммита
+репозитория, обозначаемый ниже как `<EXPECTED_COMMIT_SHA>`. Deployment без зафиксированного
+SHA не начинается; шаг 3 обязан подтвердить `git rev-parse HEAD` на устройстве ровно этим
+SHA и чистым рабочим деревом. Заодно в записи deployment фиксируется снимок шага 1/шага 2
+«до»: существовали ли пользователь `miroli-web` и группа `miroli-helper` до deployment
+(нужно для безопасного отката, шаг 2).
 
 ### Шаг 1. Проверка ОС и зависимостей (read-only)
 
@@ -465,37 +516,81 @@ ss -tlnp | grep ':80 '; ip -br addr               # порт свободен; 1
 
 ### Шаг 2. Создание пользователей, групп и каталогов
 
-- Предусловия: шаг 1 PASS.
-- Команды (описание будущего выполнения; идемпотентные проверки перед созданием):
+- Предусловия: шаг 1 PASS; в записи deployment зафиксирован снимок «до» (§6 preamble).
+- Команды (описание будущего выполнения; создание — только для отсутствующих объектов,
+  существующее неизвестное состояние автоматически не исправляется):
 
 ```sh
+# Сначала зафиксировать в записи deployment: отсутствовали ли пользователь/группа ДО
+# (нужно для отката A-12: предсуществующие не удаляются):
+id miroli-web 2>/dev/null || echo "miroli-web absent before deployment"
+getent group miroli-helper || echo "miroli-helper group absent before deployment"
 getent group miroli-helper || groupadd --system miroli-helper
 id miroli-web || useradd --system --gid miroli-helper --no-create-home \
   --home-dir /nonexistent --shell /usr/sbin/nologin miroli-web
 id -u miroli-web; id -g miroli-web; getent group miroli-helper
-install -d -m 0755 /opt/miroli
-# /etc/miroli: если существует с владельцем/режимом не root:root 0700 — СТОП (D4), не чинить вслепую
-install -d -o root -g root -m 0700 /etc/miroli
-stat -c '%U:%G %a %n' /etc/miroli
+# /opt/miroli: создать только если отсутствует; существующий — только обычный каталог 0755:
+if [ ! -e /opt/miroli ]; then
+  install -d -m 0755 /opt/miroli
+elif [ -d /opt/miroli ] && [ ! -L /opt/miroli ] \
+  && [ "$(stat -c '%a' /opt/miroli)" = "755" ]; then
+  echo "OK: /opt/miroli already exists as a plain directory mode 0755"
+else
+  echo "STOP: /opt/miroli exists with unexpected type, symlink or mode"
+fi
+# /etc/miroli (D4): отсутствует — создать; уже root:root 0700 — продолжить;
+# symlink или каталог с другими владельцем/режимом — STOP, НЕ исправлять автоматически:
+if [ -L /etc/miroli ]; then
+  echo "STOP: /etc/miroli is a symlink"
+elif [ ! -e /etc/miroli ]; then
+  install -d -o root -g root -m 0700 /etc/miroli
+elif [ -d /etc/miroli ] \
+  && [ "$(stat -c '%U:%G %a' /etc/miroli)" = "root:root 700" ]; then
+  echo "OK: /etc/miroli already root:root 0700"
+else
+  echo "STOP: /etc/miroli exists with unexpected owner, mode or type"
+fi
+stat -c '%U:%G %a %n' /opt/miroli /etc/miroli
 ```
 
 - Ожидаемо: `miroli-web` primary group = `miroli-helper`; `/etc/miroli` = `root:root 0700`.
-- PASS: `id miroli-web` показывает группу `miroli-helper` как primary.
-- FAIL: у пользователя своя primary-группа (тогда SO_PEERCRED по GID не пройдёт) — пересоздать
-  правильно до установки приложения.
-- Откат: `userdel miroli-web`, `groupdel miroli-helper` (только пока ничего не provisioned),
-  `rmdir /etc/miroli` если пуст и был создан этим шагом.
+  Выводов `STOP:` нет.
+- PASS: `id miroli-web` показывает группу `miroli-helper` как primary; оба каталога после
+  проверки имеют ожидаемые владельца/режим; снимок «до» записан.
+- FAIL: любой вывод `STOP:`; у пользователя своя primary-группа (тогда SO_PEERCRED по GID не
+  пройдёт) — пересоздать правильно до установки приложения; существующий некорректный
+  каталог — разобраться вручную по решению владельца, команды шага его не «лечат».
+- Откат: `userdel miroli-web` / `groupdel miroli-helper` — **только** если снимок «до»
+  показывает их отсутствие и они были созданы этим шагом (A-12); предсуществовавшие
+  пользователь/группу не удалять. `rmdir /opt/miroli` / `rmdir /etc/miroli` — только если
+  каталог пуст и был создан этим шагом; существовавший до deployment каталог не трогать.
 
 ### Шаг 3. Установка приложения и зависимостей
 
 - Предусловия: способ доставки зафиксирован владельцем (D5) — клон по коммиту или transfer
-  tarball репозитория; доступность сети/кэша для node-gyp. Зависимость `better-sqlite3`
-  удалена Stage 4I (D3) и присутствовать не должна.
+  tarball репозитория; **`<EXPECTED_COMMIT_SHA>` зафиксирован до deployment (§6 preamble)
+  — без него шаг не выполняется**; доступность сети/кэша для node-gyp. Зависимость
+  `better-sqlite3` удалена Stage 4I (D3) и присутствовать не должна.
 - Команды (описание):
 
 ```sh
 install -d -m 0755 /opt/miroli/device-setup-service
-# <transfer git clone/rsync проверяемого коммита в /opt/miroli/device-setup-service>
+# Доставка ровно зафиксированного коммита. Вариант rsync (с рабочей станции):
+# node_modules/build/ и прочие локальные артефакты НЕ переносятся; .git сохраняется
+# обязательно — по нему проверяется SHA ниже:
+rsync -av --exclude='node_modules/' --exclude='build/' --exclude='coverage/' \
+  --exclude='*.log' --exclude='.DS_Store' \
+  ./ /opt/miroli/device-setup-service/
+# Вариант git: clone репозитория на устройство и checkout <EXPECTED_COMMIT_SHA>.
+# Проверка коммита обязательна в обоих вариантах доставки:
+git -C /opt/miroli/device-setup-service rev-parse HEAD
+test "$(git -C /opt/miroli/device-setup-service rev-parse HEAD)" \
+  = "<EXPECTED_COMMIT_SHA>" \
+  && echo "OK: deployed commit matches EXPECTED_COMMIT_SHA" \
+  || echo "STOP: deployed commit does not match EXPECTED_COMMIT_SHA"
+test -z "$(git -C /opt/miroli/device-setup-service status --porcelain)" \
+  && echo "OK: deployed working tree is clean" \
+  || echo "STOP: deployed working tree is not clean"
 cd /opt/miroli/device-setup-service
 /usr/bin/node -v
 npm ci
@@ -509,8 +604,10 @@ find build node_modules -name '*.node' -exec chmod 0755 {} +
 ```
 
 - Ожидаемо: addon собран под текущие arch/Node/glibc, `--check` чист, дерево принадлежит root,
-  Web писать в него не может и не должен.
-- PASS: `addon ok` на этом же Node; комит в дереве равен зафиксированному (D5).
+  Web писать в него не может и не должен. Выводов `STOP:` нет.
+- PASS: `addon ok` на этом же Node; `git rev-parse HEAD` на устройстве равен
+  `<EXPECTED_COMMIT_SHA>` и дерево чистое (D5/A-12); `node_modules`/`build` с рабочей
+  станции в доставке не участвовали (исключены rsync или отсутствовали при clone).
 - FAIL: node-gyp не скачал заголовки (offline) — СТОП, решать D5, а не копировать `.node` с Windows;
   `npm ci` упал — СТОП, разбирать журнал установки на зафиксированном коммите; появление
   `better-sqlite3` в манифестах означает расхождение с коммитом после Stage 4I, а не B3.
@@ -523,6 +620,7 @@ find build node_modules -name '*.node' -exec chmod 0755 {} +
 - Команды (описание; `<WEB_UID>`/`<WEB_GID>` — числа с устройства):
 
 ```sh
+umask 077
 cat > /etc/miroli/helper.env <<EOF
 MIROLI_HELPER_ALLOWED_UIDS=<WEB_UID>
 MIROLI_HELPER_ALLOWED_GIDS=<WEB_GID>
@@ -533,16 +631,25 @@ MIROLI_HTTP_PORT=80
 EOF
 chown root:root /etc/miroli/helper.env /etc/miroli/web.env
 chmod 0600 /etc/miroli/helper.env /etc/miroli/web.env
-# Аудит запрещённых переменных (все grep обязаны вернуть пусто):
-grep -nE 'MIROLI_SETUP_AP_UUID|MIROLI_ENABLE_TRY_CONNECT|MIROLI_LISTENER_GATE|MIROLI_SETUP_MODE|MIROLI_RADIO_GATE|MIROLI_NM_ADAPTER|MIROLI_NETWORK_ADAPTER|MIROLI_MOCK' \
-  /etc/miroli/helper.env /etc/miroli/web.env
+# Аудит запрещённых переменных по каноническому списку §3.4 — только имена, без значений
+# (PASS: пустой вывод; grep код 1 при отсутствии совпадений — ожидаемый результат):
+grep -hE '^(MIROLI_SETUP_AP_ANCHOR_PATH|MIROLI_SETUP_AP_UUID|MIROLI_ENABLE_TRY_CONNECT|MIROLI_RADIO_GATE|MIROLI_LISTENER_GATE|MIROLI_SETUP_MODE|MIROLI_ALLOW_MOCK_ROLLBACK|MIROLI_MOCK_SCENARIO|MIROLI_MOCK_DELAY_MS|MIROLI_MOCK_CONNECT_DELAY_MS|MIROLI_MOCK_PORT|MIROLI_NETWORK_ADAPTER|MIROLI_NM_ADAPTER|MIROLI_HELPER_SOCKET|MIROLI_SETUP_AP_CHANNEL|MIROLI_SETUP_AP_INTERFACE)=' \
+  /etc/miroli/helper.env /etc/miroli/web.env | cut -d= -f1 | sort -u
+# Имена всех переменных в обоих файлах (PASS: ровно четыре разрешённых из §3.4):
+grep -hE '^[A-Za-z_][A-Za-z0-9_]*=' /etc/miroli/helper.env /etc/miroli/web.env \
+  | cut -d= -f1 | sort -u
 stat -c '%U:%G %a %n' /etc/miroli/helper.env /etc/miroli/web.env /etc/miroli
 ```
 
-- Ожидаемо: два файла `root:root 0600`; радио-гейты, UUID-override и mock-переменные отсутствуют
-  (не «выключены значением», а отсутствуют); `MIROLI_SETUP_AP_ANCHOR_PATH` тоже отсутствует.
-- PASS: grep пуст; содержимое в точности двух файлов выше.
-- FAIL: любая запрещённая переменная, лишний UID/GID в allowlist, режим не `0600` — исправить до шага 5.
+- Ожидаемо: два файла `root:root 0600`; радио-гейты, UUID-override, mock/dev-переменные,
+  provisioning-only переменные и дубли юнитных переменных отсутствуют (не «выключены
+  значением», а отсутствуют); `MIROLI_SETUP_AP_ANCHOR_PATH` отсутствует (A-02: любое
+  присутствие — FAIL, см. §3.4).
+- PASS: аудит-grep пуст, список имён — ровно `MIROLI_HELPER_ALLOWED_UIDS`,
+  `MIROLI_HELPER_ALLOWED_GIDS`, `MIROLI_HTTP_HOST`, `MIROLI_HTTP_PORT`; содержимое в точности
+  двух файлов выше.
+- FAIL: любая запрещённая переменная по полному списку §3.4, лишний UID/GID в allowlist,
+  режим не `0600` — исправить до шага 5. Значения переменных при аудите не выводятся.
 - Откат: удалить оба env-файла (сервисы ещё не стартовали).
 
 ### Шаг 5. Provisioning Setup AP и anchor
@@ -589,6 +696,15 @@ install -o root -g root -m 0644 systemd/miroli-helper.service /etc/systemd/syste
 install -o root -g root -m 0644 systemd/miroli-setup-web.service /etc/systemd/system/miroli-setup-web.service
 systemctl daemon-reload
 systemd-analyze verify /etc/systemd/system/miroli-helper.service /etc/systemd/system/miroli-setup-web.service
+# ПОВТОРНЫЙ аудит переменных перед enable (A-02, полный список §3.4; только имена,
+# значения не выводятся). Любое совпадение запрещённого имени в env-файлах или лишнее
+# имя в эффективном окружении юнитов — STOP, enable не выполнять:
+grep -hE '^(MIROLI_SETUP_AP_ANCHOR_PATH|MIROLI_SETUP_AP_UUID|MIROLI_ENABLE_TRY_CONNECT|MIROLI_RADIO_GATE|MIROLI_LISTENER_GATE|MIROLI_SETUP_MODE|MIROLI_ALLOW_MOCK_ROLLBACK|MIROLI_MOCK_SCENARIO|MIROLI_MOCK_DELAY_MS|MIROLI_MOCK_CONNECT_DELAY_MS|MIROLI_MOCK_PORT|MIROLI_NETWORK_ADAPTER|MIROLI_NM_ADAPTER|MIROLI_HELPER_SOCKET|MIROLI_SETUP_AP_CHANNEL|MIROLI_SETUP_AP_INTERFACE)=' \
+  /etc/miroli/helper.env /etc/miroli/web.env | cut -d= -f1 | sort -u
+systemctl show miroli-helper.service -p Environment | sed 's/^Environment=//' | tr ' ' '\n' \
+  | grep -E '^MIROLI_[A-Za-z0-9_]*=' | cut -d= -f1 | sort -u
+systemctl show miroli-setup-web.service -p Environment | sed 's/^Environment=//' | tr ' ' '\n' \
+  | grep -E '^MIROLI_[A-Za-z0-9_]*=' | cut -d= -f1 | sort -u
 # Только в рамках отдельного одобренного deployment-этапа (этим документом не выполняется):
 systemctl enable miroli-helper.service miroli-setup-web.service
 systemctl is-enabled miroli-helper.service miroli-setup-web.service   # PASS после enable: enabled
@@ -603,9 +719,11 @@ systemctl show miroli-setup-web.service -p User,Group,Environment,EnvironmentFil
 - Ожидаемо: юниты видны systemd и включены (`WantedBy=multi-user.target`), `Environment` helper
   содержит `MIROLI_NM_ADAPTER=dbus-next` и сокет, UUID-override отсутствует, политики
   `Restart=on-failure`/`RestartSec=5s`/`StartLimit*` (и для Web — `RestartPreventExitStatus=78`)
-  присутствуют в `show`.
-- PASS: verify чист; после deployment-шага `enable` оба юнита `enabled` и симлинки на месте;
-  никаких warnings о несуществующих путях кода/env.
+  присутствуют в `show`. Повторный аудит §3.4 перед `enable`: grep по env-файлам пуст;
+  эффективные имена — helper: только `MIROLI_HELPER_SOCKET`, `MIROLI_NM_ADAPTER`; web: только
+  `MIROLI_HELPER_SOCKET`.
+- PASS: verify чист; пред-enable аудит §3.4 пройден; после deployment-шага `enable` оба юнита
+  `enabled` и симлинки на месте; никаких warnings о несуществующих путях кода/env.
 - FAIL: после выполненного шага `enable` юнит не `enabled`; пути не совпадают с шагом 3/4;
   в `show` отсутствуют ожидаемые restart/start-limit политики.
 - Откат: `systemctl disable miroli-helper.service miroli-setup-web.service; rm /etc/systemd/system/miroli-*.service && systemctl daemon-reload`.
@@ -619,20 +737,37 @@ systemctl show miroli-setup-web.service -p User,Group,Environment,EnvironmentFil
 - Команды (описание):
 
 ```sh
+# Перед стартом повторно инвентаризировать профили NM (temp-профилей быть не должно):
+nmcli -t -f NAME,UUID,TYPE connection show
 systemctl start miroli-helper.service
 systemctl is-active miroli-helper.service
 journalctl -u miroli-helper.service --no-pager -n 50
+# Регистрация NM restart watcher (A-03): только текущая инвокация юнита; наличие строки
+# "could not watch for NetworkManager restarts" — FAIL независимо от reconciliation:
+invocation_id=$(systemctl show miroli-helper.service -p InvocationID --value)
+journalctl "_SYSTEMD_INVOCATION_ID=$invocation_id" --no-pager | grep -F "startup reconciliation"
+journalctl "_SYSTEMD_INVOCATION_ID=$invocation_id" --no-pager \
+  | grep -F "could not watch for NetworkManager restarts" \
+  && echo "FAIL: NetworkManager restart watcher is not installed" \
+  || echo "OK: no watcher registration failure in this invocation"
 ```
 
 - Ожидаемо PASS-журнал: `startup reconciliation complete` с `action=normal`
   (рабочее домашнее соединение, свой permanent не активен — на первом запуске это ожидаемо)
   либо `action=idle`, если на момент старта нет рабочего соединения. Домашняя сеть при этом не тронута.
+  Дополнительно обязателен PASS watcher-проверки A-03: в текущей инвокации юнита **нет** строки
+  `could not watch for NetworkManager restarts` — одного сообщения reconciliation недостаточно:
+  без watcher helper не обнаружит последующий рестарт NM (D10) и deployment не может считаться
+  PASS по восстановлению.
 - **FAIL-признаки**: `startup reconciliation failed closed`, `action=reconciliation-failed`,
-  `action=ap-active`/`ap-restored`/`promoted` на первом запуске (неожиданное состояние).
+  `action=ap-active`/`ap-restored`/`promoted` на первом запуске (неожиданное состояние),
+  `FAIL: NetworkManager restart watcher is not installed` или сама диагностическая строка
+  watcher в журнале текущей инвокации (даже при «reconciliation complete»).
   Сокет при этом всё равно может открыться — это не PASS.
-- Действие при FAIL: `systemctl stop miroli-helper.service` (иначе `Restart=on-failure` поднимет
-  его снова), разобраться в причине по журналу
-  (коды `setup_ap_unavailable`/anchor, `wifi_device_not_found`, `setup_ap_ambiguous` и т.п.),
+- Действие при FAIL: `systemctl stop miroli-helper.service` (операторская остановка не даёт
+  systemd перезапустить юнит; при fail-closed латче процесс остаётся активным, но `try-connect`
+  заблокирован — разбираться по журналу на остановленном юните), затем разобраться в причине
+  по журналу (коды `setup_ap_unavailable`/anchor, `wifi_device_not_found`, `setup_ap_ambiguous` и т.п.),
   исправить причину на устройстве, затем запустить снова (ручной старт; wire-операции
   пере-reconciliation по-прежнему нет). Если причина была в отсутствии/перезапуске NM,
   при его (пере)появлении helper сам сбрасывает старое D-Bus-соединение/прокси и выполняет
@@ -677,7 +812,12 @@ runuser -u miroli-web -- /usr/bin/node --input-type=module -e \
  console.log(JSON.stringify(s));"
 
 # Негативная: тот же запрос от root обязан быть отклонён native-проверкой (uid 0 не в allowlist)
-sudo /usr/bin/node --input-type=module -e "<тот же код>"
+sudo /usr/bin/node --input-type=module -e \
+"import {pathToFileURL} from 'node:url';
+ const {UnixSocketClient}=await import(pathToFileURL('/opt/miroli/device-setup-service/src/helper-client/unix-socket-client.js'));
+ const {HelperClient}=await import(pathToFileURL('/opt/miroli/device-setup-service/src/helper-client/helper-client.js'));
+ const s=await new HelperClient(new UnixSocketClient({path:'/run/miroli/helper.sock'})).getStatus();
+ console.log(JSON.stringify(s));"
 ```
 
 - Ожидаемо PASS-позитив: JSON статуса (`available:true`, `wifiState` соответствует шагу 1,
@@ -735,9 +875,21 @@ systemctl is-active miroli-helper.service     # helper не пострадал: 
 ```sh
 nmcli connection show id miroli-setup-ap | grep -E 'autoconnect|mode|channel|interface-name|ipv4'
 cat /etc/miroli/setup-ap-uuid; nmcli -t -f UUID connection show id miroli-setup-ap
-grep -nE 'MIROLI_SETUP_AP_UUID|MIROLI_ENABLE_TRY_CONNECT|MIROLI_RADIO_GATE' /etc/miroli/*.env  # пусто
+# Полный аудит переменных по §3.4 (A-02), только имена без значений (PASS: пустой вывод):
+grep -hE '^(MIROLI_SETUP_AP_ANCHOR_PATH|MIROLI_SETUP_AP_UUID|MIROLI_ENABLE_TRY_CONNECT|MIROLI_RADIO_GATE|MIROLI_LISTENER_GATE|MIROLI_SETUP_MODE|MIROLI_ALLOW_MOCK_ROLLBACK|MIROLI_MOCK_SCENARIO|MIROLI_MOCK_DELAY_MS|MIROLI_MOCK_CONNECT_DELAY_MS|MIROLI_MOCK_PORT|MIROLI_NETWORK_ADAPTER|MIROLI_NM_ADAPTER|MIROLI_HELPER_SOCKET|MIROLI_SETUP_AP_CHANNEL|MIROLI_SETUP_AP_INTERFACE)=' \
+  /etc/miroli/helper.env /etc/miroli/web.env | cut -d= -f1 | sort -u
+systemctl show miroli-helper.service -p Environment | sed 's/^Environment=//' | tr ' ' '\n' \
+  | grep -E '^MIROLI_[A-Za-z0-9_]*=' | cut -d= -f1 | sort -u
+systemctl show miroli-setup-web.service -p Environment | sed 's/^Environment=//' | tr ' ' '\n' \
+  | grep -E '^MIROLI_[A-Za-z0-9_]*=' | cut -d= -f1 | sort -u
 iw dev wlan0 info; nmcli device status; ip -br addr
 journalctl -u miroli-helper.service --no-pager -n 20 | grep -E 'reconciliation|failed'
+# Watcher текущей инвокации helper (A-03): строка — FAIL, её отсутствие — обязательный PASS:
+invocation_id=$(systemctl show miroli-helper.service -p InvocationID --value)
+journalctl "_SYSTEMD_INVOCATION_ID=$invocation_id" --no-pager \
+  | grep -F "could not watch for NetworkManager restarts" \
+  && echo "FAIL: NetworkManager restart watcher is not installed" \
+  || echo "OK: no watcher registration failure in this invocation"
 ```
 
 - Чек-лист владельца (подтверждается словами, не кодом): зафиксирован способ доступа к shell
@@ -746,7 +898,10 @@ journalctl -u miroli-helper.service --no-pager -n 20 | grep -E 'reconciliation|f
   при неудачном восстановлении AP осознаётся; рядом телефон для подключения;
   выбран канал (D6) и способ получения PSK (D7); понятно, что активация AP разорвёт текущее
   домашнее соединение на единственном `wlan0`; MagicMirror на устройстве в этот момент не требует сети.
-- PASS: пара anchor/профиль сверена, AP неактивна, helper здоров, чек-лист подтверждён.
+- PASS: пара anchor/профиль сверена, AP неактивна, helper здоров, watcher зарегистрирован
+  (A-03: нет `could not watch for NetworkManager restarts` в текущей инвокации), полный
+  аудит окружения §3.4 пройден (env-файлы и эффективное окружение обоих юнитов), чек-лист
+  подтверждён.
   **Выход шага — только готовность; команда активации в первом запуске не выполняется.**
 - FAIL: любое расхождение пары, активная AP до этапа A, reconciliation failed.
 - Откат: не требуется; при FAIL по env/профилю — откат по шагам 4–6.
@@ -760,6 +915,9 @@ journalctl -u miroli-helper.service --no-pager -n 20 | grep -E 'reconciliation|f
    (шаг 6), затем удалить юниты (шаг 6 откат), env-файлы (шаг 4 откат),
    пару профиль+anchor целиком (шаг 5 откат), приложение (шаг 3 откат), пользователей (шаг 2 откат).
    Порядок обратный шагам; половинчатых удалений пары и env без юнитов не оставлять.
+   Пользователя `miroli-web` и группу `miroli-helper` откат удаляет **только** если снимок
+   «до» (шаг 2) показывает, что они отсутствовали до deployment и были созданы этим
+   deployment; предсуществовавшие не удалять (A-12).
 
 ---
 
@@ -812,7 +970,8 @@ journalctl -u miroli-helper.service --no-pager -n 20 | grep -E 'reconciliation|f
 - Сканирование в AP-режиме берёт кэш NM; актуальность списка сетей на телефоне может отставать —
   этап C обязан фиксировать этот факт отдельно от «helper сломан».
 - Канал/страна на физическом Pi могут отличаться от Stage 1 снимка; шаг 1 обязателен каждый раз перед радио-этапами.
-- Любая правка env на устройстве после шага 4 должна повторять аудит шага 4 (grep запрещённых переменных)
+- Любая правка env на устройстве после шага 4 должна повторять полный аудит §3.4 (шаг 4:
+  имена переменных в env-файлах и в эффективном окружении юнитов, без вывода значений)
   — иначе B2 и случайное включение гейтов возвращаются молча.
 
 ---
