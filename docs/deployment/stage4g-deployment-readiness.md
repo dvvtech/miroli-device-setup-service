@@ -1,32 +1,38 @@
 # Stage 4G: Deployment Readiness Plan — первый deployment на Raspberry Pi 3 Model B
 
-> **ВНИМАНИЕ: этот документ отражает состояние до Stage 4K, и его выводы о systemd
-> больше не актуальны.** Снимок в отчёте — HEAD `908bace` (этап Stage 4G/4G-R1).
-> Stage 4K (`b7bdc54c90e1c85f546c415f4cf834adc836b6c9`), Stage 4K-R1
-> (`c7c748a1842044c00eee026e913e9b62fbec3d6f`) и Stage 4K-R2
-> (`b1f330a1f1782a433a63a3bd99ad9b7f30f23084`) уже реализовали автозапуск и
-> автоматическое восстановление, поэтому описанные ниже утверждения вида
-> «`Restart=no`», «секции `[Install]` нет», «`systemctl enable` невозможен/не
-> выполняется», «Helper не ждёт NetworkManager» и производные от них шаги плана
-> (в частности шаги 6 и 10, этапы G/H раздела 7 и блокер B8) **не соответствуют
-> текущим unit-файлам и не должны использоваться как инструкция по развёртыванию
-> без отдельной актуализации плана**.
+> **Актуализация Stage 4K-E: инструкции этого плана приведены в соответствие
+> с Stage 4I–4K-R2; исторические выводы снимка сохранены и помечены, а не
+> переписаны задним числом.** Исходный снимок отчёта — HEAD `908bace`
+> (Stage 4G/4G-R1), на момент которого systemd-выводы ниже («`Restart=no`»,
+> «секции `[Install]` нет», «`enable` не выполняется», «Helper не ждёт
+> NetworkManager») были фактом. После этого Stage 4I закрыл D3 (SQLite/ledger
+> удалены), Stage 4J реализовал ожидание NM и ограниченные повторы reconciliation
+> (D9), а Stage 4K (`b7bdc54`), 4K-R1 (`c7c748a`) и 4K-R2 (`b1f330a`) реализовали
+> D10 в репозитории. Поэтому действующие инструкции — разделы 2.6, 2.8, 5 и шаги
+> §6–§9 в их актуализированной редакции; исторические места (§0, §1.2, §8) не
+> переписаны, а снабжены примечаниями о последующих изменениях.
 >
 > Актуальное поведение по состоянию на Stage 4K-R2: в обоих юнитах —
 > `[Install] WantedBy=multi-user.target`, `Restart=on-failure`,
 > `RestartSec=5s`, `StartLimitIntervalSec=60s`, `StartLimitBurst=5`; Helper
 > дополнительно имеет `After=`/`Wants=NetworkManager.service` при сохранении
-> `Requires=dbus.service`; Web при закрытых gates завершается с кодом 78
-> (`listener_gate_closed`), который удерживает от restart-loop
-> `RestartPreventExitStatus=78`.
+> `Requires=dbus.service`, ждёт готовности NM в коде ограниченно по времени и
+> повторяет reconciliation ограниченное число раз; Web при закрытых gates
+> завершается с кодом 78 (`listener_gate_closed`), который удерживает от
+> restart-loop `RestartPreventExitStatus=78`, а при открытых gates без адреса
+> `192.168.4.1` ждёт и повторяет bind с backoff. **Автозапуск Helper/Web по-прежнему
+> не означает автоматическую активацию Setup AP**: профиль AP создаётся с
+> `autoconnect=false`, и ни один сервис не активирует её при загрузке или при
+> (пере)появлении NM.
 >
-> Актуальные решения и состояние реализации после Stage 4K — раздел
-> «Дополнение Stage 4K» в [stage4h-owner-decisions.md](stage4h-owner-decisions.md),
-> а также [systemd/README.md](../../systemd/README.md),
+> **Этот документ не является разрешением на deployment**: команды ниже —
+> описание будущего одобренного deployment-этапа; `enable`, запуск и проверки на
+> устройстве в рамках Stage 4K-E не выполняются. Актуальные решения владельца —
+> [stage4h-owner-decisions.md](stage4h-owner-decisions.md) (в первую очередь раздел
+> «Дополнение Stage 4K»), фактические настройки юнитов —
+> [systemd/README.md](../../systemd/README.md),
 > [systemd/miroli-helper.service](../../systemd/miroli-helper.service) и
 > [systemd/miroli-setup-web.service](../../systemd/miroli-setup-web.service).
-> Текст ниже сохранён без изменений как историческая запись состояния и хода
-> принятия решений до Stage 4K.
 
 Статус: подготовительный план. В рамках Stage 4G ничего не развёрнуто, на Raspberry Pi
 не подключались, код, systemd units, env- и NM-конфигурация не менялись.
@@ -56,12 +62,12 @@ Unix socket/SO_PEERCRED + D-Bus к NetworkManager» согласована ме�
 |---|---|---|---|
 | B1 | Шаг «HTTP bind и UI» первого запуска не может пройти PASS | При рекомендуемых gates-off Web завершает старт с `listener_gate_closed`, а bind на `192.168.4.1:80` невозможен, пока Setup AP не активирована (адреса нет на интерфейсе) | D1: первый запуск = fail-closed проверка Web (процесс честно падает), UI-проверка переносится в этап ручной активации AP |
 | B2 | `MIROLI_SETUP_AP_UUID` обходит anchor | Любое непустое значение env полностью заменяет чтение anchor-файла, без валидации формата/прав | D2: для первого запуска переменная **обязана отсутствовать**; проверка — раздел 4.1 |
-| B3 | Неиспользуемая native-зависимость `better-sqlite3` всё ещё в `package.json`/`package-lock.json` | Production-entrypoints ledger не импортируют, но `npm ci` всё равно будет собирать/скачивать этот native-модуль на Pi 3 — лишнее время и точка отказа | D3: либо отдельный кодовый этап удаления зависимости, либо осознанно принять сборку на устройстве сейчас |
-| B4 | Противоречие прав на `/etc/miroli` | Provisioning кода требует каталог `root:root 0700` и отказывается его чинить; `systemd/README.md` описывает env-файлы `0640 root:miroli-helper`. В каталоге `0700` групповое чтение физически невозможно | D4: функционально верен вариант `0700 root:root` + env `0600 root:root` (systemd читает EnvironmentFile от root до exec) |
-| B5 | Helper не ждёт NetworkManager при старте | Unit зависит только от `dbus.service`; если NM ещё не поднялся, reconciliation падает fail-closed, сокет всё равно открывается, а `startupBlocked` снимается только явным повторным вызовом внутри процесса — wire-операции для этого нет, лечится только ручным перезапуском helper | D9: строгий пред-старт чек «NM активен» + процедура ручного рестарта; `After=NetworkManager.service` — будущий отдельный этап |
+| B3 | Неиспользуемая native-зависимость `better-sqlite3` всё ещё в `package.json`/`package-lock.json` | Production-entrypoints ledger не импортируют, но `npm ci` всё равно будет собирать/скачивать этот native-модуль на Pi 3 — лишнее время и точка отказа | D3: либо отдельный кодовый этап удаления зависимости, либо осознанно принять сборку на устройстве сейчас. **Актуализация Stage 4K-E: закрыт Stage 4I (`5b7e025`) — зависимость и `helper/ledger/*` удалены, блокер снят** |
+| B4 | Противоречие прав на `/etc/miroli` | Provisioning кода требует каталог `root:root 0700` и отказывается его чинить; `systemd/README.md` описывал env-файлы `0640 root:miroli-helper`. В каталоге `0700` групповое чтение физически невозможно | D4: функционально верен вариант `0700 root:root` + env `0600 root:root` (systemd читает EnvironmentFile от root до exec). **Актуализация Stage 4K-E: `systemd/README.md` приведён к `root:root 0600` ещё в Stage 4K** |
+| B5 | Helper не ждёт NetworkManager при старте | Unit зависел только от `dbus.service`; если NM ещё не поднялся, reconciliation падал fail-closed, сокет всё равно открывался, а `startupBlocked` снимался только явным повторным вызовом внутри процесса — wire-операции для этого нет, лечилось только ручным перезапуском helper | D9: строгий пред-старт чек «NM активен» + процедура ручного рестарта; `After=NetworkManager.service` — будущий отдельный этап. **Актуализация Stage 4K-E: закрыт Stage 4J+4K/R1/R2 — юнит упорядочен после NM, код ждёт готовности NM ограниченно по времени, transient-ошибки повторяются ограниченно, при (пере)появлении NM выполняется forced re-reconciliation** |
 | B6 | Канал AP, страна, PSK не определены | Provisioning требует канал 1/6/11 от оператора; сгенерированный PSK нигде не печатается и его владелец должен получить безопасно. Про regulatory страны см. уточнение в D6: снимок Stage 1 (global DE, `phy#0=99`) сам по себе не доказывает эффективный домен на момент deployment | D6, D7 |
 | B7 | Сборка native addon на устройстве | `peer_credentials.node` собирается node-gyp под конкретную связку Linux/arm64/Node 22; Windows-артефакт этапа разработки не переносится. На Pi нужны python3/make/g++ и доступ node-gyp к заголовкам Node (сеть или кэш) | D5 |
-| B8 | Нет автозапуска и нет Restart — осознанно | После reboot сервисы не поднимутся; после падения — останутся мёртвыми до ручного старта. Это заданное поведение Stage 1/4, но владелец должен подтвердить, что на первом запуске это приемлемо | D10 |
+| B8 | Нет автозапуска и нет Restart — осознанно | После reboot сервисы не поднимались; после падения оставались мёртвыми до ручного старта. Это было заданное поведение Stage 1/4, и владелец должен был подтвердить, что на первом запуске это приемлемо | D10. **Актуализация Stage 4K-E: закрыт в репозитории Stage 4K (`[Install]`, `Restart=on-failure`, `StartLimit*` в обоих юнитах); на устройстве не включён — `enable` и reboot-проверка остаются отдельным deployment-этапом, автозапуск сервисов при этом не активирует Setup AP (`autoconnect=false`)** |
 
 ### 0.1 B9 (Stage 4G-R1): несовпадение GID helper и provisioning anchor — ПОДТВЕРЖДЁН И ИСПРАВЛЕН
 
@@ -115,7 +121,7 @@ Unix socket/SO_PEERCRED + D-Bus к NetworkManager» согласована ме�
 | NetworkManager доступ | только helper, системная D-Bus шина (`dbus-next.systemBus()`), имя `org.freedesktop.NetworkManager` | `helper/network/nm-dbus-client.js` |
 | Web → helper | Unix socket, адаптер `unix-socket` всегда в production-main; Web никогда не говорит с NM напрямую и никогда не использует mock | `src/server/production-main.js:74`, `src/network/create-network-manager-adapter.js` |
 | Provisioning Setup AP | одноразовый root-скрипт оператора, не runtime-helper и не systemd unit | `scripts/provision-setup-ap.js`, `helper/provisioning/setup-ap-provisioning.js` |
-| Startup reconciliation | внутри helper-entry: `await adapter.reconcileStartupOnce()` **до** `listen()` сокета | `helper-entry.js:47-53` |
+| Startup reconciliation | внутри helper-entry: `await adapter.reconcileStartupOnce()` **до** `listen()` сокета; перед ней — ограниченное ожидание фактической готовности NM на D-Bus и ограниченные повторы при transient-ошибках (Stage 4J, D9) | `helper-entry.js:47-53` |
 
 Ключевые инварианты кода, влияющие на deployment:
 
@@ -130,24 +136,39 @@ Unix socket/SO_PEERCRED + D-Bus к NetworkManager» согласована ме�
   без setup-триггера отсутствие сети никогда не активирует AP (`reconcileStartup`, `setup-ap.js`).
 - Web production-main fail-closed: при закрытых gates `startListener()` бросает
   `ListenerGateError(listener_gate_closed)`, процесс логирует
-  `miroli-setup-web not started: ...` и завершается с кодом 1. Это не авария, а штатный результат (B1).
-- D-Bus клиент кэширует прокси; `watchNmRestarts` существует, но production-entry не использует:
-  рестарт NM на жизни helper может оставить протухшие прокси — лечение ручным рестартом helper (B5).
+  `miroli-setup-web not started: ...` и завершается с кодом **78**; юнит
+  удерживает этот выход от restart-loop через `RestartPreventExitStatus=78`.
+  Это не авария, а штатный результат (B1). При открытых gates, но отсутствующем
+  адресе `192.168.4.1`, процесс не завершается: он ждёт и повторяет bind с
+  ограниченным backoff без радио/NM-операций (Stage 4K).
+- D-Bus клиент кэширует прокси; production-entry использует `watchNmRestarts`
+  (Stage 4K, D10): при (пере)появлении NM helper сбрасывает старое соединение и
+  прокси и выполняет forced re-reconciliation с теми же ограниченными retry.
+  Сигналы во время активной попытки/recovery и trailing-edge сигналы во время
+  recovery-прохода не теряются (Stage 4K-R1/R2: coalesced-латч, проходы строго
+  последовательны). Ручной перезапуск helper остаётся запасным действием при
+  исчерпанных повторах и fail-closed латче (шаг 7).
 - Операции helper по проводу: `get-identity`, `get-status`, `scan-wifi`, `ensure-setup-profile`,
   `try-connect`. Для D-Bus адаптера `ensure-setup-profile`/`begin-connect`/`rollback`-семантика
   закрыта (`radio_mutations_disabled`), `try-connect` доступен только при
   `MIROLI_ENABLE_TRY_CONNECT=1`. **Операции «активировать Setup AP» по проводу нет вообще** —
   ручная активация на следующем этапе делается оператором через `nmcli` (раздел 7).
 
-### 1.2 Расхождения документации и кода (не исправлять в Stage 4G)
+### 1.2 Расхождения документации и кода (исторический снимок Stage 4G; актуализация — Stage 4K-E)
 
 - `README.md` в части статуса всё ещё описывает более ранний этап («реальные операции
   запрещены; helper не подключён к NetworkManager»). Фактическое поведение — по коду и units выше.
+  **Stage 4K-E:** в `README.md` добавлена пометка об актуальном состоянии, разделы
+  Stage 1/2 сохранены как история.
 - `systemd/*.service` содержат комментарии «Stage 1», хотя поведение соответствует текущему заданию.
-- `systemd/README.md` описывает `/etc/miroli/*.env` как `0640 root:miroli-helper` —
-  противоречит жёсткому требованию кода `0700 root:root` к каталогу anchor (B4, D4).
-- `README.md` упоминает `MIROLI_ALLOW_MOCK_ROLLBACK=1`; в текущем production-коде эта переменная
+  **Stage 4K-E:** комментарии не менялись (Stage 4K-E — только документация); на поведение не влияют.
+- `systemd/README.md` описывал `/etc/miroli/*.env` как `0640 root:miroli-helper` —
+  противоречил жёсткому требованию кода `0700 root:root` к каталогу anchor (B4, D4).
+  **Stage 4K-E:** исправлено в Stage 4K — актуальные права `root:root 0600`, systemd
+  читает `EnvironmentFile` от root до exec.
+- `README.md` упоминал `MIROLI_ALLOW_MOCK_ROLLBACK=1`; в текущем production-коде эта переменная
   не читается (поиск по репозиторию — только README). В env-файлы первого запуска не включать.
+  **Stage 4K-E:** упоминание в `README.md` помечено как устаревшее (Stage 2.2.1).
 
 ---
 
@@ -174,7 +195,7 @@ SO_PEERCRED проверяет именно эффективные uid/gid пи�
 |---|---|---|---|---|
 | `/opt/miroli/device-setup-service` (дерево приложения) | `root:root` | каталоги `0755`, файлы `0644`; `build/Release/*.node` — `0755` | Операция установки (шаг 3); Web-юнит имеет `ProtectSystem=strict` + `ReadOnlyPaths=/opt/...` | Web читает код и статику из дерева (относительно `import.meta.url`), helper-root грузит addon. Планировщик/пользователь `miroli-web` писать сюда не должен и не сможет под unit |
 | `/etc/miroli` | `root:root` | ровно **`0700`**, не symlink | Создание оператором до provisioning, либо сам provisioning при отсутствии | Жёсткое требование provisioning: существующий каталог иного владельца/режима — отказ без авторемонта (`assertAnchorDirectory`). Если каталог уже есть с другим режимом — СТОП, не `chmod` вслепую (D4) |
-| `/etc/miroli/helper.env` | `root:root` | **`0600`** (рекомендация вместо README `0640`) | Оператор, шаг 4 | Читается systemd (root) как EnvironmentFile. Секретов по дизайну нет, но файл влияет на allowlist/gates — доступ только root |
+| `/etc/miroli/helper.env` | `root:root` | ровно **`0600`** (требование D4; `systemd/README.md` приведён в Stage 4K) | Оператор, шаг 4 | Читается systemd (root) как EnvironmentFile до exec. Секретов по дизайну нет, но файл влияет на allowlist/gates — доступ только root |
 | `/etc/miroli/web.env` | `root:root` | **`0600`** | Оператор, шаг 4 | Аналогично; в каталоге `0700` групповое чтение всё равно невозможно (B4/D4) |
 | `/etc/miroli/setup-ap-uuid` | `root:root` | ровно **`0600`**, обычный файл (не symlink), размер ≤ 37 байт, содержимое `<uuid>\n` | Только provisioning-скрипт (шаг 5) | Reader helper открывает с `O_NOFOLLOW` и проверяет ожидаемого владельца по `expectedApUuidAnchorOwner()`: для root-helper ровно `0:0` независимо от его primary GID `miroli-helper` (B9, раздел 0.1), для непривилегированного reader — его собственный uid/gid; также проверяются режим и каноничность UUID |
 | `/run/miroli/` | `root:miroli-helper` | ровно **`0750`**, реальный каталог, `realpath` без symlink | systemd `RuntimeDirectory=miroli` + `RuntimeDirectoryMode=0750` в helper-юните | Код сокета требует: владелец uid `0` или текущий uid, gid = egid helper, режим ровно `0750`. Каталог удаляется по остановке юнита (по умолчанию) |
@@ -182,8 +203,8 @@ SO_PEERCRED проверяет именно эффективные uid/gid пи�
 | `/etc/NetworkManager/system-connections/*.nmconnection` | `root:root` | `0600` (пишет сам NM) | NetworkManager по D-Bus `AddConnection2` с `TO_DISK` | Вручную не создавать и не править в этом deployment |
 
 Отдельных state-каталогов, журналов приложения на диске и writable-путей Web не требуется:
-сессии/токены — в памяти, диагностика — stdout/stderr в journal. SQLite/ledger в deployment
-не добавляются (но см. B3 про остаточную зависимость в `package.json`).
+сессии/токены — в памяти, диагностика — stdout/stderr в journal. SQLite/ledger удалены
+Stage 4I (D3 закрыт) и в deployment отсутствуют.
 
 ### 2.3 Runtime и native dependencies
 
@@ -200,9 +221,9 @@ SO_PEERCRED проверяет именно эффективные uid/gid пи�
   `scripts/build-native.js` упадёт. Root-пакет имеет lifecycle `install` → `node scripts/build-native.js`,
   поэтому `npm ci` уже соберёт addon; явный повторный `npm run build:native` — шаг проверки.
 - Runtime-зависимости production-путей: `dbus-next` (чистый JS, системная шина) и native addon выше.
-  `better-sqlite3` (B3) production-entrypoints не импортируют (`helper/ledger/*` никем из двух
-  entrypoints не подключается), но `npm ci` его установит/соберёт — это факт текущего lockfile,
-  а не требование первого запуска.
+  `better-sqlite3` и `helper/ledger/*` удалены Stage 4I (D3); `npm ci` их не устанавливает —
+  их появление в `package.json`/`package-lock.json` на устройстве означало бы расхождение
+  с зафиксированным коммитом (шаг 3).
 
 ### 2.4 Расположение файлов приложения
 
@@ -220,8 +241,15 @@ SO_PEERCRED проверяет именно эффективные uid/gid пи�
 
 | Юнит | Зависимости | Порядок при ручном старте |
 |---|---|---|
-| `miroli-helper.service` | `After=network.target dbus.service`, `Requires=dbus.service`. **Нет** `After/Wants=NetworkManager.service` и нет `network-online.target` | Первый. До старта оператор обязан убедиться, что NM активен (B5) |
+| `miroli-helper.service` | `After=network.target dbus.service NetworkManager.service`, `Wants=NetworkManager.service`, `Requires=dbus.service`; `network-online.target` не используется. Плюс ограниченное ожидание готовности NM в коде перед reconciliation (D9) | Первый. Пред-старт чек «NM активен» — диагностическое предусловие инвентаризации шага 1, а не единственная гарантия старта: helper сам ограниченно ждёт NM, повторяет transient-ошибки ограниченно и при (пере)появлении NM выполняет forced re-reconciliation (D10, 4K/R1/R2) |
 | `miroli-setup-web.service` | `After=miroli-helper.service`, `Wants=miroli-helper.service` (не `Requires` — Web не упадёт каскадом, если helper мёртв, но запросы получат `helper_unavailable`) | Второй, после подтверждённого активного helper и проверенного сокета |
+
+Оба юнита объявляют `[Install] WantedBy=multi-user.target`, `Restart=on-failure`,
+`RestartSec=5s`, `StartLimitIntervalSec=60s`, `StartLimitBurst=5`; Web дополнительно —
+`RestartPreventExitStatus=78`. `systemctl enable` выполняется только как часть
+отдельного одобренного deployment-этапа (шаг 6): после него сервисы стартуют сами при
+загрузке и восстанавливаются после сбоев systemd-политикой выше, но **Setup AP при
+этом не активируется** (профиль AP — `autoconnect=false`).
 
 Автоматической активации по сокету (socket activation) нет и не требуется.
 
@@ -253,7 +281,8 @@ SO_PEERCRED проверяет именно эффективные uid/gid пи�
 5. Созданный сокет: тип socket, uid/gid процесса helper, режим ровно `0660` (код проверяет и ставит).
 6. Stale socket после SIGKILL: при следующем старте удаляется только если это socket текущего uid
    в проверенном каталоге и probe подтверждает отсутствие слушателя; чужой/не-socket путь — отказ.
-   При `Restart=no` это работает только при ручном следующем старте.
+   Следующий старт при включённом сервисе обеспечивает `Restart=on-failure` юнита,
+   при выключенном — ручной запуск оператором.
 
 ---
 
@@ -302,7 +331,8 @@ Provisioning запускает только root; не-root — выход с �
 
 - `MIROLI_NETWORK_ADAPTER` — читается только dev-входом `src/server/main.js`; production-main его игнорирует. Присутствие создаёт ложное ощущение конфигурации.
 - `MIROLI_MOCK_PORT`, mock-переменные Web — только mock-main/dev.
-- `MIROLI_ALLOW_MOCK_ROLLBACK` — в текущем production-коде не читается (устаревший README).
+- `MIROLI_ALLOW_MOCK_ROLLBACK` — в текущем production-коде не читается; упоминание в `README.md`
+  помечено устаревшим в Stage 4K-E. В env-файлы первого запуска не включать.
 - Любые дубли `MIROLI_HELPER_SOCKET`/`MIROLI_NM_ADAPTER` в env-файлах: не полагаться на порядок
   `Environment=` vs `EnvironmentFile=` в юните — в env не задавать, проверять эффективное значение юнита.
 
@@ -322,8 +352,9 @@ Provisioning запускает только root; не-root — выход с �
    просто не совпадёт ни с одним профилем (fail-closed по факту), а валидный чужой UUID —
    молча станет «доверенной» AP, потому что `isSetupApProfile` сверяет только
    `id=miroli-setup-ap` + mode `ap` + этот UUID.
-4. Env-файл при этом защищён слабее anchor (и в дизайне README — групповое чтение), а главное —
-   наличие переменной не видно ни в provisioning, ни при сравнении с anchor.
+4. Env-файл при этом защищён на уровне `root:root 0600` (D4; в снимке Stage 4G `systemd/README.md`
+   ещё описывал групповое чтение — исправлено в Stage 4K), но наличие переменной не видно
+   ни в provisioning, ни при сравнении с anchor; право править `helper.env` есть только у root.
 
 **Требуемое значение для deployment: переменная отсутствует в `helper.env` и в окружении юнита.**
 Anchor `/etc/miroli/setup-ap-uuid` (`root:root 0600`) — единственный источник ожидаемого UUID.
@@ -347,7 +378,9 @@ cat /etc/miroli/setup-ap-uuid                          # сверить с nmcli
 
 ## 5. Systemd units: обязательные настройки и последствия
 
-Файлы не изменяются в Stage 4G; ниже — что оператор обязан понимать и проверять.
+Файлы актуализированы Stage 4K (в Stage 4G не изменялись); в рамках Stage 4K-E и этой
+актуализации документации они не меняются и на устройстве не устанавливаются без отдельного
+одобренного deployment-этапа. Ниже — что оператор обязан понимать и проверять.
 
 ### 5.1 `miroli-helper.service`
 
@@ -356,6 +389,10 @@ cat /etc/miroli/setup-ap-uuid                          # сверить с nmcli
   `MIROLI_NM_ADAPTER=dbus-next`; `MIROLI_ENABLE_TRY_CONNECT` сознательно не выставлен в юните.
 - `RuntimeDirectory=miroli`, `RuntimeDirectoryMode=0750`, `UMask=0007` — каталог и сокет
   получают группу `miroli-helper` с групповым доступом, что и требует проверка сокета.
+- `After=network.target dbus.service NetworkManager.service`, `Wants=NetworkManager.service`,
+  `Requires=dbus.service`; `network-online.target` не используется.
+- `Restart=on-failure`, `RestartSec=5s`; в `[Unit]` — `StartLimitIntervalSec=60s`,
+  `StartLimitBurst=5`; `[Install] WantedBy=multi-user.target`.
 - `TimeoutStopSec=10`, обработчики SIGTERM/SIGINT в коде закрывают сервер и удаляют сокет.
 - Hardening-секций нет (для root-процесса с D-Bus это осознанный текущий дизайн; не требование шага).
 
@@ -367,16 +404,19 @@ cat /etc/miroli/setup-ap-uuid                          # сверить с nmcli
 - `PrivateTmp=true`, `ProtectSystem=strict`, `ReadOnlyPaths=/opt/miroli/device-setup-service`:
   дерево приложения только для чтения; writable-пространства процессу не нужны.
 - Host/port/gates — только из `web.env`; умолчания кода: `192.168.4.1:80`, все гейты выключены.
+- `Restart=on-failure`, `RestartSec=5s`, `RestartPreventExitStatus=78` (выход 78 при закрытых
+  gates не перезапускается в loop); в `[Unit]` — `StartLimitIntervalSec=60s`,
+  `StartLimitBurst=5`; `[Install] WantedBy=multi-user.target`.
 
 ### 5.3 Общее
 
 | Аспект | Поведение | Следствие для первого запуска |
 |---|---|---|
-| Порядок запуска | Helper строго раньше Web (Web `After/Wants` helper); helper раньше сокета делает reconciliation | Запуск всегда: NM активен → helper → проверка журнала+сокета → SO_PEERCRED-пробы → Web |
-| Падение helper | `Restart=no`: остаётся мёртв до ручного старта; Web при этом жив (если был запущен), запросы — `helper_unavailable` | Оператор вручную: `systemctl stop` (если завис в failed), исправить причину, `systemctl start miroli-helper`, заново пройти шаги 7–9 |
-| Падение Web | `Restart=no`: listener закрыт, сессия/токены в памяти потеряны (новая выдача bootstrap при следующем старте) | Ручной старт Web; состояние не восстанавливается и не должно |
-| `Restart=no` при краше helper посреди попытки (этот этап попытки нет) | In-memory состояние попытки теряется; следующий старт решает reconciliation по фактам NM | На первом запуске попыток нет — риск только на следующих этапах |
-| Отсутствие `[Install]` в обоих юнитах | `systemctl enable` выполнить невозможно/не должен; `daemon-reload` безопасен; автозапуска нет | После reboot сервисы не стартуют; запуск только вручную. PASS шага 6: юниты не в `*.target.wants` и не enabled |
+| Порядок запуска | Helper строго раньше Web (Web `After/Wants` helper); helper упорядочен после NM/dbus и раньше сокета ограниченно ждёт NM и делает reconciliation с ограниченными повторами | При загрузке (после `enable` шага 6): NM → helper → проверка журнала+сокета → SO_PEERCRED-пробы → Web. Ручной порядок шагов 7–10 тот же при ещё не включённом автозапуске |
+| Автозапуск | `[Install] WantedBy=multi-user.target` в обоих юнитах; `systemctl enable` — часть одобренного deployment (шаг 6), не Stage 4K-E | После reboot сервисы стартуют сами, но Setup AP не активируется (`autoconnect=false`); проверка этого — этап H |
+| Падение helper | `Restart=on-failure`, `RestartSec=5s`, не более 5 стартов за 60 с (`StartLimit*`); Web при этом жив (если был запущен), запросы — `helper_unavailable` до возврата helper | systemd перезапустит helper сам; при устойчивой поломке юнит уйдёт в `failed` — оператор останавливает (`systemctl stop`), исправляет причину, запускает и заново проходит шаги 7–9. При (пере)появлении NM helper сам запускает forced re-reconciliation (4K/R1/R2) |
+| Падение Web | `Restart=on-failure`, кроме выхода 78 (`RestartPreventExitStatus=78`); listener закрыт, сессия/токены в памяти потеряны (новая выдача bootstrap при следующем старте) | При прочих сбоях systemd перезапустит Web сам; состояние сессии не восстанавливается и не должно. Выход 78 при закрытых gates — штатный fail-closed результат шага 10, а не повод для restart-loop |
+| Краш helper посреди попытки (этот этап попытки нет) | In-memory состояние попытки теряется; перезапущенный helper решает reconciliation по фактам NM до открытия сокета | На первом запуске попыток нет — риск только на следующих этапах |
 | `TimeoutStopSec=10` | systemd после 10 с SIGKILL'ит процесс | SIGKILL оставляет stale socket — следующий старт чистит только собственный socket по probe (2.8.6) |
 
 ---
@@ -384,12 +424,18 @@ cat /etc/miroli/setup-ap-uuid                          # сверить с nmcli
 ## 6. Последовательность первого запуска (будущие команды; сейчас не выполнялись)
 
 Общие правила: все команды выполняет оператор на Pi с локального доступа или независимого
-канала (Ethernet/консоль), **не** только по SSH через домашний Wi-Fi, который будущие этапы
-будут переключать. Секреты (PSK AP) в командах этого плана не печатаются и не логируются.
+канала (Ethernet/консоль), когда такой канал доступен. По принятому **D8 независимый канал
+не обязателен** для первого deployment и радиоопераций: допускается расчёт на автоматическое
+восстановление, принятый риск потери удалённого доступа зафиксирован в
+[stage4h-owner-decisions.md](stage4h-owner-decisions.md) (D8); независимый канал при его
+наличии по-прежнему предпочтителен, но не является предусловием PASS. Секреты (PSK AP)
+в командах этого плана не печатаются и не логируются. Эта последовательность не разрешает
+выполнение deployment — она выполняется только по отдельному решению владельца.
 
 ### Шаг 1. Проверка ОС и зависимостей (read-only)
 
-- Предусловия: физический доступ к Pi или независимый от wlan0 канал; sudo/root shell.
+- Предусловия: рабочий доступ к shell на Pi (локально или удалённо — по D8) и sudo/root shell;
+  независимый от wlan0 канал предпочтителен при наличии, но не обязателен.
 - Команды (описание):
 
 ```sh
@@ -408,9 +454,13 @@ ss -tlnp | grep ':80 '; ip -br addr               # порт свободен; 1
   `node` ровно `/usr/bin/node` версии `22.x`, NM и dbus активны, `wlan0` — Wi-Fi managed
   с активным домашним соединением, нет профилей `miroli-setup-ap`/`miroli-setup-*`/
   `miroli-permanent-*` (или есть ровно уже provisioned пара — см. шаг 5), порт 80 свободен.
-- PASS: всё перечисленное; независимый доступ подтверждён.
-- FAIL: Node не 22.x или не в `/usr/bin/node`; NM неактивен; неожиданные miroli-профили;
-  порт 80 занят; единственный доступ — SSH по wlan0. Действие: СТОП, deployment не начинать.
+- PASS: всё перечисленное; канал доступа к shell зафиксирован (независимый предпочтителен,
+  но по D8 не обязателен). NM неактивен здесь — FAIL именно инвентаризации этого шага
+  (нужны факты NM); это не пред-старт условие helper, который при запуске сам ограниченно
+  ждёт NM (шаг 7).
+- FAIL: Node не 22.x или не в `/usr/bin/node`; NM неактивен (для инвентаризации);
+  неожиданные miroli-профили; порт 80 занят; нет рабочего доступа к shell. Действие: СТОП,
+  deployment не начинать.
 - Откат: не требуется (read-only).
 
 ### Шаг 2. Создание пользователей, групп и каталогов
@@ -439,7 +489,8 @@ stat -c '%U:%G %a %n' /etc/miroli
 ### Шаг 3. Установка приложения и зависимостей
 
 - Предусловия: способ доставки зафиксирован владельцем (D5) — клон по коммиту или transfer
-  tarball репозитория; доступность сети/кэша для node-gyp; решение по B3 принято или зафиксировано.
+  tarball репозитория; доступность сети/кэша для node-gyp. Зависимость `better-sqlite3`
+  удалена Stage 4I (D3) и присутствовать не должна.
 - Команды (описание):
 
 ```sh
@@ -461,7 +512,8 @@ find build node_modules -name '*.node' -exec chmod 0755 {} +
   Web писать в него не может и не должен.
 - PASS: `addon ok` на этом же Node; комит в дереве равен зафиксированному (D5).
 - FAIL: node-gyp не скачал заголовки (offline) — СТОП, решать D5, а не копировать `.node` с Windows;
-  `npm ci` упал на `better-sqlite3` — проявление B3, фиксировать и решать владельцу, не обходить флагом молча.
+  `npm ci` упал — СТОП, разбирать журнал установки на зафиксированном коммите; появление
+  `better-sqlite3` в манифестах означает расхождение с коммитом после Stage 4I, а не B3.
 - Откат: удалить дерево `/opt/miroli/device-setup-service` целиком (приложение ещё не запускалось,
   профилей NM не создано). `node_modules`/`build` с рабочей станции сюда не переносить никогда.
 
@@ -536,24 +588,34 @@ iw dev wlan0 info; nmcli device status   # AP НЕ активирована, wla
 install -o root -g root -m 0644 systemd/miroli-helper.service /etc/systemd/system/miroli-helper.service
 install -o root -g root -m 0644 systemd/miroli-setup-web.service /etc/systemd/system/miroli-setup-web.service
 systemctl daemon-reload
-systemctl is-enabled miroli-helper.service miroli-setup-web.service   # PASS: НЕ enabled
-ls -l /etc/systemd/system/multi-user.target.wants/ | grep miroli     # PASS: пусто
 systemd-analyze verify /etc/systemd/system/miroli-helper.service /etc/systemd/system/miroli-setup-web.service
-systemctl show miroli-helper.service -p User,Group,Environment,EnvironmentFiles
-systemctl show miroli-setup-web.service -p User,Group,Environment,EnvironmentFiles
+# Только в рамках отдельного одобренного deployment-этапа (этим документом не выполняется):
+systemctl enable miroli-helper.service miroli-setup-web.service
+systemctl is-enabled miroli-helper.service miroli-setup-web.service   # PASS после enable: enabled
+ls -l /etc/systemd/system/multi-user.target.wants/ | grep miroli     # PASS: симлинки обоих юнитов есть
+systemctl show miroli-helper.service -p User,Group,Environment,EnvironmentFiles,Restart,RestartSec,StartLimitIntervalSec,StartLimitBurst
+systemctl show miroli-setup-web.service -p User,Group,Environment,EnvironmentFiles,Restart,RestartSec,RestartPreventExitStatus,StartLimitIntervalSec,StartLimitBurst
 ```
 
-- `enable` **не** выполняется ни на этом, ни последующих шагах.
-- Ожидаемо: юниты видны systemd, не включены, `Environment` helper содержит
-  `MIROLI_NM_ADAPTER=dbus-next` и сокет, UUID-override отсутствует.
-- PASS: как выше; никаких warnings о несуществующих путях кода/env.
-- FAIL: unit enabled (кто-то выполнил enable), пути не совпадают с шагом 3/4.
-- Откат: `rm /etc/systemd/system/miroli-*.service && systemctl daemon-reload`.
+- `enable` выполняется только здесь и только как часть одобренного deployment; сам по себе
+  он сервисы сейчас не стартует (первый запуск — шаги 7 и 10), но после него сервисы поднимутся
+  сами при ближайшей загрузке — это штатное поведение D10, а не активация Setup AP.
+- Ожидаемо: юниты видны systemd и включены (`WantedBy=multi-user.target`), `Environment` helper
+  содержит `MIROLI_NM_ADAPTER=dbus-next` и сокет, UUID-override отсутствует, политики
+  `Restart=on-failure`/`RestartSec=5s`/`StartLimit*` (и для Web — `RestartPreventExitStatus=78`)
+  присутствуют в `show`.
+- PASS: verify чист; после deployment-шага `enable` оба юнита `enabled` и симлинки на месте;
+  никаких warnings о несуществующих путях кода/env.
+- FAIL: после выполненного шага `enable` юнит не `enabled`; пути не совпадают с шагом 3/4;
+  в `show` отсутствуют ожидаемые restart/start-limit политики.
+- Откат: `systemctl disable miroli-helper.service miroli-setup-web.service; rm /etc/systemd/system/miroli-*.service && systemctl daemon-reload`.
 
 ### Шаг 7. Запуск helper и startup reconciliation
 
 - Предусловия: `systemctl is-active NetworkManager dbus.service` — оба `active` прямо перед стартом
-  (B5: helper не ждёт NM сам); anchor-профиль пара из шага 5 на месте; temp-профилей нет.
+  как диагностическая проверка шага 1; при неготовом NM helper дополнительно сам ограниченно
+  ждёт фактической готовности NM на D-Bus (Stage 4J/D9), а юнит упорядочен `After/Wants=NetworkManager.service`;
+  anchor-профиль пара из шага 5 на месте; temp-профилей нет.
 - Команды (описание):
 
 ```sh
@@ -568,11 +630,15 @@ journalctl -u miroli-helper.service --no-pager -n 50
 - **FAIL-признаки**: `startup reconciliation failed closed`, `action=reconciliation-failed`,
   `action=ap-active`/`ap-restored`/`promoted` на первом запуске (неожиданное состояние).
   Сокет при этом всё равно может открыться — это не PASS.
-- Действие при FAIL: `systemctl stop miroli-helper.service`, разобраться в причине по журналу
+- Действие при FAIL: `systemctl stop miroli-helper.service` (иначе `Restart=on-failure` поднимет
+  его снова), разобраться в причине по журналу
   (коды `setup_ap_unavailable`/anchor, `wifi_device_not_found`, `setup_ap_ambiguous` и т.п.),
-  исправить причину на устройстве, затем **повторный ручной старт** — только так сбрасывается
-  `startupBlocked` в текущей реализации (wire-повтора нет). Давать `try-connect` такому helper
-  нельзя в любом случае (он и так отвечает `connect_busy`).
+  исправить причину на устройстве, затем запустить снова (ручной старт; wire-операции
+  пере-reconciliation по-прежнему нет). Если причина была в отсутствии/перезапуске NM,
+  при его (пере)появлении helper сам сбрасывает старое D-Bus-соединение/прокси и выполняет
+  forced re-reconciliation с ограниченными повторами (Stage 4K/R1/R2), включая сигналы,
+  пришедшие во время активной попытки или recovery-прохода. Давать `try-connect` такому helper
+  нельзя в любом случае (он и так отвечает `connect_busy` до чистой reconciliation).
 - Откат шага: `systemctl stop miroli-helper.service`; проверить, что домашнее соединение на месте
   (`nmcli device status`), а stale-подобных остатков не должно требоваться: штатная остановка
   удаляет сокет кодом, каталог `/run/miroli` убирает systemd.
@@ -636,8 +702,11 @@ systemctl is-active miroli-helper.service     # helper не пострадал: 
 ```
 
 - Ожидаемо: журнал `miroli-setup-web not started: listener_gate_closed`, процесс завершился
-  с кодом 1, `Restart=no` оставляет юнит в failed; слушателя на `:80` нет; helper активен.
-- PASS (именно для профиля «gates off»): ровно такое завершение + отсутствие bind.
+  с кодом **78**, `RestartPreventExitStatus=78` не перезапускает юнит в loop — он остаётся
+  failed/inactive; слушателя на `:80` нет; helper активен. (При открытых gates без адреса
+  `192.168.4.1` Web теперь не завершается, а ждёт и повторяет bind — это уже не шаг 10,
+  а этап A/шаг 11.)
+- PASS (именно для профиля «gates off»): ровно такое завершение с кодом 78 + отсутствие bind.
 - FAIL: Web остался `active` и слушает порт — значит, где-то реально включены
   `LISTENER_GATE`+`SETUP_MODE` или код не тот: немедленно
   `systemctl stop miroli-setup-web.service`, аудит env и юнита. Другой код ошибки/падения
@@ -671,8 +740,10 @@ iw dev wlan0 info; nmcli device status; ip -br addr
 journalctl -u miroli-helper.service --no-pager -n 20 | grep -E 'reconciliation|failed'
 ```
 
-- Чек-лист владельца (подтверждается словами, не кодом): независимый доступ на момент будущей
-  активации (Ethernet/локальная консоль, не только SSH по Wi-Fi); рядом телефон для подключения;
+- Чек-лист владельца (подтверждается словами, не кодом): зафиксирован способ доступа к shell
+  на момент будущей активации — по D8 независимый канал (Ethernet/локальная консоль)
+  предпочтителен при наличии, но **не обязателен**; принятый риск потери удалённого доступа
+  при неудачном восстановлении AP осознаётся; рядом телефон для подключения;
   выбран канал (D6) и способ получения PSK (D7); понятно, что активация AP разорвёт текущее
   домашнее соединение на единственном `wlan0`; MagicMirror на устройстве в этот момент не требует сети.
 - PASS: пара anchor/профиль сверена, AP неактивна, helper здоров, чек-лист подтверждён.
@@ -685,7 +756,8 @@ journalctl -u miroli-helper.service --no-pager -n 20 | grep -E 'reconciliation|f
 1. `systemctl stop miroli-setup-web.service` (если активен/failed — остановить нельзя активный процесс, который уже мёртв; состояние failed допустимо).
 2. `systemctl stop miroli-helper.service`.
 3. Проверить read-only: домашнее соединение wlan0 на месте, `:80` свободен, helper-сокета нет.
-4. При полном отказе от deployment дополнительно: удалить юниты (шаг 6 откат), env-файлы (шаг 4 откат),
+4. При полном отказе от deployment дополнительно: сначала `systemctl disable` обоих юнитов
+   (шаг 6), затем удалить юниты (шаг 6 откат), env-файлы (шаг 4 откат),
    пару профиль+anchor целиком (шаг 5 откат), приложение (шаг 3 откат), пользователей (шаг 2 откат).
    Порядок обратный шагам; половинчатых удалений пары и env без юнитов не оставлять.
 
@@ -695,14 +767,14 @@ journalctl -u miroli-helper.service --no-pager -n 20 | grep -E 'reconciliation|f
 
 | Этап | Что делается | Обязательные предусловия | Явно не делается |
 |---|---|---|---|
-| A. Ручная активация Setup AP | Оператор root выполняет `nmcli connection up id miroli-setup-ap` (wire-операции активации AP в helper/Web нет — см. 1.1). Затем `web.env`: `LISTENER_GATE=1`, `SETUP_MODE=1`, радио-гейт пока off; рестарт Web после helper | Шаг 12 подписан; PSK получен владельцем по D7; независимый доступ; канал утверждён (D6); подтверждено ожидание потери домашней сети на время AP; телефон владельца рядом | Не включать `MIROLI_RADIO_GATE` и `MIROLI_ENABLE_TRY_CONNECT` |
+| A. Ручная активация Setup AP | Оператор root выполняет `nmcli connection up id miroli-setup-ap` (wire-операции активации AP в helper/Web нет — см. 1.1). Затем `web.env`: `LISTENER_GATE=1`, `SETUP_MODE=1`, радио-гейт пока off; рестарт Web после helper (при открытых gates Web сам дождётся адреса `192.168.4.1` повторами bind) | Шаг 12 подписан; PSK получен владельцем по D7; способ доступа к shell определён по D8 (независимый канал предпочтителен, но не обязателен); канал утверждён (D6); подтверждено ожидание потери домашней сети на время AP; телефон владельца рядом | Не включать `MIROLI_RADIO_GATE` и `MIROLI_ENABLE_TRY_CONNECT`; не считать автозапуск сервисов активацией AP |
 | B. Подключение смартфона | Телефон подключается к SSID AP по PSK/QR (QR печатается владельцем вне репозитория), остаётся в сети «без интернета» | Этап A: AP активна, Web слушает только `192.168.4.1:80`, DHCP shared выдаёт адрес | Не использовать PSK из журналов/репозитория |
 | C. Отображение сетей | Открыть `http://192.168.4.1/`, bootstrap-сессия, список сетей. Учитывать: scan берёт кэшированный AP-список NM (`GetAccessPoints`), свежего `RequestScan` нет — список может быть не мгновенно свежим в AP-режиме | Этап B; сессия по bootstrap-токену; helper отвечает `get-status`/`scan-wifi` | Не считать пустой/устаревший кэш автоматически провалом helper — сначала фиксировать факт |
 | D. Реальная попытка подключения к домашней Wi-Fi | Отдельно и последовательно: helper `MIROLI_ENABLE_TRY_CONNECT=1` + Web `MIROLI_RADIO_GATE=1`, рестарт обоих (helper раньше), затем один `POST /api/v1/wifi/connect` с домашним паролем. Ожидаемый терминальный исход наблюдаем через статус (connected/recovery_failed fail-closed latch) | Этапы A–C пройдены; владелец понимает, что страница и AP при успехе исчезнут; temp/permanent-профили после попытки проверяются в NM; неверный пароль — отдельный тест восстановления (этап E), а не импровизация | Не ставить оба гейта «на всякий случай» до этапа D; не повторять connect при `recovery_failed` без разбора |
-| E. Проверка восстановления AP | После намеренно неверного пароля/недоступной сети: temp удалён (verified), AP снова Activated+IPv4, UI снова доступен, повторная попытка не заблокирована ложно. При `recovery_failed` — НЕ retry вслепую, разбор по журналам NM/helper | Этап D в тестовом сценарии; время на ожидание bounded recovery; независимый доступ | Не удалять вручную чужие/неверифицированные профили «для чистоты» |
-| F. Включение radio gates как постоянная конфигурация | Зафиксировать в env согласованную пару гейтов, пройти этапы D–E, затем решить по Restart/autostart (этап G) | Успешные D и E; журнал без recovery_failed | Не включать гейты до первого успешного ручного сценария |
-| G. Restart и автозапуск | Отдельный одобренный этап правки units: `[Install]`, политика Restart, зависимость от NM (`After=NetworkManager.service`), порядок относительно MagicMirror. В Stage 4G units не трогаем | Успешные A–F; понимание, что с автозапуском helper reconciliation выполняется на каждом boot до сокета, а Web с gates-off будет падать в failed на каждом старте (для автозапуска gatesoff-профиль бессмысленен) | Не делать `enable` текущих юнитов — у них нет `[Install]` |
-| H. Reboot-тест | После G: перезагрузка, проверка выборов профиля NM (netplan-профиль vs miroli-permanent), AP не автоподнимается сама, helper reconciliation в журнале, Web — по принятой политике G | Этап G; независимый доступ после reboot; ожидание, что Setup AP сама не появится без setup-триггера | Не тестировать reboot «вслепую» через единственный Wi-Fi-SSH |
+| E. Проверка восстановления AP | После намеренно неверного пароля/недоступной сети: temp удалён (verified), AP снова Activated+IPv4, UI снова доступен, повторная попытка не заблокирована ложно. При `recovery_failed` — НЕ retry вслепую, разбор по журналам NM/helper | Этап D в тестовом сценарии; время на ожидание bounded recovery; способ восстановления доступа определён по D8 (независимый канал предпочтителен, но не обязателен) | Не удалять вручную чужие/неверифицированные профили «для чистоты» |
+| F. Включение radio gates как постоянная конфигурация | Зафиксировать в env согласованную пару гейтов и пройти этапы D–E. Restart/autostart при этом уже реализованы Stage 4K (этап G) и отдельного решения не требуют | Успешные D и E; журнал без recovery_failed | Не включать гейты до первого успешного ручного сценария |
+| G. Restart и автозапуск | **Реализовано в репозитории Stage 4K:** `[Install] WantedBy=multi-user.target`, `Restart=on-failure`/`RestartSec=5s`, `StartLimit*`, для helper — `After/Wants=NetworkManager.service`, для Web — `RestartPreventExitStatus=78`. Осталось только на устройстве отдельным одобренным deployment-этапом: `enable` (шаг 6) и проверка при загрузке (этап H); в Stage 4K-E units не меняются | Успешные A–F либо отдельное решение владельца по первому deployment; понимание, что helper на каждом boot ограниченно ждёт NM и выполняет reconciliation до сокета, а Web с gates-off завершается кодом 78 без restart-loop (для постоянной эксплуатации gates включаются этапом F/A осознанно) | Не редактировать units на устройстве и не выполнять `enable` вне одобренного deployment-этапа |
+| H. Reboot-тест | После G на устройстве: перезагрузка, проверка выборов профиля NM (netplan-профиль vs miroli-permanent), сервисы поднялись сами, AP не автоподнимается сама (`autoconnect=false`), helper reconciliation в журнале, Web — по фактическому состоянию gates (78 без loop при закрытых, bind-retry при открытых и отсутствующем адресе) | Этап G выполнен на устройстве (`enable` шага 6); зафиксирован способ восстановления доступа после reboot по D8 (независимый канал предпочтителен, но не обязателен); ожидание, что Setup AP сама не появится без setup-триггера | Не выполнять reboot «вслепую» без зафиксированного по D8 способа восстановления управления |
 
 ---
 
@@ -712,14 +784,14 @@ journalctl -u miroli-helper.service --no-pager -n 20 | grep -E 'reconciliation|f
 |---|---|---|
 | D1 | **Профиль шага 10–11**: gates-off fail-closed (B1) или UI-проверка ценой временной активации AP/alias адреса | Gates-off: шаг 10 PASS = `listener_gate_closed`, шаг 11 BLOCKED до этапа A. Не добавлять alias-адреса |
 | D2 | **Судьба override `MIROLI_SETUP_AP_UUID`** | Сейчас: переменная отсутствует, anchor — единственный источник (раздел 4). Удаление override из кода — отдельный будущий этап, не Stage 4G |
-| D3 | **`better-sqlite3` в зависимостях** (B3) | Отдельный кодовый этап удаления до сборки на Pi, либо письменно принять сборку/скачивание лишнего native-модуля на устройстве |
-| D4 | **Права `/etc/miroli`** (B4) | Каталог `root:root 0700`, env `0600 root:root`; `systemd/README.md` считать устаревшим в этой части и поправить отдельным документационным этапом |
+| D3 | **`better-sqlite3` в зависимостях** (B3) | Отдельный кодовый этап удаления до сборки на Pi, либо письменно принять сборку/скачивание лишнего native-модуля на устройстве. **Актуализация Stage 4K-E: этап выполнен (Stage 4I) — зависимость и ledger удалены** |
+| D4 | **Права `/etc/miroli`** (B4) | Каталог `root:root 0700`, env `0600 root:root`; `systemd/README.md` считать устаревшим в этой части и поправить отдельным документационным этапом. **Актуализация Stage 4K-E: `systemd/README.md` приведён к `0600 root:root` в Stage 4K** |
 | D5 | **Доставка и сборка на Pi**: коммит, метод передачи репозитория, сеть/кэш для node-gyp, наличие python3/make/g++, apt при необходимости | Фиксированный коммит, сборка на самом Pi, запрет переноса Windows `node_modules/build` |
 | D6 | **Канал и страна**: код допускает только 1/6/11. Снимок Stage 1 показывал global regulatory domain `DE` при `phy#0 = 99` (world/unset на уровне phy): это разные уровни regulatory-конфигурации, и один снимок не доказывает, какой домен реально применяется к `wlan0` в момент deployment и какие каналы фактически разрешены | Владелец называет один канал до шага 5 с учётом фактического места эксплуатации; в шаге 1 заново проверяются `iw reg get` (global и phy) и доступность канала у phy, ничего не «чинится» наугад; если уровни расходятся — это стоп-фактор до выбора канала, а не мелочь |
 | D7 | **Получение и хранение PSK Setup AP**: provisioning PSK не печатает; владелец должен root-чтением секрета профиля NM один раз получить его и напечатать QR/наклейку вне репозитория и журналов | Способ и место хранения фиксируются до этапа B; в репозиторий, journal и этот отчёт PSK не попадает никогда |
-| D8 | **Независимый доступ на время радио-этапов**: Ethernet/локальная консоль и присутствие оператора | Подтвердить до шагов 7, A, D. SSH только по wlan0 — недостаточное предусловие |
-| D9 | **Порядок старта helper при неготовом NM** (B5) | Ручной пред-старт чек `NetworkManager active` + процедура «stop → исправить → start» при failed-closed; `After=NetworkManager.service`/re-reconcile — будущий кодовый этап |
-| D10 | **Эксплуатация без автозапуска/Restart и сосуществование с MagicMirror** | До этапа G сервисы только ручные; владелец подтверждает, что reboot посреди настройки не требуется автоматически, а AP сама не поднимется после reboot |
+| D8 | **Независимый доступ на время радио-этапов**: Ethernet/локальная консоль и присутствие оператора | Подтвердить до шагов 7, A, D. SSH только по wlan0 — недостаточное предусловие. **Актуализация Stage 4K-E: принятое решение Stage 4H D8 иное — независимый канал не обязателен, радиооперации без него допускаются с расчётом на автоматическое восстановление; принятый риск зафиксирован в Stage 4H. Инструкции §6–§7 приведены к D8** |
+| D9 | **Порядок старта helper при неготовом NM** (B5) | Ручной пред-старт чек `NetworkManager active` + процедура «stop → исправить → start» при failed-closed; `After=NetworkManager.service`/re-reconcile — будущий кодовый этап. **Актуализация Stage 4K-E: реализовано Stage 4J+4K/R1/R2 — `After/Wants=NetworkManager.service`, ограниченное ожидание NM в коде, ограниченные повторы, forced re-reconciliation при (пере)появлении NM; ручная процедура осталась только запасным действием при исчерпанных повторах** |
+| D10 | **Эксплуатация без автозапуска/Restart и сосуществование с MagicMirror** | До этапа G сервисы только ручные; владелец подтверждает, что reboot посреди настройки не требуется автоматически, а AP сама не поднимется после reboot. **Актуализация Stage 4K-E: автозапуск/восстановление реализованы в репозитории Stage 4K; на устройстве остаются только `enable` (шаг 6) и reboot-проверка (этап H) отдельным deployment-этапом** |
 
 Дополнительно зафиксировать как принятый для одного тестового Pi риск: энтропия SSID-суффикса —
 4 hex символа (раздел 4.1). Для серийного устройства — отдельное решение вне Stage 4G.
@@ -728,10 +800,15 @@ journalctl -u miroli-helper.service --no-pager -n 20 | grep -E 'reconciliation|f
 
 ## 9. Остаточные риски (даже при всех PASS выше)
 
-- Рестарт NM при живом helper: кэшированные D-Bus прокси могут протухнуть; симптом —
-  `network_manager_unavailable` при живом NM. Лечение сейчас только перезапуском helper.
-- Нет wire-операции пере-reconciliation: любой startup-failed helper без рестарта останется
-  с заблокированным connect навсегда (для read-only первого запуска не критично, для этапа D — учесть).
+- Рестарт NM при живом helper (Stage 4K/D10): helper по `NameOwnerChanged` сбрасывает старое
+  D-Bus-соединение и кэшированные прокси и выполняет forced re-reconciliation с ограниченными
+  повторами; сигналы во время попытки/recovery не теряются (4K-R1/R2). Остаточный риск —
+  ошибка регистрации watch или исчерпанные повторы: тогда fail-closed с диагностикой в журнале
+  и ручное действие оператора по шагу 7.
+- Нет wire-операции пере-reconciliation: startup-failed helper остаётся с заблокированным
+  connect (`connect_busy`) до чистой reconciliation — при (пере)появлении NM helper запускает
+  её сам, иначе нужен ручной перезапуск после исправления причины (для read-only первого
+  запуска не критично, для этапа D — учесть).
 - Сканирование в AP-режиме берёт кэш NM; актуальность списка сетей на телефоне может отставать —
   этап C обязан фиксировать этот факт отдельно от «helper сломан».
 - Канал/страна на физическом Pi могут отличаться от Stage 1 снимка; шаг 1 обязателен каждый раз перед радио-этапами.
@@ -752,7 +829,7 @@ journalctl -u miroli-helper.service --no-pager -n 20 | grep -E 'reconciliation|f
 | Сокет `0660`, каталог `0750`, stale-политика | `helper/service/unix-socket-server.js:76-128` |
 | Gates Web по умолчанию off, host по умолчанию AP-адрес, запрет wildcard/loopback | `src/server/production-main.js:15-47` |
 | Listener требует listener+setup; connect без radio-gate — 423 | `src/server/listener-binding.js`, `src/server/api-server.js:330-334,411-430` |
-| Юниты: пользователи, RuntimeDirectory, capabilities, Restart=no, без `[Install]` | `systemd/miroli-helper.service`, `systemd/miroli-setup-web.service`, `systemd/README.md` |
-| Node 22 only, node-gyp, `better-sqlite3` в lockfile | `package.json`, `scripts/build-native.js`, `binding.gyp` |
-| NM через системную шину, кэш прокси, `watchNmRestarts` не используется продом | `helper/network/nm-dbus-client.js` |
-| Устаревание README по статусу и `MIROLI_ALLOW_MOCK_ROLLBACK` | `README.md` vs текущий код entrypoints |
+| Юниты: пользователи, RuntimeDirectory, capabilities, `Restart=on-failure`, `[Install]` (Stage 4K) | `systemd/miroli-helper.service`, `systemd/miroli-setup-web.service`, `systemd/README.md` |
+| Node 22 only, node-gyp; `better-sqlite3` отсутствует (Stage 4I) | `package.json`, `scripts/build-native.js`, `binding.gyp` |
+| NM через системную шину, кэш прокси; `watchNmRestarts` используется продом с Stage 4K | `helper/network/nm-dbus-client.js` |
+| Устаревание README по статусу; `MIROLI_ALLOW_MOCK_ROLLBACK` помечен устаревшим в Stage 4K-E | `README.md` vs текущий код entrypoints |
