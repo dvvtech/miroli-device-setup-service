@@ -48,8 +48,14 @@ NetworkManager ── профили (AP: autoconnect=false; домашний: �
   динамический HTTP listener (Stage 2C). Работает от `miroli-web`, напрямую в
   NetworkManager не ходит, режимами enter/exit не управляет.
 - **Helper** (`helper/`): ровно один процесс от root. Legacy IPC обслуживает Web;
-  отдельный privileged control IPC — только root-клиентов. Внутри — SMC как единственный
-  authority радиосостояния и единственный путь мутаций (через адаптер NM).
+  отдельный privileged control IPC — только root-клиентов при включённом SMC.
+  В production Helper при `MIROLI_SETUP_CONTROLLER_GATE=1` SMC управляет входом и
+  выходом из Setup Mode. Запрос legacy IPC `try-connect` идёт через
+  `SMC.connectWifiAccepted` только при этой capability и `MIROLI_ENABLE_TRY_CONNECT=1`.
+  В остальных комбинациях сохраняется legacy-вызов адаптера. При выключенном
+  разрешении try-connect адаптер отклоняет его до радиооперации. Одна capability
+  подключение не разрешает, одно разрешение SMC не включает. Независимый
+  `MIROLI_RADIO_GATE` Web ограничивает HTTP-запрос подключения.
 - **SMC** (`helper/setup-mode/`): состояния `NORMAL/ENTERING_SETUP/SETUP_ACTIVE/
   CONNECTING/EXITING_SETUP/RECOVERY_FAILED`, подтверждение каждого перехода свежими
   фактами адаптера, recovery latch не сбрасывает сам. Детали —
@@ -75,13 +81,51 @@ operation разделены с Stage 2B-R1), ответы без секрето
 ## Модель безопасности (кратко)
 
 - Все gates default-off (`"1"` — единственное ON-значение); env читаются один раз на старте.
-- Web слушает только `192.168.4.1:80` (никогда wildcard) и только при подтверждённом AP.
+- Штатный адрес production Web — `192.168.4.1:80`. Условия открытия HTTP
+  зависят от режима Web и описаны ниже.
 - Setup AP сам не активируется от старта/рестарта/потери сети; autoconnect у AP выключен.
 - Anchored AP UUID — единственный источник доверия к AP (env-override существует в коде,
   в deployment задавать запрещено — D2).
 - Пароли/PSK только в памяти и в root-only профилях NM; не логируются и не возвращаются API.
-- HTTP — только внутри защищённой AP; CORS отключён, Host/Origin проверяются,
+- HTTP предназначен для защищённой AP. CORS отключён, Host/Origin проверяются,
   rate limiting на bootstrap/session/scan/connect.
+
+## HTTP listener в production Web
+
+[Разбор env](../src/server/production-main.js) предшествует запуску. Требуется
+непустой после trim `MIROLI_HELPER_SOCKET`. Ошибка конфигурации возникает до
+проверки gates на запуск и не означает exit 78.
+
+- `MIROLI_HTTP_HOST` после trim по умолчанию равен `192.168.4.1` (включая
+  пустую строку). Без учёта регистра отвергаются `0.0.0.0`, `::`, `[::]`,
+  `localhost`, префикс `127.` и оставшиеся пробельные символы. Это проверка
+  строки без разрешения имени и без полной проверки всех форм IP-адресов.
+  Другой host может пройти разбор.
+- `MIROLI_HTTP_PORT` при отсутствии или пустой строке даёт 80. Иначе результат
+  `Number` должен быть целым от 1 до 65535. Оба режима используют выбранный
+  порт. Порт 0 и подмена bind через `loopbackTestHost` доступны при прямом
+  вызове фабрики для тестов, через production env они не задаются.
+
+| `MIROLI_SETUP_CONTROLLER_GATE` Web | Остальные условия | Что делает Web |
+|---|---|---|
+| OFF (legacy) | Хотя бы один из `MIROLI_LISTENER_GATE`, `MIROLI_SETUP_MODE` выключен | `listener_gate_closed`, без bind, exit 78 |
+| OFF (legacy) | Оба включены | Статический bind настроенного host и порта без сверки с SMC или закрепления за `192.168.4.1`. При `EADDRNOTAVAIL` повтор с задержкой до остановки или успеха, прочие ошибки bind завершают запуск с кодом 1 |
+| ON (динамический) | `MIROLI_LISTENER_GATE` выключен | Контроллер опроса не запускается, bind нет, ветка exit 78 не используется |
+| ON (динамический) | `MIROLI_LISTENER_GATE` включён | Запускается опрос. `MIROLI_SETUP_MODE` в обоих динамических случаях игнорируется. Для bind требуются все подтверждения ниже |
+
+[Динамический контроллер](../src/server/dynamic-listener-controller.js) требует
+host ровно `192.168.4.1` и в одном актуальном раунде `reconciled=true`,
+состояние `SETUP_ACTIVE` либо `CONNECTING`, `available=true`, `interface=wlan0`,
+`apActive=true`, `apVerified=true`, `wifiState=ap` и `ipv4Address=192.168.4.1`.
+При отказе IPC или потере подтверждения контроллер оставляет listener закрытым
+либо инициирует закрытие. После ошибки bind повтор возможен в следующем раунде.
+`MIROLI_RADIO_GATE` управляет HTTP connect, в решение о bind не входит.
+
+[Политика bind](../src/server/listener-binding.js) возвращает переданный host
+при открытых внутренних gates. В динамическом режиме фабрика открывает их
+внутри сервера, а запуском управляет контроллер. Фактическое прослушивание
+подтверждает событие `listening` [HTTP-сервера](../src/server/api-server.js).
+Описание относится к коду репозитория. Значения env и версия на Pi неизвестны.
 
 Полный перечень требований безопасности — в `docs/architecture/DECISIONS.md` и
 `docs/architecture/stage2c-web-integration.md`.

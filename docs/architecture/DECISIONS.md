@@ -69,7 +69,10 @@ Stage 2A §14 — его формулировка этим разъяснени�
   без SMC API не блокируется ложно.
 - **Anchored AP**: `apVerified` в production `getStatus` = активная связь есть доверенный
   AP-профиль anchored UUID (Activated+IPv4); same-name чужой профиль не верифицируется.
-- Статусы для Web — только whitelist-поля; секреты не пересекают ни один IPC.
+- Web передаёт параметры подключения Wi-Fi, включая пароль, в запросе `try-connect`
+  к Helper по legacy IPC. У команд control IPC payload всегда пустой. В ответах
+  обоих каналов, статусах и логах секреты запрещены. Статусы для Web ограничены
+  разрешённым перечнем полей.
 
 Источники деталей: `docs/architecture/stage2c-web-integration.md`,
 `docs/architecture/setup-mode-controller.md` §15+, git-история Stage 2B/2C (R1–R5).

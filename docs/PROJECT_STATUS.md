@@ -1,6 +1,6 @@
 # Статус проекта
 
-Снимок кода на `2ce8b11` («Stage 2C-R5»); документация перехода в Codex — `bdab72b` и новее.
+Исторический снимок кода на `2ce8b11` («Stage 2C-R5»). Документация перехода в Codex — `bdab72b` и новее.
 Этот документ — статусная сводка;
 канонические детали этапов живут в связанных документах (ссылки в тексте), а не дублируются здесь.
 
@@ -9,7 +9,7 @@
 | Этап | Что сделано | Ключевые коммиты |
 |---|---|---|
 | Stage 1 / 1.1 (исследование) | Платформа Pi/NM/brcmfmac изучены; подтверждён AP-режим, модель профилей, запрет трогать Netplan-профиль устройства | см. `README.md` |
-| Stage 2.1–2.2 (mock-каркас) | HTTP API+UI, токены/сессии, state machine, wire-протокол v2, Unix socket transport, mock helper | ранняя история (134 коммита всего) |
+| Stage 2.1–2.2 (mock-каркас) | HTTP API+UI, токены/сессии, state machine, wire-протокол v2, Unix socket transport, mock helper | ранняя история |
 | Stage 2.2.2 | Linux SO_PEERCRED через native N-API binding в основном сервере | `native/peer_credentials.cc` |
 | Stage 3/4 (production-контур) | D-Bus адаптер NM в Helper от root, TryConnector+AP recovery, startup/NM-restart reconciliation (D9/D10), production systemd units, provisioning, deployment-документация 4G–4Q, повторяемое обновление `scripts/deploy-update.sh` | `89ff903…b36b093`, `4016bef` |
 | Stage 1 SMC (ядро) | Setup Mode Controller (policy/state/confirmations), mock adapter | `e4c1956…e4864ad` |
@@ -25,11 +25,32 @@
 
 Stage 2C принят по результатам архитектурного ревью владельца (2026-12-25, постановка задачи перехода в Codex).
 
-## Результаты тестов (последние полные прогоны на HEAD)
+Владелец принял onboarding-аудит и подтвердил завершение перехода на независимые
+роли Codex Architect и Developer. В том же сообщении владелец согласовал
+Stage 2D-1 — проектирование D16 и правки документации A1–A3.
+
+## Stage 2D-1 и Stage 2D-1-R1 — завершены и приняты владельцем
+
+Developer подготовил [проект маркера D16](architecture/first-setup-marker.md)
+и матрицу будущих проверок. Architect закрыл A1–A3 при первом ревью и F1–F3
+при [повторном ревью R1](tasks/CURRENT_TASK.md). Уточнены миграция профилей
+Netplan и NetworkManager, восстановление после прерванной подготовки каталога
+и условия открытия HTTP listener. R2 не требуется.
+
+При ревью R1 полный `npm test` на Windows дал 571 успешный тест, 0 ошибок и
+43 пропуска. Linux mock integration в Docker прошёл 39/39, `git diff --check`
+прошёл без ошибок. Проверялся существующий код. Тесты маркера пока описаны в матрице.
+
+В сообщении после ревью R1 владелец принял результаты этапа и оставил открытыми
+все шесть групп решений §1–6 проекта. **⚠️ ТРЕБУЕТ ПОДТВЕРЖДЕНИЯ ВЛАДЕЛЬЦЕМ.**
+Реализация D16 (Stage 2D-2) не назначена. Код и production не изменялись,
+миграция устройства не проводилась.
+
+## Исторические результаты проверок для `2ce8b11` (Stage 2C-R5)
 
 | Прогон | Результат |
 |---|---|
-| `npm test` (Windows, HEAD `2ce8b11`) | **571 pass / 0 fail / 43 skipped** (всего 614) |
+| `npm test` (Windows) | **571 pass / 0 fail / 43 skipped** (всего 614) |
 | Linux Docker `node:22` (root): `test/integration-helper` | **39/39** (native additive + legacy socket + e2e) |
 | Linux Docker: web/smc suites (`setup-controller-web`, `api-server`, acceptance, dynamic-listener) | **52/52** |
 | GitHub Actions `linux-integration.yml` job `linux` (run для `2ce8b11`) | **SUCCESS** (run `51842872594`, подтверждено владельцем) |
