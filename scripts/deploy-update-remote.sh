@@ -1,8 +1,11 @@
 #!/bin/bash
 # Miroli production update -- remote agent (runs on the Raspberry Pi as root).
 #
-# Transferred by scripts/deploy-update.sh (the workstation orchestrator) into
-# /opt/miroli/.deploy/incoming-<id>/ and executed over SSH. This script is the
+# The SSH user is the unprivileged production user `dvv`: files are
+# transferred by scp into a user-writable /tmp directory, and this script is
+# started with sudo over SSH (passwordless `sudo -n`, or an interactive sudo
+# prompt on an allocated tty -- see scripts/deploy-update.sh). Transferred by
+# scripts/deploy-update.sh (the workstation orchestrator) and executed over SSH. This script is the
 # only part that mutates the device. It NEVER touches:
 #   /etc/miroli/*.env, /etc/miroli/setup-ap-uuid, systemd unit files,
 #   NetworkManager profiles, users/groups, Netplan, hostname.
@@ -89,16 +92,22 @@ trap cleanup EXIT
 
 # If we are interrupted between the two renames (app path missing, previous
 # tree preserved), put the previous version back and restart the services.
+# If the interruption happened later (new tree already in place), do NOT
+# guess here: the next run's reconcile_interrupted() decides from the
+# recorded operation state and restores the last verified version.
 interrupt_restore() {
   trap - INT TERM
   say "interrupted; attempting to restore the previous version"
   if [ -n "$RESTORE_DIR" ] && [ -d "$RESTORE_DIR" ] && [ ! -e "$APP_DIR" ]; then
-    if mv "$RESTORE_DIR" "$APP_DIR"; then
-      warn "previous version restored to $APP_DIR"
-      stop_services_quiet
-      start_services_quiet || true
+    if stop_services_checked; then
+      if mv "$RESTORE_DIR" "$APP_DIR"; then
+        warn "previous version restored to $APP_DIR"
+        start_services_quiet || warn "services did not restart cleanly; the next run will reconcile (see docs/deployment/production-update.md)"
+      else
+        warn "restore rename failed; manual recovery required (see docs/deployment/production-update.md)"
+      fi
     else
-      warn "restore rename failed; manual recovery required (see docs/deployment/production-update.md)"
+      warn "services could not be confirmed stopped; leaving the trees untouched for reconcile/manual recovery"
     fi
   fi
   exit 130
@@ -126,6 +135,12 @@ state_set() {
     printf 'PREV_SHA=%s\n' "${PREV_SHA:-}"
     printf 'PREV_DIR=%s\n' "${PREV_DIR:-}"
     printf 'PHASE=%s\n' "${PHASE:-idle}"
+    printf 'OP_KIND=%s\n' "${OP_KIND:-}"
+    printf 'OP_SHA=%s\n' "${OP_SHA:-}"
+    printf 'OP_DIR=%s\n' "${OP_DIR:-}"
+    printf 'OUT_SHA=%s\n' "${OUT_SHA:-}"
+    printf 'OUT_ASIDE=%s\n' "${OUT_ASIDE:-}"
+    printf 'BASE_WEB_MODE=%s\n' "${BASE_WEB_MODE:-}"
   } > "$tmp" && mv "$tmp" "$STATE_FILE"
 }
 
@@ -134,6 +149,20 @@ load_state() {
   PREV_SHA="$(state_get PREV_SHA)"
   PREV_DIR="$(state_get PREV_DIR)"
   PHASE="$(state_get PHASE)"
+  OP_KIND="$(state_get OP_KIND)"
+  OP_SHA="$(state_get OP_SHA)"
+  OP_DIR="$(state_get OP_DIR)"
+  OUT_SHA="$(state_get OUT_SHA)"
+  OUT_ASIDE="$(state_get OUT_ASIDE)"
+  BASE_WEB_MODE="$(state_get BASE_WEB_MODE)"
+}
+
+clear_op() {
+  OP_KIND=""
+  OP_SHA=""
+  OP_DIR=""
+  OUT_SHA=""
+  OUT_ASIDE=""
 }
 
 sha256_of() {
@@ -173,6 +202,15 @@ detect_app_sha() {
     sha="$(head -1 "$APP_DIR/.miroli-release" | tr -d '[:space:]')"
   elif [ -d "$APP_DIR/.git" ] && command -v git >/dev/null 2>&1; then
     sha="$(git -C "$APP_DIR" rev-parse HEAD 2>/dev/null || true)"
+  fi
+  if is_sha "$sha"; then printf '%s\n' "$sha"; else printf '\n'; fi
+}
+
+# SHA recorded in a tree's .miroli-release marker (empty if absent/invalid).
+marker_sha() {
+  local sha=""
+  if [ -f "$1/.miroli-release" ]; then
+    sha="$(head -1 "$1/.miroli-release" | tr -d '[:space:]')"
   fi
   if is_sha "$sha"; then printf '%s\n' "$sha"; else printf '\n'; fi
 }
@@ -333,8 +371,12 @@ verify_services() {
   probe_helper_socket || return 1
   local mode
   mode="$(web_mode)"
-  if [ "$mode" != "$BASE_WEB_MODE" ]; then
+  if [ -n "${BASE_WEB_MODE:-}" ] && [ "$mode" != "$BASE_WEB_MODE" ]; then
     fail "Web outcome changed across the switch: before=$BASE_WEB_MODE after=$mode"
+    return 1
+  fi
+  if [ -z "${BASE_WEB_MODE:-}" ] && [ "$mode" = "failed" ]; then
+    fail "Web is in a failed outcome (neither active nor the designed exit-78 gate outcome)"
     return 1
   fi
   check_web_journal || return 1
@@ -342,9 +384,36 @@ verify_services() {
   return 0
 }
 
-stop_services_quiet() {
-  systemctl stop "$WEB_UNIT" >/dev/null 2>&1 || true
-  systemctl stop "$HELPER_UNIT" >/dev/null 2>&1 || true
+# Stop Web, then Helper, and CONFIRM both are really not active before any
+# rename is allowed. A failed/timed-out stop is a hard failure: the caller
+# must not move directories while a service may still use the app tree.
+STOP_TIMEOUT="${MIROLI_STOP_TIMEOUT:-30}"
+stop_services_checked() {
+  local unit state waited=0
+  for unit in "$WEB_UNIT" "$HELPER_UNIT"; do
+    if ! timeout "$STOP_TIMEOUT" systemctl stop "$unit"; then
+      fail "systemctl stop $unit failed or timed out after ${STOP_TIMEOUT}s; refusing to switch while the service may still use $APP_DIR"
+      return 1
+    fi
+  done
+  while [ $waited -le "$STOP_TIMEOUT" ]; do
+    local all_stopped=1
+    for unit in "$WEB_UNIT" "$HELPER_UNIT"; do
+      state="$(unit_state "$unit")"
+      case "$state" in
+        inactive|failed) ;;
+        *) all_stopped=0 ;;
+      esac
+    done
+    if [ "$all_stopped" = "1" ]; then
+      pass "both units confirmed stopped (Web, Helper are not active)"
+      return 0
+    fi
+    sleep 1
+    waited=$((waited + 1))
+  done
+  fail "units still active after stop (Web=$(unit_state "$WEB_UNIT"), Helper=$(unit_state "$HELPER_UNIT")); refusing to switch"
+  return 1
 }
 
 start_services_quiet() {
@@ -360,7 +429,13 @@ start_services_quiet() {
 # $1 = directory to move into place, $2 = where the outgoing app goes.
 swap_to() {
   local target="$1" aside="$2"
-  stop_services_quiet
+  if ! stop_services_checked; then
+    fail "rename NOT performed: the active tree stays at $APP_DIR untouched"
+    if ! start_services_quiet; then
+      warn "attempting to restart the services after the aborted stop failed; check systemctl status manually"
+    fi
+    return 1
+  fi
   RESTORE_DIR="$aside"
   if ! mv "$APP_DIR" "$aside"; then
     fail "cannot move the active tree aside to $aside"
@@ -659,6 +734,11 @@ rollback_to() {
   local displaced="$BACKUPS_DIR/$(detect_app_sha)-displaced-$(date '+%Y%m%d%H%M%S')"
   [ -n "$(detect_app_sha)" ] || displaced="$BACKUPS_DIR/unknown-displaced-$(date '+%Y%m%d%H%M%S')"
   PHASE="swapping"
+  OP_KIND="rollback"
+  OP_SHA="$expected"
+  OP_DIR="$target"
+  OUT_SHA="$(detect_app_sha)"
+  OUT_ASIDE="$displaced"
   CURRENT_SHA="${CURRENT_SHA:-}"
   state_set
   if ! swap_to "$target" "$displaced"; then
@@ -679,6 +759,46 @@ rollback_to() {
 }
 
 # --- recovery from an interrupted run ------------------------------------------------
+# An operation that reached the rename phase records, BEFORE touching any
+# tree: OP_SHA/OP_DIR (target being installed), OUT_SHA (the version that
+# was active -- and verified -- before the operation), OUT_ASIDE (where the
+# outgoing tree goes), OP_KIND and BASE_WEB_MODE. PHASE stays "swapping"
+# until the new version passed ALL health checks and the success state was
+# written. Existence of $APP_DIR therefore proves nothing: recovery decides
+# from (recorded operation, actual SHA of $APP_DIR) and always returns to
+# the last verified version unless that tree is intact in place already.
+recovery_stop() {
+  stop "automatic recovery is not safe; nothing further was moved or deleted:"
+  stop "  $1"
+  stop "  inspect: ls -la $RELEASES_DIR $BACKUPS_DIR; cat $STATE_FILE"
+  stop "  manual recovery: move a known-good tree (check its .miroli-release) into $APP_DIR, then systemctl start $HELPER_UNIT $WEB_UNIT and verify per docs/deployment/production-update.md"
+  PHASE="swapping"
+  state_set
+  return 1
+}
+
+# verify_restored: start services on the tree now in $APP_DIR and run the
+# full health checks. On failure the state stays "swapping" so the next run
+# retries recovery instead of believing the operation succeeded.
+verify_restored() {
+  if ! start_services_quiet; then
+    fail "services did not start on the restored tree"
+    return 1
+  fi
+  verify_services
+}
+
+# finish_recovery <restored-sha> <current-prev-dir-or-empty> <current-prev-sha>
+finish_recovery() {
+  CURRENT_SHA="$1"
+  PREV_DIR="$2"
+  PREV_SHA="$3"
+  PHASE="idle"
+  clear_op
+  state_set
+  pass "recovery complete: running verified version $1"
+}
+
 reconcile_interrupted() {
   load_state
   local d
@@ -687,33 +807,121 @@ reconcile_interrupted() {
     warn "discarding incomplete staging directory from an interrupted run: $d"
     rm -rf "$d"
   done
-  if [ -d "$APP_DIR" ]; then
-    if [ "${PHASE:-idle}" = "swapping" ]; then
-      warn "previous run was interrupted during the switch, but $APP_DIR exists; marking the state idle (verify with --status)"
-      PHASE="idle"
-      CURRENT_SHA="$(detect_app_sha)"
-      state_set
+  if [ "${PHASE:-idle}" != "swapping" ]; then
+    return 0
+  fi
+  warn "found an unfinished operation (phase=swapping, kind=${OP_KIND:-unknown}, target=${OP_SHA:-unknown}); running crash recovery"
+  local out_sha="${OUT_SHA:-$CURRENT_SHA}"
+  local out_aside="${OUT_ASIDE:-$PREV_DIR}"
+  local app_sha=""
+  [ -d "$APP_DIR" ] && app_sha="$(detect_app_sha)"
+
+  # Case 1: crash between the two renames -- app path missing, the outgoing
+  # (verified) tree sits at OUT_ASIDE. Restore it if intact.
+  if [ ! -d "$APP_DIR" ]; then
+    if [ -z "$out_aside" ] || [ ! -d "$out_aside" ]; then
+      recovery_stop "$APP_DIR is missing and the previous tree is not at ${out_aside:-<unset>}"
+      return 1
+    fi
+    if [ "$(marker_sha "$out_aside")" != "$out_sha" ]; then
+      recovery_stop "previous tree at $out_aside does not carry the expected marker $out_sha (found '$(marker_sha "$out_aside")')"
+      return 1
+    fi
+    if ! check_release_tree "$out_aside"; then
+      recovery_stop "previous tree at $out_aside is damaged (entrypoints/native addon)"
+      return 1
+    fi
+    warn "restoring the verified previous version $out_sha from $out_aside"
+    if ! stop_services_checked; then
+      recovery_stop "services could not be confirmed stopped; refusing to rename during recovery"
+      return 1
+    fi
+    if ! mv "$out_aside" "$APP_DIR"; then
+      recovery_stop "rename of $out_aside into $APP_DIR failed"
+      return 1
+    fi
+    if ! verify_restored; then
+      recovery_stop "restored previous version $out_sha did not pass health checks"
+      return 1
+    fi
+    if [ "${OP_KIND:-}" = "rollback" ]; then
+      finish_recovery "$out_sha" "${OP_DIR:-}" "${OP_SHA:-}"
+    else
+      finish_recovery "$out_sha" "" ""
     fi
     return 0
   fi
-  fail "$APP_DIR is missing (interrupted previous run?)"
-  if [ -n "${PREV_DIR:-}" ] && [ -d "$PREV_DIR" ]; then
-    warn "restoring the previous version from $PREV_DIR"
-    if mv "$PREV_DIR" "$APP_DIR"; then
-      CURRENT_SHA="$PREV_SHA"
-      PREV_SHA=""
-      PREV_DIR=""
-      PHASE="idle"
-      state_set
-      stop_services_quiet
-      start_services_quiet || warn "services did not start during recovery; check systemctl status"
-      pass "recovered: previous version restored and services restarted"
-      return 0
+
+  # Case 2: the outgoing verified version is (still/again) in place and the
+  # target was never installed. Nothing was switched: just bring the
+  # services back up healthy and close the operation as aborted.
+  if is_sha "$app_sha" && [ "$app_sha" = "$out_sha" ]; then
+    if ! check_release_tree "$APP_DIR"; then
+      recovery_stop "the tree at $APP_DIR claims to be $out_sha but is damaged"
+      return 1
     fi
+    warn "the target version was never installed; $APP_DIR is still the verified $out_sha"
+    if ! verify_restored; then
+      recovery_stop "the still-active version $out_sha did not pass health checks (services may have been left stopped by the interrupted run)"
+      return 1
+    fi
+    if [ "${OP_KIND:-}" = "rollback" ]; then
+      finish_recovery "$out_sha" "${PREV_DIR:-}" "${PREV_SHA:-}"
+    else
+      finish_recovery "$out_sha" "" ""
+    fi
+    return 0
   fi
-  stop "no intact previous version to restore from; manual recovery required:"
-  stop "  ls -la $RELEASES_DIR $BACKUPS_DIR"
-  stop "  then move the last known-good tree into place and start both units by hand"
+
+  # Case 3: crash after the second rename / after Helper start / after Web
+  # start / after both, before success was recorded. $APP_DIR holds the
+  # operation target, which was NEVER confirmed healthy: move it aside
+  # (preserved, not deleted) and restore the verified outgoing tree.
+  if is_sha "$app_sha" && [ -n "${OP_SHA:-}" ] && [ "$app_sha" = "$OP_SHA" ]; then
+    if [ -z "$out_aside" ] || [ ! -d "$out_aside" ]; then
+      recovery_stop "unverified new version $app_sha is in place but the previous tree is missing at ${out_aside:-<unset>}; leaving both untouched"
+      return 1
+    fi
+    if [ "$(marker_sha "$out_aside")" != "$out_sha" ]; then
+      recovery_stop "unverified new version $app_sha is in place but the previous tree at $out_aside has the wrong marker (want $out_sha, found '$(marker_sha "$out_aside")'); leaving both untouched"
+      return 1
+    fi
+    if ! check_release_tree "$out_aside"; then
+      recovery_stop "unverified new version $app_sha is in place but the previous tree at $out_aside is damaged; leaving both untouched"
+      return 1
+    fi
+    warn "unverified version $app_sha is in place; restoring the verified previous version $out_sha"
+    if ! stop_services_checked; then
+      recovery_stop "services could not be confirmed stopped; refusing to rename during recovery"
+      return 1
+    fi
+    local unverified_aside="$BACKUPS_DIR/$app_sha-unverified-$(date '+%Y%m%d%H%M%S')"
+    if ! mv "$APP_DIR" "$unverified_aside"; then
+      recovery_stop "cannot move the unverified tree aside to $unverified_aside"
+      return 1
+    fi
+    if ! mv "$out_aside" "$APP_DIR"; then
+      warn "restore rename failed; putting the unverified tree back to avoid an empty app path"
+      mv "$unverified_aside" "$APP_DIR" || true
+      recovery_stop "cannot move $out_aside into $APP_DIR"
+      return 1
+    fi
+    if ! verify_restored; then
+      recovery_stop "restored previous version $out_sha did not pass health checks (unverified tree preserved at $unverified_aside)"
+      return 1
+    fi
+    warn "unverified version $app_sha preserved at $unverified_aside"
+    if [ "${OP_KIND:-}" = "rollback" ]; then
+      finish_recovery "$out_sha" "$unverified_aside" "$app_sha"
+    else
+      finish_recovery "$out_sha" "" ""
+    fi
+    return 0
+  fi
+
+  # Case 4: anything else (unknown SHA, SHA matching neither the recorded
+  # outgoing nor the target) -- refuse to guess.
+  recovery_stop "active tree SHA '${app_sha:-unknown}' matches neither the recorded outgoing version '$out_sha' nor the operation target '${OP_SHA:-<unset>}'; refusing to guess which version is trustworthy"
   return 1
 }
 
@@ -832,10 +1040,19 @@ do_update() {
   PREV_SHA="$current_sha"
   PREV_DIR="$prev_dir"
   PHASE="swapping"
+  OP_KIND="update"
+  OP_SHA="$TARGET_SHA"
+  OP_DIR="$RELEASES_DIR/$TARGET_SHA"
+  OUT_SHA="$current_sha"
+  OUT_ASIDE="$prev_dir"
   state_set
   if ! swap_to "$RELEASES_DIR/$TARGET_SHA" "$prev_dir"; then
-    fail "switch to the new version failed during rename"
+    fail "switch to the new version failed during rename; the active tree was not switched (see above)"
     PHASE="idle"
+    CURRENT_SHA="$current_sha"
+    PREV_SHA=""
+    PREV_DIR=""
+    clear_op
     state_set
     return 1
   fi
@@ -852,6 +1069,7 @@ do_update() {
     PREV_SHA="$current_sha"
     PREV_DIR="$prev_dir"
     PHASE="idle"
+    clear_op
     state_set
     if ! protected_unchanged; then
       stop "protected configuration changed during the update (the new version is already running; investigate before any further update)"
@@ -862,12 +1080,12 @@ do_update() {
     return 0
   fi
   fail "new version $TARGET_SHA did not become healthy; rolling back automatically"
-  stop_services_quiet
   if rollback_to "$prev_dir" "$current_sha"; then
     CURRENT_SHA="$current_sha"
     PREV_SHA=""
     PREV_DIR=""
     PHASE="idle"
+    clear_op
     state_set
     warn "automatic rollback succeeded; the failed release is preserved for diagnostics"
     warn "diagnostics: journalctl -u $HELPER_UNIT -u $WEB_UNIT --since '-30 min' --no-pager"
@@ -876,8 +1094,8 @@ do_update() {
   stop "automatic rollback also failed; nothing further was deleted"
   stop "inspect: systemctl status $HELPER_UNIT $WEB_UNIT; ls -la $RELEASES_DIR $BACKUPS_DIR"
   stop "manual recovery: move a known-good tree from releases/backups into $APP_DIR, then start both units"
-  PHASE="idle"
-  state_set
+  # Leave PHASE=swapping with the recorded operation intact: the next run
+  # (or manual inspection) sees that this switch never succeeded.
   return 1
 }
 
@@ -926,6 +1144,7 @@ do_rollback() {
       stop "inspect: systemctl status $HELPER_UNIT $WEB_UNIT; ls -la $RELEASES_DIR $BACKUPS_DIR"
     fi
     PHASE="idle"
+    clear_op
     state_set
     return 1
   fi
@@ -933,6 +1152,7 @@ do_rollback() {
   PREV_SHA=""
   PREV_DIR=""
   PHASE="idle"
+  clear_op
   state_set
   if ! protected_unchanged; then
     stop "protected configuration changed during rollback; investigate before any further update"

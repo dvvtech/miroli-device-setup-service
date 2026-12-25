@@ -10,7 +10,7 @@ Stage 2.2.2 добавляет Linux `SO_PEERCRED` в основной Unix sock
 
 > **Актуальное состояние (Stage 4K-E):** разделы Stage 1–2 ниже — история разработки mock-каркаса и не описывают текущий production-контур. На момент Stage 4K-E реализованы D-Bus-адаптер NetworkManager в привилегированном helper (от root, группа `miroli-helper`), production systemd units с автозапуском и восстановлением (D10) и deployment-документация; при этом `systemctl enable` и любая проверка на устройстве в рамках Stage 4K-E не выполнялись, а этот README не разрешает deployment. Актуальные документы: [deployment readiness plan](docs/deployment/stage4g-deployment-readiness.md), [решения владельца](docs/deployment/stage4h-owner-decisions.md), [systemd artifacts](systemd/README.md).
 
-Повторное (не первое) обновление production-установки с рабочей станции по SSH — `scripts/deploy-update.sh --host <pi> --ref <tag|full-sha>` (и `--rollback` / `--status`): см. [production update](docs/deployment/production-update.md). Первичная установка — только по [Stage 4O](docs/deployment/stage4o-deployment-execution-plan.md).
+Повторное (не первое) обновление production-установки с рабочей станции по SSH — `scripts/deploy-update.sh --host <pi> --user dvv --ref <tag|full-sha>` (и `--rollback` / `--status`; `dvv` — пользователь по умолчанию, remote-агент запускается через sudo, файлы передаются в `/tmp`): см. [production update](docs/deployment/production-update.md). Первичная установка — только по [Stage 4O](docs/deployment/stage4o-deployment-execution-plan.md).
 
 ## Stage 2.1: локальная разработка
 

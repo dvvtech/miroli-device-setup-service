@@ -7,9 +7,10 @@
 # always matches this orchestrator, and rollback works even when the new
 # release on the device is broken).
 #
-#   ./scripts/deploy-update.sh --host 192.168.0.189 --ref v1.1.0
-#   ./scripts/deploy-update.sh --host 192.168.0.189 --rollback
-#   ./scripts/deploy-update.sh --host 192.168.0.189 --status
+#   ./scripts/deploy-update.sh --host 192.168.0.189 --user dvv --ref v1.1.0
+#   ./scripts/deploy-update.sh --host 192.168.0.189 --user dvv --rollback
+#   ./scripts/deploy-update.sh --host 192.168.0.189 --user dvv --status
+# (--user dvv is the default; the remote agent runs via sudo.)
 #
 # Safety properties (see docs/deployment/production-update.md):
 #   - requires a clean git working tree;
@@ -31,7 +32,7 @@ DEFAULT_REPO="$(dirname "$SCRIPT_DIR")"
 REMOTE_SCRIPT_SRC="$SCRIPT_DIR/deploy-update-remote.sh"
 
 HOST=""
-USER_NAME="${MIROLI_SSH_USER:-root}"
+USER_NAME="${MIROLI_SSH_USER:-dvv}"
 REF=""
 ACTION="update"
 KEEP_RELEASES=3
@@ -54,7 +55,10 @@ Usage:
   --ref     release tag (e.g. v1.1.0) or full 40-character commit SHA;
             branch names are refused
   --keep    how many releases to retain on the device (default 3, min 2)
-  --user    SSH user (default: $MIROLI_SSH_USER or root)
+  --user    SSH user (default: $MIROLI_SSH_USER or dvv, the production user;
+            the remote agent is then started via sudo -- passwordless when
+            available, otherwise interactively on a tty; set
+            MIROLI_SUDO_INTERACTIVE=1 to assert a tty indirectly, e.g. tmux)
   --repo    repository to release from (default: this script's repository)
 EOF
 }
@@ -100,10 +104,16 @@ if [ "$ACTION" != "update" ] && [ -n "$REF" ]; then
   exit 2
 fi
 
-ROOT="${MIROLI_ROOT:-/opt/miroli}"
-REMOTE_INCOMING="$ROOT/.deploy/incoming-$(date '+%Y%m%d%H%M%S')-$$"
+# Files are transferred as the (unprivileged) SSH user into a user-writable
+# /tmp directory on the device; only the remote agent itself runs via sudo.
+# MIROLI_INCOMING_BASE exists for the local test harness (redirects the base
+# into a sandbox); production uses the default /tmp path.
+REMOTE_INCOMING="${MIROLI_INCOMING_BASE:-/tmp/miroli-deploy}-$(date '+%Y%m%d%H%M%S')-$$"
+REMOTE_CREATED=""
 SSH_OPTS=(-o "ConnectTimeout=${MIROLI_SSH_TIMEOUT:-15}" -o ServerAliveInterval=5 -o ServerAliveCountMax=6)
 TARGET="${USER_NAME}@${HOST}"
+SUDO_PREFIX=""
+SSH_TTY=0
 
 sha256_file() {
   if command -v sha256sum >/dev/null 2>&1; then
@@ -141,20 +151,50 @@ resolve_ref() {
   printf '%s\n' "$sha"
 }
 
+# Decide how the remote agent gets root. The sudo password is NEVER read by
+# this script, passed in arguments/env, or logged: passwordless sudo is
+# probed with `sudo -n true`; otherwise the agent is started with plain
+# `sudo` over an allocated tty and sudo prompts the operator directly.
+prepare_sudo() {
+  if [ "$USER_NAME" = "root" ]; then
+    SUDO_PREFIX=""
+    return 0
+  fi
+  if ssh "${SSH_OPTS[@]}" "$TARGET" 'sudo -n true' </dev/null >/dev/null 2>&1; then
+    SUDO_PREFIX="sudo -n"
+    pass "passwordless sudo verified for $USER_NAME on $HOST"
+    return 0
+  fi
+  if [ -t 0 ] || [ "${MIROLI_SUDO_INTERACTIVE:-0}" = "1" ]; then
+    SUDO_PREFIX="sudo"
+    SSH_TTY=1
+    warn "sudo for $USER_NAME needs a password: the remote agent will run under interactive sudo (tty) -- you may be prompted for the sudo password; it is never passed through this script"
+    return 0
+  fi
+  stop "sudo -n failed for $USER_NAME on $HOST and no interactive terminal is available; run this script from a terminal (interactive sudo prompt), set MIROLI_SUDO_INTERACTIVE=1 under a tty wrapper, or arrange passwordless sudo for $USER_NAME"
+  return 1
+}
+
 run_remote() {
   local sha="${1:-}" bundle_sha="${2:-}" bundle_remote="${3:-}"
-  # The remote script is copied first (see main flow), then executed.
-  ssh "${SSH_OPTS[@]}" "$TARGET" \
-    "bash '$REMOTE_INCOMING/deploy-update-remote.sh' '$ACTION' '$sha' '$bundle_sha' '$bundle_remote' '$KEEP_RELEASES'"
+  # The remote script is copied first (see main flow), then executed as root.
+  local tty_flag=""
+  [ "$SSH_TTY" = "1" ] && tty_flag="-tt"
+  ssh $tty_flag "${SSH_OPTS[@]}" "$TARGET" \
+    "$SUDO_PREFIX bash '$REMOTE_INCOMING/deploy-update-remote.sh' '$ACTION' '$sha' '$bundle_sha' '$bundle_remote' '$KEEP_RELEASES'"
 }
 
 cleanup_remote_incoming() {
-  ssh "${SSH_OPTS[@]}" "$TARGET" "rm -rf '$REMOTE_INCOMING'" >/dev/null 2>&1 || true
+  if [ -n "$REMOTE_CREATED" ]; then
+    ssh "${SSH_OPTS[@]}" "$TARGET" "rm -rf '$REMOTE_INCOMING'" </dev/null >/dev/null 2>&1 || true
+    REMOTE_CREATED=""
+  fi
 }
 
 WORK_TMP=""
 cleanup_local() {
   [ -n "$WORK_TMP" ] && rm -rf "$WORK_TMP"
+  cleanup_remote_incoming
 }
 trap cleanup_local EXIT INT TERM
 
@@ -200,6 +240,11 @@ main() {
   if ! ssh "${SSH_OPTS[@]}" "$TARGET" "mkdir -p '$REMOTE_INCOMING' && chmod 0700 '$REMOTE_INCOMING'"; then
     fail "SSH to $TARGET failed (check reachability, key/agent and --user)"
     return 1
+  fi
+  REMOTE_CREATED=1
+  if ! prepare_sudo; then
+    cleanup_remote_incoming
+    return 2
   fi
   if ! scp "${SSH_OPTS[@]}" "$REMOTE_SCRIPT_SRC" "$TARGET:$REMOTE_INCOMING/deploy-update-remote.sh"; then
     fail "cannot transfer the remote agent"

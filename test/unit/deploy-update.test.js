@@ -182,11 +182,25 @@ function makeSandbox() {
     "    esac; exit 0 ;;",
     "  stop)",
     '    case "$unit" in',
-    '      miroli-helper.service) echo 0 > "$S/helper.active" ;;',
-    '      miroli-setup-web.service) echo 0 > "$S/web.active"; echo 0 > "$S/web.status"; echo success > "$S/web.result" ;;',
+    '      miroli-helper.service)',
+    '        [ -f "$S/stopfail-helper" ] && { echo "Failed to stop helper" >&2; exit 1; }',
+    '        [ -f "$S/stophang-helper" ] && exit 0',
+    '        echo 0 > "$S/helper.active" ;;',
+    '      miroli-setup-web.service)',
+    '        [ -f "$S/stopfail-web" ] && { echo "Failed to stop web" >&2; exit 1; }',
+    '        [ -f "$S/stophang-web" ] && exit 0',
+    '        echo 0 > "$S/web.active"; echo 0 > "$S/web.status"; echo success > "$S/web.result" ;;',
     "    esac; exit 0 ;;",
     "esac",
     "exit 0",
+  ]);
+  stub("sudo", [
+    'if [ -f "$MIROLI_TEST_STATE/sudodenied" ]; then echo "sudo: a password is required" >&2; exit 1; fi',
+    'if [ "$1" = "-n" ]; then',
+    '  [ -f "$MIROLI_TEST_STATE/sudopassrequired" ] && exit 1',
+    "  shift",
+    "fi",
+    'exec "$@"',
   ]);
   stub("journalctl", [
     'for a in "$@"; do case "$a" in *helper*) cat "$MIROLI_TEST_STATE/journal-helper.txt" 2>/dev/null; exit 0 ;; *web*) cat "$MIROLI_TEST_STATE/journal-web.txt" 2>/dev/null; exit 0 ;; esac; done',
@@ -249,13 +263,53 @@ function makeSandbox() {
     MIROLI_DEPLOY_SANDBOX: "1",
     MIROLI_POST_START_SETTLE: "0",
     MIROLI_HELPER_TIMEOUT: "10",
+    MIROLI_STOP_TIMEOUT: "3",
+    MIROLI_INCOMING_BASE: bashPath(path.join(base, "tmp", "miroli-deploy")),
   };
 
-  function runClient(args) {
+  function runClient(args, extraEnv = {}) {
     const cmd = 'export PATH="$1:$PATH"; shift; exec bash "$@"';
     const r = spawnSync(BASH, ["-c", cmd, "-", bashPath(stubBin), bashPath(CLIENT_SCRIPT), "--repo", bashPath(repo), ...args],
-      { encoding: "utf8", env, timeout: 180000 });
+      { encoding: "utf8", env: { ...env, ...extraEnv }, timeout: 180000 });
     return { status: r.status, out: (r.stdout || "") + (r.stderr || "") };
+  }
+
+  // Builds a minimal but structurally valid app tree with a version marker.
+  function makeTree(dir, sha, ver = "V1") {
+    writeFile(path.join(dir, ".miroli-release"), sha + "\n");
+    writeFile(path.join(dir, "package.json"), JSON.stringify({ name: "miroli-device-setup-service", version: "0.1.0" }) + "\n");
+    writeFile(path.join(dir, "helper", "service", "helper-entry.js"), `// helper ${ver}\n`);
+    writeFile(path.join(dir, "src", "server", "production-main.js"), `// web ${ver}\n`);
+    writeFile(path.join(dir, "build", "Release", "peer_credentials.node"), "fake-addon");
+  }
+
+  // Writes the device state of an interrupted update operation and returns
+  // the important paths, for crash-recovery fixtures.
+  function crashFixture({ appSha, prevSha, prevIntact = true, services = {} }) {
+    const prevDir = path.join(root, "releases", prevSha);
+    makeTree(prevDir, prevSha, "V1");
+    if (!prevIntact) fs.rmSync(path.join(prevDir, "helper", "service", "helper-entry.js"));
+    if (appSha) makeTree(appDir, appSha, appSha === prevSha ? "V1" : "V2");
+    fs.writeFileSync(path.join(stateDir, "helper.active"), String(services.helper ?? 0));
+    fs.writeFileSync(path.join(stateDir, "web.active"), String(services.web ?? 0));
+    if (services.webMode) {
+      fs.writeFileSync(path.join(stateDir, "webmode"), services.webMode);
+      fs.writeFileSync(path.join(stateDir, "web.status"), services.webMode === "gated78" ? "78" : "0");
+    }
+    writeFile(path.join(root, ".deploy", "state"), [
+      `CURRENT_SHA=${prevSha}`,
+      `PREV_SHA=${prevSha}`,
+      `PREV_DIR=${bashPath(prevDir)}`,
+      "PHASE=swapping",
+      "OP_KIND=update",
+      `OP_SHA=${appSha && appSha !== prevSha ? appSha : NEW_SHA}`,
+      `OP_DIR=${bashPath(path.join(root, "releases", NEW_SHA))}`,
+      `OUT_SHA=${prevSha}`,
+      `OUT_ASIDE=${bashPath(prevDir)}`,
+      `BASE_WEB_MODE=${services.webMode ?? "gated78"}`,
+      "",
+    ].join("\n"));
+    return { prevDir };
   }
 
   const treeSha = (dir) => {
@@ -271,7 +325,7 @@ function makeSandbox() {
     return m;
   };
 
-  return { base, repo, root, appDir, etcDir, unitsDir, nmDir, stateDir, stubBin, OLD_SHA, NEW_SHA, runClient, treeSha, readState, protectedHashes, git };
+  return { base, repo, root, appDir, etcDir, unitsDir, nmDir, stateDir, stubBin, OLD_SHA, NEW_SHA, runClient, treeSha, readState, protectedHashes, git, makeTree, crashFixture };
 }
 
 const skip = !BASH;
@@ -480,4 +534,139 @@ test("status on a healthy install reports versions and services", opts, () => {
   assert.match(r.out, new RegExp(`current_sha=${s.OLD_SHA}`, "u"));
   assert.match(r.out, /helper=active/u);
   assert.ok(!r.out.includes("SECRET_SENTINEL"));
+});
+
+// --- v1.1: SSH user dvv + sudo ------------------------------------------------
+
+test("update as SSH user dvv runs the remote agent via passwordless sudo", opts, () => {
+  const s = makeSandbox();
+  const r = s.runClient(["--host", "192.168.0.189", "--user", "dvv", "--ref", "v1.1.0"]);
+  assert.equal(r.status, 0, r.out);
+  assert.match(r.out, /passwordless sudo verified for dvv/u);
+  assert.equal(s.treeSha(s.appDir), s.NEW_SHA);
+  // Incoming files went to the user-writable temp area, not /opt/miroli.
+  assert.ok(!r.out.includes(".deploy/incoming"), "incoming dir must not be under /opt/miroli");
+});
+
+test("sudo requiring a password falls back to the interactive tty path", opts, () => {
+  const s = makeSandbox();
+  fs.writeFileSync(path.join(s.stateDir, "sudopassrequired"), "1"); // sudo -n fails
+  const r = s.runClient(["--host", "h", "--user", "dvv", "--ref", "v1.1.0"], { MIROLI_SUDO_INTERACTIVE: "1" });
+  assert.equal(r.status, 0, r.out);
+  assert.match(r.out, /interactive sudo/u);
+  assert.equal(s.treeSha(s.appDir), s.NEW_SHA);
+});
+
+test("sudo denied: update fails without changing the device", opts, () => {
+  const s = makeSandbox();
+  fs.writeFileSync(path.join(s.stateDir, "sudodenied"), "1");
+  const before = s.protectedHashes();
+  const r = s.runClient(["--host", "h", "--user", "dvv", "--ref", "v1.1.0"], { MIROLI_SUDO_INTERACTIVE: "1" });
+  assert.notEqual(r.status, 0, r.out);
+  assert.equal(s.treeSha(s.appDir), s.OLD_SHA);
+  assert.deepEqual(s.protectedHashes(), before);
+  assert.ok(!fs.existsSync(path.join(s.root, "releases", s.NEW_SHA)), "no release may be built without root");
+  assert.equal(fs.readFileSync(path.join(s.stateDir, "helper.active"), "utf8").trim(), "1");
+});
+
+// --- v1.1: checked stop before rename ------------------------------------------
+
+for (const [name, marker] of [["Web", "stopfail-web"], ["Helper", "stopfail-helper"], ["Web hangs active", "stophang-web"]]) {
+  test(`systemctl stop failure (${name}) forbids the rename; active tree untouched`, opts, () => {
+    const s = makeSandbox();
+    fs.writeFileSync(path.join(s.stateDir, marker), "1");
+    if (marker === "stophang-web") {
+      // A hanging stop is only observable when Web is really active
+      // (gates-off Web is already inactive, so there is nothing to hang).
+      fs.writeFileSync(path.join(s.stateDir, "webmode"), "active");
+      fs.writeFileSync(path.join(s.stateDir, "web.active"), "1");
+      fs.writeFileSync(path.join(s.stateDir, "web.status"), "0");
+    }
+    const r = s.runClient(["--host", "h", "--ref", "v1.1.0"]);
+    assert.notEqual(r.status, 0, r.out);
+    assert.match(r.out, /rename NOT performed|refusing to switch/u);
+    assert.equal(s.treeSha(s.appDir), s.OLD_SHA);
+    assert.match(fs.readFileSync(path.join(s.appDir, "helper", "service", "helper-entry.js"), "utf8"), /V1/u);
+    assert.ok(!fs.existsSync(path.join(s.root, "releases", s.OLD_SHA)), "outgoing tree must not have been moved aside");
+  });
+}
+
+// --- v1.1: crash recovery ---------------------------------------------------------
+
+test("crash after second rename (before Helper start): unverified new version is replaced by the verified previous", opts, () => {
+  const s = makeSandbox();
+  s.crashFixture({ appSha: s.NEW_SHA, prevSha: s.OLD_SHA, services: { helper: 0, web: 0, webMode: "gated78" } });
+  const r = s.runClient(["--host", "h", "--status"]);
+  assert.equal(r.status, 0, r.out);
+  assert.match(r.out, /unfinished operation.*crash recovery|restoring the verified previous/u);
+  assert.equal(s.treeSha(s.appDir), s.OLD_SHA);
+  assert.match(fs.readFileSync(path.join(s.appDir, "helper", "service", "helper-entry.js"), "utf8"), /V1/u);
+  assert.equal(fs.readFileSync(path.join(s.stateDir, "helper.active"), "utf8").trim(), "1", "restored version is healthy/running");
+  const backups = fs.readdirSync(path.join(s.root, "backups"));
+  assert.ok(backups.some((b) => b.includes("unverified")), `unverified tree preserved: ${backups}`);
+  assert.equal(s.readState().PHASE, "idle");
+  assert.equal(s.readState().CURRENT_SHA, s.OLD_SHA);
+});
+
+test("crash after Helper start (before Web): recovery still restores the verified previous version", opts, () => {
+  const s = makeSandbox();
+  s.crashFixture({ appSha: s.NEW_SHA, prevSha: s.OLD_SHA, services: { helper: 1, web: 0, webMode: "gated78" } });
+  const r = s.runClient(["--host", "h", "--status"]);
+  assert.equal(r.status, 0, r.out);
+  assert.equal(s.treeSha(s.appDir), s.OLD_SHA);
+  assert.equal(fs.readFileSync(path.join(s.stateDir, "helper.active"), "utf8").trim(), "1");
+});
+
+test("crash after Web start (both running, success not recorded): recovery restores the verified previous version", opts, () => {
+  const s = makeSandbox();
+  s.crashFixture({ appSha: s.NEW_SHA, prevSha: s.OLD_SHA, services: { helper: 1, web: 1, webMode: "active" } });
+  fs.writeFileSync(path.join(s.stateDir, "web.status"), "0");
+  const r = s.runClient(["--host", "h", "--status"]);
+  assert.equal(r.status, 0, r.out);
+  assert.equal(s.treeSha(s.appDir), s.OLD_SHA);
+  assert.equal(fs.readFileSync(path.join(s.stateDir, "helper.active"), "utf8").trim(), "1");
+  assert.equal(fs.readFileSync(path.join(s.stateDir, "web.active"), "utf8").trim(), "1", "Web outcome (active) preserved for the restored version");
+});
+
+test("crash recovery with a damaged previous tree: STOP, both trees preserved", opts, () => {
+  const s = makeSandbox();
+  const { prevDir } = s.crashFixture({ appSha: s.NEW_SHA, prevSha: s.OLD_SHA, prevIntact: false, services: { helper: 0, web: 0 } });
+  const r = s.runClient(["--host", "h", "--status"]);
+  assert.notEqual(r.status, 0, r.out);
+  assert.match(r.out, /STOP: automatic recovery is not safe/u);
+  assert.equal(s.treeSha(s.appDir), s.NEW_SHA, "unverified tree left in place, not deleted/moved");
+  assert.ok(fs.existsSync(prevDir), "damaged previous tree left untouched");
+});
+
+test("crash recovery with a missing previous tree: STOP, unverified tree preserved", opts, () => {
+  const s = makeSandbox();
+  const { prevDir } = s.crashFixture({ appSha: s.NEW_SHA, prevSha: s.OLD_SHA, services: { helper: 0, web: 0 } });
+  fs.rmSync(prevDir, { recursive: true, force: true });
+  const r = s.runClient(["--host", "h", "--status"]);
+  assert.notEqual(r.status, 0, r.out);
+  assert.match(r.out, /STOP: automatic recovery is not safe/u);
+  assert.equal(s.treeSha(s.appDir), s.NEW_SHA);
+});
+
+test("crash recovery with an unknown active SHA: STOP, nothing touched", opts, () => {
+  const s = makeSandbox();
+  s.crashFixture({ appSha: s.NEW_SHA, prevSha: s.OLD_SHA, services: { helper: 1, web: 0 } });
+  fs.writeFileSync(path.join(s.appDir, ".miroli-release"), "not-a-sha\n");
+  const entryBefore = fs.readFileSync(path.join(s.appDir, "helper", "service", "helper-entry.js"), "utf8");
+  const r = s.runClient(["--host", "h", "--status"]);
+  assert.notEqual(r.status, 0, r.out);
+  assert.match(r.out, /matches neither the recorded outgoing/u);
+  assert.equal(fs.readFileSync(path.join(s.appDir, "helper", "service", "helper-entry.js"), "utf8"), entryBefore);
+});
+
+test("crash before any rename (old version in place, services stopped): services are verified, operation closed as aborted", opts, () => {
+  const s = makeSandbox();
+  s.crashFixture({ appSha: s.OLD_SHA, prevSha: s.OLD_SHA, services: { helper: 0, web: 0, webMode: "gated78" } });
+  // OP_SHA points at NEW (target never installed); the fixture's state has
+  // OUT_SHA == app sha, which is the pre-rename crash case.
+  const r = s.runClient(["--host", "h", "--status"]);
+  assert.equal(r.status, 0, r.out);
+  assert.equal(s.treeSha(s.appDir), s.OLD_SHA);
+  assert.equal(fs.readFileSync(path.join(s.stateDir, "helper.active"), "utf8").trim(), "1", "services brought back healthy");
+  assert.equal(s.readState().PHASE, "idle");
 });
