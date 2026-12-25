@@ -427,28 +427,69 @@ start_services_quiet() {
 
 # stop -> rename app aside -> rename target into place -> start.
 # $1 = directory to move into place, $2 = where the outgoing app goes.
+#
+# On failure this sets SWAP_RESTORED_VERIFIED=1 ONLY when the outgoing tree
+# is confirmed back at $APP_DIR with its expected SHA and the services pass
+# the full health checks. Callers may close the recorded operation
+# (PHASE=idle) only in that case; otherwise the operation state on disk
+# stays PHASE=swapping with OP_*/OUT_* intact so the next run's
+# reconcile_interrupted() can recover from the recorded operation.
+SWAP_RESTORED_VERIFIED=0
+confirm_outgoing_restored() {
+  local expected="$1"
+  SWAP_RESTORED_VERIFIED=0
+  if [ -z "$expected" ]; then
+    fail "outgoing SHA is unknown; cannot confirm any restored state"
+    return 1
+  fi
+  if [ ! -d "$APP_DIR" ]; then
+    fail "the outgoing tree is NOT back at $APP_DIR"
+    return 1
+  fi
+  if [ "$(detect_app_sha)" != "$expected" ]; then
+    fail "$APP_DIR holds SHA '$(detect_app_sha)', expected the outgoing $expected; not confirmed restored"
+    return 1
+  fi
+  if ! start_services_quiet; then
+    fail "services did not start on the restored outgoing tree"
+    return 1
+  fi
+  if ! verify_services; then
+    fail "restored outgoing tree did not pass health checks"
+    return 1
+  fi
+  SWAP_RESTORED_VERIFIED=1
+  pass "outgoing version $expected confirmed restored at $APP_DIR and healthy"
+  return 0
+}
+
 swap_to() {
   local target="$1" aside="$2"
+  local outgoing_sha
+  outgoing_sha="$(detect_app_sha)"
+  SWAP_RESTORED_VERIFIED=0
   if ! stop_services_checked; then
     fail "rename NOT performed: the active tree stays at $APP_DIR untouched"
-    if ! start_services_quiet; then
-      warn "attempting to restart the services after the aborted stop failed; check systemctl status manually"
-    fi
+    confirm_outgoing_restored "$outgoing_sha" || true
     return 1
   fi
   RESTORE_DIR="$aside"
   if ! mv "$APP_DIR" "$aside"; then
     fail "cannot move the active tree aside to $aside"
     RESTORE_DIR=""
-    start_services_quiet || true
+    confirm_outgoing_restored "$outgoing_sha" || true
     return 1
   fi
   if ! mv "$target" "$APP_DIR"; then
     fail "cannot move $target into place"
     if mv "$aside" "$APP_DIR"; then
-      warn "active tree restored after the failed rename"
+      warn "active tree renamed back after the failed rename; verifying it"
       RESTORE_DIR=""
-      start_services_quiet || true
+      confirm_outgoing_restored "$outgoing_sha" || true
+    else
+      fail "the reverse rename also FAILED; $APP_DIR is missing and the operation state is intentionally left untouched (PHASE=swapping)"
+      stop "preserved trees: outgoing=$aside target=$target app_path=$APP_DIR (currently absent)"
+      stop "next --status/--rollback/--ref run reconciles from the recorded operation; manual recovery if needed: check both trees above, move a known-good one into $APP_DIR, then start $HELPER_UNIT $WEB_UNIT"
     fi
     return 1
   fi
@@ -737,8 +778,16 @@ rollback_to() {
   OP_KIND="rollback"
   OP_SHA="$expected"
   OP_DIR="$target"
-  OUT_SHA="$(detect_app_sha)"
-  OUT_ASIDE="$displaced"
+  # Only overwrite OUT_* when the outgoing tree is actually in place. If
+  # $APP_DIR is already missing (a previous rename failed), the recorded
+  # OUT_SHA/OUT_ASIDE from the earlier operation still point at the
+  # preserved outgoing tree and must not be replaced by guesses.
+  local detected_sha
+  detected_sha="$(detect_app_sha)"
+  if [ -n "$detected_sha" ]; then
+    OUT_SHA="$detected_sha"
+    OUT_ASIDE="$displaced"
+  fi
   CURRENT_SHA="${CURRENT_SHA:-}"
   state_set
   if ! swap_to "$target" "$displaced"; then
@@ -1047,13 +1096,19 @@ do_update() {
   OUT_ASIDE="$prev_dir"
   state_set
   if ! swap_to "$RELEASES_DIR/$TARGET_SHA" "$prev_dir"; then
-    fail "switch to the new version failed during rename; the active tree was not switched (see above)"
-    PHASE="idle"
-    CURRENT_SHA="$current_sha"
-    PREV_SHA=""
-    PREV_DIR=""
-    clear_op
-    state_set
+    if [ "${SWAP_RESTORED_VERIFIED:-0}" = "1" ]; then
+      fail "switch failed during rename, but the previous version was confirmed restored and healthy"
+      PHASE="idle"
+      CURRENT_SHA="$current_sha"
+      PREV_SHA=""
+      PREV_DIR=""
+      clear_op
+      state_set
+    else
+      stop "switch failed during rename and the previous version could NOT be confirmed restored/healthy; operation state intentionally left PHASE=swapping with OP_*/OUT_* intact"
+      stop "paths: app=$APP_DIR outgoing=$prev_dir target=$RELEASES_DIR/$TARGET_SHA"
+      stop "recover with the next --status run (it reconciles from the recorded operation), or manually: move a known-good tree into $APP_DIR, then start $HELPER_UNIT $WEB_UNIT"
+    fi
     return 1
   fi
   # A legacy tree displaced on its first update gets the version marker so
@@ -1131,7 +1186,18 @@ do_rollback() {
   local displaced_current="$APP_DIR"
   CURRENT_SHA="$current_sha"
   if ! rollback_to "$PREV_DIR" "$PREV_SHA"; then
-    fail "rollback did not become healthy; attempting to return to $current_sha"
+    fail "rollback did not become healthy"
+    if [ "${SWAP_RESTORED_VERIFIED:-0}" = "1" ] && [ "$(detect_app_sha)" = "$current_sha" ]; then
+      # The outgoing (current) version never left, or was confirmed back,
+      # healthy: the rollback is aborted and may be closed as such. The
+      # previous-release pointer stays valid for a later retry.
+      PHASE="idle"
+      clear_op
+      state_set
+      fail "rollback aborted during rename; still running verified $current_sha (previous release preserved for a retry)"
+      return 1
+    fi
+    say "attempting to return to $current_sha"
     local back=""
     [ -f "$TMP_WORK/displaced.txt" ] && back="$(cat "$TMP_WORK/displaced.txt")"
     if [ -z "$back" ]; then
@@ -1139,13 +1205,15 @@ do_rollback() {
     fi
     if [ -n "$back" ] && [ -d "$back" ] && rollback_to "$back" "$current_sha"; then
       fail "returned to $current_sha; the previous version remains preserved for manual inspection"
+      PHASE="idle"
+      clear_op
+      state_set
     else
-      stop "return to $current_sha also failed; nothing further was deleted"
+      stop "return to $current_sha also failed; operation state intentionally left PHASE=swapping with OP_*/OUT_* intact"
+      stop "paths: app=$APP_DIR previous=$PREV_DIR displaced=$back"
       stop "inspect: systemctl status $HELPER_UNIT $WEB_UNIT; ls -la $RELEASES_DIR $BACKUPS_DIR"
+      stop "recover with the next --status run, or manually move a known-good tree into $APP_DIR and start both units"
     fi
-    PHASE="idle"
-    clear_op
-    state_set
     return 1
   fi
   CURRENT_SHA="$PREV_SHA"

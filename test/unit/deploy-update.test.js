@@ -202,6 +202,21 @@ function makeSandbox() {
     "fi",
     'exec "$@"',
   ]);
+  stub("mv", [
+    'S="$MIROLI_TEST_STATE"; src="$1"; dest="$2"; app="$MIROLI_APP_DIR"',
+    'mode=$(cat "$S/mvfail-mode" 2>/dev/null || true)',
+    'tbase=$(cat "$S/mvfail-target" 2>/dev/null || true)',
+    'bbase=$(cat "$S/mvfail-back" 2>/dev/null || true)',
+    'base=$(basename "$src"); shouldfail=0',
+    'if [ "$dest" = "$app" ] && [ -n "$tbase" ] && [ "$base" = "$tbase" ]; then shouldfail=1; fi',
+    'if [ "$mode" = "both" ] && [ "$dest" = "$app" ]; then',
+    '  case "$base" in *displaced*) shouldfail=1 ;; esac',
+    '  if [ -n "$bbase" ] && [ "$base" = "$bbase" ]; then shouldfail=1; fi',
+    "fi",
+    'if [ "$shouldfail" = "1" ]; then echo "mv: simulated rename failure ($src -> $dest)" >&2; exit 1; fi',
+    'for p in /usr/bin/mv /bin/mv; do [ -x "$p" ] && exec "$p" "$@" ; done',
+    'exec /usr/bin/mv "$@"',
+  ]);
   stub("journalctl", [
     'for a in "$@"; do case "$a" in *helper*) cat "$MIROLI_TEST_STATE/journal-helper.txt" 2>/dev/null; exit 0 ;; *web*) cat "$MIROLI_TEST_STATE/journal-web.txt" 2>/dev/null; exit 0 ;; esac; done',
     "exit 0",
@@ -571,7 +586,7 @@ test("sudo denied: update fails without changing the device", opts, () => {
 
 // --- v1.1: checked stop before rename ------------------------------------------
 
-for (const [name, marker] of [["Web", "stopfail-web"], ["Helper", "stopfail-helper"], ["Web hangs active", "stophang-web"]]) {
+for (const [name, marker] of [["Web", "stopfail-web"], ["Helper", "stopfail-helper"], ["Web hangs active", "stophang-web"], ["Helper hangs active", "stophang-helper"]]) {
   test(`systemctl stop failure (${name}) forbids the rename; active tree untouched`, opts, () => {
     const s = makeSandbox();
     fs.writeFileSync(path.join(s.stateDir, marker), "1");
@@ -657,6 +672,104 @@ test("crash recovery with an unknown active SHA: STOP, nothing touched", opts, (
   assert.notEqual(r.status, 0, r.out);
   assert.match(r.out, /matches neither the recorded outgoing/u);
   assert.equal(fs.readFileSync(path.join(s.appDir, "helper", "service", "helper-entry.js"), "utf8"), entryBefore);
+});
+
+// --- v1.1 fix: rename failure must not lose the recovery state -------------------
+
+function setMvFail(s, mode, targetBasename, backBasename) {
+  fs.writeFileSync(path.join(s.stateDir, "mvfail-mode"), mode);
+  fs.writeFileSync(path.join(s.stateDir, "mvfail-target"), targetBasename);
+  if (backBasename) fs.writeFileSync(path.join(s.stateDir, "mvfail-back"), backBasename);
+}
+function clearMvFail(s) {
+  for (const f of ["mvfail-mode", "mvfail-target", "mvfail-back"]) {
+    fs.rmSync(path.join(s.stateDir, f), { force: true });
+  }
+}
+
+test("second rename fails, reverse rename succeeds: old version restored+verified, operation closed", opts, () => {
+  const s = makeSandbox();
+  setMvFail(s, "target", s.NEW_SHA);
+  const r = s.runClient(["--host", "h", "--ref", "v1.1.0"]);
+  assert.notEqual(r.status, 0, r.out);
+  assert.match(r.out, /confirmed restored and healthy/u);
+  assert.equal(s.treeSha(s.appDir), s.OLD_SHA);
+  assert.match(fs.readFileSync(path.join(s.appDir, "helper", "service", "helper-entry.js"), "utf8"), /V1/u);
+  assert.equal(fs.readFileSync(path.join(s.stateDir, "helper.active"), "utf8").trim(), "1", "services verified running on the restored version");
+  const st = s.readState();
+  assert.equal(st.PHASE, "idle");
+  assert.equal(st.CURRENT_SHA, s.OLD_SHA);
+  assert.equal(st.OP_SHA, "");
+});
+
+test("both renames fail on update: APP_DIR missing, both trees preserved, state stays swapping; next --status recovers", opts, () => {
+  const s = makeSandbox();
+  setMvFail(s, "both", s.NEW_SHA, s.OLD_SHA);
+  const r = s.runClient(["--host", "h", "--ref", "v1.1.0"]);
+  assert.notEqual(r.status, 0, r.out);
+  assert.match(r.out, /reverse rename also FAILED/u);
+  assert.ok(!fs.existsSync(s.appDir), "APP_DIR missing after double rename failure");
+  assert.ok(fs.existsSync(path.join(s.root, "releases", s.OLD_SHA)), "outgoing tree preserved");
+  assert.ok(fs.existsSync(path.join(s.root, "releases", s.NEW_SHA)), "target tree preserved");
+  let st = s.readState();
+  assert.equal(st.PHASE, "swapping");
+  assert.equal(st.OP_SHA, s.NEW_SHA);
+  assert.equal(st.OUT_SHA, s.OLD_SHA);
+
+  // Fault persists: --status must STOP without moving anything.
+  const stuck = s.runClient(["--host", "h", "--status"]);
+  assert.notEqual(stuck.status, 0, stuck.out);
+  assert.match(stuck.out, /STOP: automatic recovery is not safe/u);
+  assert.ok(!fs.existsSync(s.appDir), "no rename performed while the fault persists");
+  assert.ok(fs.existsSync(path.join(s.root, "releases", s.OLD_SHA)));
+  assert.equal(s.readState().PHASE, "swapping");
+
+  // Fault cleared: --status recovers from the recorded operation.
+  clearMvFail(s);
+  const fixed = s.runClient(["--host", "h", "--status"]);
+  assert.equal(fixed.status, 0, fixed.out);
+  assert.equal(s.treeSha(s.appDir), s.OLD_SHA);
+  assert.equal(fs.readFileSync(path.join(s.stateDir, "helper.active"), "utf8").trim(), "1");
+  st = s.readState();
+  assert.equal(st.PHASE, "idle");
+  assert.equal(st.CURRENT_SHA, s.OLD_SHA);
+});
+
+test("second rename fails on rollback, reverse rename succeeds: current version confirmed, rollback aborted cleanly", opts, () => {
+  const s = makeSandbox();
+  assert.equal(s.runClient(["--host", "h", "--ref", "v1.1.0"]).status, 0);
+  setMvFail(s, "target", s.OLD_SHA);
+  const r = s.runClient(["--host", "h", "--rollback"]);
+  assert.notEqual(r.status, 0, r.out);
+  assert.match(r.out, /rollback aborted during rename; still running verified/u);
+  assert.equal(s.treeSha(s.appDir), s.NEW_SHA);
+  const st = s.readState();
+  assert.equal(st.PHASE, "idle");
+  assert.equal(st.CURRENT_SHA, s.NEW_SHA);
+  assert.equal(st.PREV_SHA, s.OLD_SHA, "previous pointer kept for a retry");
+});
+
+test("both renames fail on rollback: state stays swapping, trees preserved; cleared fault lets --status recover the pre-rollback version", opts, () => {
+  const s = makeSandbox();
+  assert.equal(s.runClient(["--host", "h", "--ref", "v1.1.0"]).status, 0);
+  setMvFail(s, "both", s.OLD_SHA);
+  const r = s.runClient(["--host", "h", "--rollback"]);
+  assert.notEqual(r.status, 0, r.out);
+  assert.match(r.out, /reverse rename also FAILED|operation state intentionally left/u);
+  assert.ok(!fs.existsSync(s.appDir), "APP_DIR missing after double rename failure");
+  assert.ok(fs.existsSync(path.join(s.root, "releases", s.OLD_SHA)), "rollback target tree preserved");
+  const displaced = fs.readdirSync(path.join(s.root, "backups")).filter((b) => b.includes("displaced"));
+  assert.ok(displaced.length >= 1, `outgoing tree preserved in backups: ${displaced}`);
+  const st = s.readState();
+  assert.equal(st.PHASE, "swapping", `state must stay swapping, got ${JSON.stringify(st)}`);
+
+  clearMvFail(s);
+  const fixed = s.runClient(["--host", "h", "--status"]);
+  assert.equal(fixed.status, 0, fixed.out);
+  assert.equal(s.treeSha(s.appDir), s.NEW_SHA, "recovery returns to the pre-rollback (verified) version");
+  assert.equal(fs.readFileSync(path.join(s.stateDir, "helper.active"), "utf8").trim(), "1");
+  assert.equal(s.readState().PHASE, "idle");
+  assert.equal(s.readState().CURRENT_SHA, s.NEW_SHA);
 });
 
 test("crash before any rename (old version in place, services stopped): services are verified, operation closed as aborted", opts, () => {
