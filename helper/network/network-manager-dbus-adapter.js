@@ -209,6 +209,17 @@ export class NetworkManagerDbusAdapter {
   // when the forced run actually starts; dropped on shutdown or when
   // the ordinary #retryBlocked latch makes it meaningless.
   #pendingForcedReconciliation = false;
+  // Stage 4K-C/F1 (D10-R2): trailing-edge NM (re)appearance during an
+  // in-flight recovery run. A signal arriving after the current pass has
+  // started reading NM facts (its first reconciliation attempt) is latched
+  // here — coalesced to one flag — so #runNmRecovery loops into one more
+  // forced pass instead of losing the signal. A signal arriving before
+  // any fact read of the current pass (still in the readiness probe, or
+  // queued behind the initial startup run) is covered by that pass's own
+  // upcoming reads and is not latched. Dropped on shutdown.
+  #nmRecoveryRerunRequested = false;
+  #nmRecoveryAttemptBaseline = 0;
+  #startupAttemptCount = 0;
 
   constructor({
     client = new NmDbusClient(), interfaceName = "wlan0", enableTryConnect = false,
@@ -593,11 +604,22 @@ export class NetworkManagerDbusAdapter {
    * name gets an owner again: after the initial readiness deadline
    * expired with NM absent, and after an NM restart during runtime.
    * Concurrent invocations coalesce onto the single in-flight run, so
-   * reconciliation never runs in parallel with itself. Never throws.
+   * reconciliation never runs in parallel with itself; a coalesced signal
+   * that arrives after the run started reading facts latches one trailing
+   * extra pass (D10-R2). Never throws.
    */
   async onNetworkManagerReappeared() {
     if (this.#adapterClosed) return { action: "closed" };
-    if (this.#nmRecovery) return this.#nmRecovery;
+    if (this.#nmRecovery) {
+      // D10-R2 trailing edge: the current recovery pass is already reading
+      // NM facts, so this newer (re)appearance is not covered by it — latch
+      // one coalesced extra pass. Before the first fact read the pass's own
+      // upcoming reads cover this signal, so nothing is latched.
+      if (this.#startupAttemptCount > this.#nmRecoveryAttemptBaseline) {
+        this.#nmRecoveryRerunRequested = true;
+      }
+      return this.#nmRecovery;
+    }
     const run = this.#runNmRecovery();
     this.#nmRecovery = run;
     try {
@@ -608,34 +630,52 @@ export class NetworkManagerDbusAdapter {
   }
 
   async #runNmRecovery() {
-    // Serialize behind any reconciliation already running (e.g. the
-    // initial startup run whose readiness wait just saw NM appear):
-    // the forced run below then re-reads facts on the fresh client.
-    if (this.#startupReconciliation) {
-      try { await this.#startupReconciliation; } catch { /* never throws by contract */ }
-    }
-    if (this.#adapterClosed) return { action: "closed" };
-    // Drop the old bus connection and every cached proxy: they belong
-    // to the previous NetworkManager incarnation and must not be used
-    // again. The next client operation lazily opens a fresh bus.
-    // The watch subscription lived on the old bus, so re-subscribe.
-    try {
-      this.stopNmRestartWatch();
-      this.#client.close?.();
-    } catch (error) {
-      this.#logger?.warn?.("could not reset the NetworkManager D-Bus client before recovery", { code: error?.code });
-    }
-    if (!this.#adapterClosed) this.startNmRestartWatch();
-    // Bounded readiness wait + bounded retries + fail-closed latch are
-    // all inside reconcileStartupOnce (D9); a forced run cannot
-    // activate the Setup AP by itself — reconcileStartup only restores
-    // the AP after an explicit setup trigger, which a boot/NM-restart
-    // re-check never sets.
-    const result = await this.reconcileStartupOnce({ force: true });
-    if (result.action === "reconciliation-failed") {
-      this.#logger?.warn?.("startup reconciliation after NetworkManager recovery failed closed; connect stays blocked until a clean re-check",
-        { code: result.errorCode ?? null, attempts: result.attempts ?? null });
-    }
+    let result;
+    // D10-R2: loop only on a trailing-edge signal latched during the
+    // previous pass (see onNetworkManagerReappeared). Passes run strictly
+    // sequentially — reconciliation never runs in parallel with itself —
+    // and each pass keeps the bounded D9 readiness/retry semantics inside
+    // reconcileStartupOnce. Without a latched signal exactly one pass runs,
+    // as before.
+    do {
+      // Serialize behind any reconciliation already running (e.g. the
+      // initial startup run whose readiness wait just saw NM appear):
+      // the forced run below then re-reads facts on the fresh client.
+      if (this.#startupReconciliation) {
+        try { await this.#startupReconciliation; } catch { /* never throws by contract */ }
+      }
+      if (this.#adapterClosed) {
+        this.#nmRecoveryRerunRequested = false;
+        return { action: "closed" };
+      }
+      // Drop the old bus connection and every cached proxy: they belong
+      // to the previous NetworkManager incarnation and must not be used
+      // again. The next client operation lazily opens a fresh bus.
+      // The watch subscription lived on the old bus, so re-subscribe.
+      try {
+        this.stopNmRestartWatch();
+        this.#client.close?.();
+      } catch (error) {
+        this.#logger?.warn?.("could not reset the NetworkManager D-Bus client before recovery", { code: error?.code });
+      }
+      if (!this.#adapterClosed) this.startNmRestartWatch();
+      // Signals received before this point are covered by the forced run
+      // below (it re-reads facts on the fresh client), so the trailing-edge
+      // latch and its attempt baseline start here, just before it runs.
+      this.#nmRecoveryRerunRequested = false;
+      this.#nmRecoveryAttemptBaseline = this.#startupAttemptCount;
+      // Bounded readiness wait + bounded retries + fail-closed latch are
+      // all inside reconcileStartupOnce (D9); a forced run cannot
+      // activate the Setup AP by itself — reconcileStartup only restores
+      // the AP after an explicit setup trigger, which a boot/NM-restart
+      // re-check never sets.
+      result = await this.reconcileStartupOnce({ force: true });
+      if (result.action === "reconciliation-failed") {
+        this.#logger?.warn?.("startup reconciliation after NetworkManager recovery failed closed; connect stays blocked until a clean re-check",
+          { code: result.errorCode ?? null, attempts: result.attempts ?? null });
+      }
+    } while (this.#nmRecoveryRerunRequested && !this.#adapterClosed);
+    this.#nmRecoveryRerunRequested = false;
     return result;
   }
 
@@ -673,6 +713,7 @@ export class NetworkManagerDbusAdapter {
   close() {
     this.#adapterClosed = true;
     this.#pendingForcedReconciliation = false;
+    this.#nmRecoveryRerunRequested = false;
     this.stopNmRestartWatch();
     try { this.#client.close?.(); } catch { /* already broken underneath us */ }
   }
@@ -767,6 +808,9 @@ export class NetworkManagerDbusAdapter {
   /** One reconciliation attempt; throws on failure (the caller latches fail-closed). */
   async #attemptStartupReconciliation() {
     {
+      // D10-R2: entering a fact-reading attempt — from here on, a coalesced
+      // NM (re)appearance during an in-flight recovery counts as trailing-edge.
+      this.#startupAttemptCount += 1;
       const expectedApUuid = this.#setupAp ? await this.#expectedApUuid() : null;
       const promoteTemp = this.#connector
         ? ({ tempPath, settings }) => this.#connector.promoteExistingTemp({

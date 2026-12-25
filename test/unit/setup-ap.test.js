@@ -1787,3 +1787,80 @@ test("D10-R1-4: shutdown cancels a latched deferred reconciliation — nothing r
   assert.equal(reconciliationsCompleted(logs), reconciliationsAtClose,
     "no deferred reconciliation after shutdown");
 });
+
+// --- D10-R2: trailing-edge NM signal during the recovery reconciliation ------
+
+test("D10-R2-1: signals during the recovery reconciliation itself latch exactly one trailing forced pass", async () => {
+  const { client, state } = watchableClient();
+  state.available = true;
+  const logs = [];
+  const adapter = d10Adapter(client, logs);
+  adapter.startNmRestartWatch();
+  assert.equal((await adapter.reconcileStartupOnce()).action, "idle");
+  const reconciliationsBaseline = reconciliationsCompleted(logs);
+
+  // Gate the first fact read (strict device list) of the recovery pass, so
+  // the extra signals provably arrive while that reconciliation is running.
+  let releaseGate;
+  const gate = new Promise((resolve) => { releaseGate = resolve; });
+  let gateEntered = false;
+  let gateArmed = true;
+  const realDevices = client.getDevices.bind(client);
+  client.getDevices = async () => {
+    if (gateArmed) { gateArmed = false; gateEntered = true; await gate; }
+    return realDevices();
+  };
+
+  state.watchCallback(); // signal 1: starts the recovery run
+  await until(() => gateEntered, "recovery reconciliation entered its fact reads");
+  const inFlight = adapter.onNetworkManagerReappeared(); // signal 2 (direct entry, same run)
+  state.watchCallback(); // signal 3 via the re-subscribed watch
+  state.watchCallback(); // signal 4: coalesces onto the same trailing latch
+
+  releaseGate();
+  const recovered = await inFlight;
+  assert.equal(recovered.action, "idle");
+  assert.equal(reconciliationsCompleted(logs) - reconciliationsBaseline, 2,
+    "exactly one trailing forced reconciliation after the interrupted pass");
+  assert.equal(state.closeCalls, 2, "one client reset per recovery pass, never in parallel");
+  assert.equal(client.mutations().filter((c) => c.m === "activate").length, 0,
+    "trailing reconciliation never activates the Setup AP");
+  assert.ok(state.watchCallback, "watch still armed after the trailing pass");
+});
+
+test("D10-R2-2: a signal during the trailing pass latches one further pass, sequentially", async () => {
+  const { client, state } = watchableClient();
+  state.available = true;
+  const logs = [];
+  const adapter = d10Adapter(client, logs);
+  adapter.startNmRestartWatch();
+  assert.equal((await adapter.reconcileStartupOnce()).action, "idle");
+  const reconciliationsBaseline = reconciliationsCompleted(logs);
+
+  // Gate the device reads of the first two recovery passes (one read per
+  // pass); the third pass runs ungated.
+  let recoveryReads = 0;
+  const releases = [];
+  const realDevices = client.getDevices.bind(client);
+  client.getDevices = async () => {
+    recoveryReads += 1;
+    if (recoveryReads <= 2) await new Promise((resolve) => releases.push(resolve));
+    return realDevices();
+  };
+
+  state.watchCallback(); // signal 1: pass 1
+  await until(() => recoveryReads >= 1, "pass 1 entered its fact reads");
+  const inFlight = adapter.onNetworkManagerReappeared(); // signal during pass 1 -> trailing pass 2
+  releases.shift()();
+  await until(() => recoveryReads >= 2, "pass 2 entered its fact reads");
+  state.watchCallback(); // signal during pass 2 -> trailing pass 3
+  releases.shift()();
+
+  const recovered = await inFlight;
+  assert.equal(recovered.action, "idle");
+  assert.equal(reconciliationsCompleted(logs) - reconciliationsBaseline, 3,
+    "pass 1 + one trailing pass per latched signal, strictly sequential");
+  assert.equal(state.closeCalls, 3, "one client reset per recovery pass");
+  assert.equal(client.mutations().filter((c) => c.m === "activate").length, 0,
+    "no trailing reconciliation activates the Setup AP");
+});
