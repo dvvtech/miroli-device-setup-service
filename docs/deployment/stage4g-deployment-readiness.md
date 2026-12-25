@@ -1,5 +1,33 @@
 # Stage 4G: Deployment Readiness Plan — первый deployment на Raspberry Pi 3 Model B
 
+> **ВНИМАНИЕ: этот документ отражает состояние до Stage 4K, и его выводы о systemd
+> больше не актуальны.** Снимок в отчёте — HEAD `908bace` (этап Stage 4G/4G-R1).
+> Stage 4K (`b7bdc54c90e1c85f546c415f4cf834adc836b6c9`), Stage 4K-R1
+> (`c7c748a1842044c00eee026e913e9b62fbec3d6f`) и Stage 4K-R2
+> (`b1f330a1f1782a433a63a3bd99ad9b7f30f23084`) уже реализовали автозапуск и
+> автоматическое восстановление, поэтому описанные ниже утверждения вида
+> «`Restart=no`», «секции `[Install]` нет», «`systemctl enable` невозможен/не
+> выполняется», «Helper не ждёт NetworkManager» и производные от них шаги плана
+> (в частности шаги 6 и 10, этапы G/H раздела 7 и блокер B8) **не соответствуют
+> текущим unit-файлам и не должны использоваться как инструкция по развёртыванию
+> без отдельной актуализации плана**.
+>
+> Актуальное поведение по состоянию на Stage 4K-R2: в обоих юнитах —
+> `[Install] WantedBy=multi-user.target`, `Restart=on-failure`,
+> `RestartSec=5s`, `StartLimitIntervalSec=60s`, `StartLimitBurst=5`; Helper
+> дополнительно имеет `After=`/`Wants=NetworkManager.service` при сохранении
+> `Requires=dbus.service`; Web при закрытых gates завершается с кодом 78
+> (`listener_gate_closed`), который удерживает от restart-loop
+> `RestartPreventExitStatus=78`.
+>
+> Актуальные решения и состояние реализации после Stage 4K — раздел
+> «Дополнение Stage 4K» в [stage4h-owner-decisions.md](stage4h-owner-decisions.md),
+> а также [systemd/README.md](../../systemd/README.md),
+> [systemd/miroli-helper.service](../../systemd/miroli-helper.service) и
+> [systemd/miroli-setup-web.service](../../systemd/miroli-setup-web.service).
+> Текст ниже сохранён без изменений как историческая запись состояния и хода
+> принятия решений до Stage 4K.
+
 Статус: подготовительный план. В рамках Stage 4G ничего не развёрнуто, на Raspberry Pi
 не подключались, код, systemd units, env- и NM-конфигурация не менялись.
 Все команды ниже — только описание будущих действий, не выполненные команды.
