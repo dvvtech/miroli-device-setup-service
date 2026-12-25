@@ -154,15 +154,27 @@ export class HelperService {
   //   generation). A refusal before begin (busy / policy / latch /
   //   unavailable / invalid) propagates as a wire error. If acceptance
   //   cannot be proven within smcConnectAcceptanceMs the answer is an
-  //   honest operation_timeout refusal — never accepted:true. The
-  //   physical operation is never cancelled by this wait expiring (or
-  //   by the HTTP client going away): SMC keeps it under its
-  //   single-flight slot to physical settlement, and its outcome is
-  //   observed through get-status. SMC single-flight makes a second
-  //   concurrent connect reject busy before begin, so there is no
-  //   parallel radio path.
+  //   honest operation_timeout refusal — never accepted:true.
+  //
+  //   Stage 2C-R2 (F4) deadline behaviour is phase-aware
+  //   (token.beginCalled is set by the SMC in the same synchronous tick
+  //   that invokes beginConnect):
+  //   - deadline expires BEFORE begin was invoked: the token is
+  //     cancelled, guaranteeing beginConnect will never run for this
+  //     attempt (SMC checks it atomically before invoking). Safe
+  //     refusal — no late radio effect can follow; a retry may start
+  //     a fresh attempt.
+  //   - deadline expires AFTER begin was invoked but before its result
+  //     is known: outcome honestly UNKNOWN → connect_outcome_unknown,
+  //     never a false "did not begin". The SMC keeps the operation
+  //     under its single-flight slot to settlement (concurrent retry
+  //     rejects busy); the generation-bound outcome is adopted via
+  //     get-status once it lands.
+  //   - acceptance resolves (proven begin): accepted + generation.
+  //   Abandoning the wait never cancels an already-begun operation.
   async #tryConnectViaSetupController(credentials) {
-    const acceptance = this.#setupController.connectWifiAccepted(credentials);
+    const token = { cancelled: false, beginCalled: false };
+    const acceptance = this.#setupController.connectWifiAccepted(credentials, { acceptanceToken: token });
     acceptance.catch(() => {}); // abandoned-by-deadline rejections stay handled
     let timer = null;
     const deadline = new Promise((_, reject) => {
@@ -172,8 +184,13 @@ export class HelperService {
       const begun = await Promise.race([acceptance, deadline]);
       return { accepted: true, connectGeneration: begun.generation };
     } catch (error) {
-      if (error === ACCEPTANCE_TIMEOUT) throw connectError("operation_timeout");
-      if (error?.code === "connect_busy" || error?.code === "operation_busy") {
+      if (error === ACCEPTANCE_TIMEOUT) {
+        if (token.beginCalled) throw connectError("connect_outcome_unknown");
+        token.cancelled = true;
+        throw connectError("operation_timeout");
+      }
+      if (error?.code === "acceptance_cancelled") throw connectError("operation_timeout");
+      if (error?.code === "connect_busy" || error?.code === "operation_busy" || error?.code === "stale_operation") {
         throw connectError("connect_busy");
       }
       if (error?.code === "radio_mutations_disabled") throw error;

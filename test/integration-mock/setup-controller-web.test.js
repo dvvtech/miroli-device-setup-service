@@ -340,15 +340,27 @@ test("F2: Web restart during a connect adopts that attempt's terminal outcome", 
 
   // Fresh Web process over the same Helper/SMC: boots unbound, binds via
   // poll (SMC CONNECTING + AP facts still confirm), then adopts outcome.
-  const app2 = appFor(t, stack);
+  // Long poll interval: once SMC reaches NORMAL the dynamic controller
+  // would unbind within one poll (~15ms), racing the HTTP asserts —
+  // the previous flake. With 60s the bound listener stays put while the
+  // adoption assert runs; the first poll at start still binds it.
+  const app2 = appFor(t, stack, { dynamicPollIntervalMs: 60_000 });
   await app2.start();
   assert.equal(await waitUntil(() => app2.listening), true);
   const cookie2 = await sessionCookie(baseUrlOf(app2));
   gate.resolve();
+  // Explicit barrier: the SMC physical outcome landed (not HTTP timing).
+  assert.equal(
+    await waitUntil(() => stack.controller.getSetupModeStatus().state === "NORMAL", 8_000),
+    true,
+    "SMC reached NORMAL (connected) before HTTP adoption asserts",
+  );
   assert.equal(await waitUntil(async () => {
-    const body = await (await fetch(`${baseUrlOf(app2)}/api/v1/status`, { headers: { cookie: cookie2 } })).json();
-    return body.state === "CONNECTED" && body.connectOutcome === "connected";
-  }), true);
+    try {
+      const body = await (await fetch(`${baseUrlOf(app2)}/api/v1/status`, { headers: { cookie: cookie2 } })).json();
+      return body.state === "CONNECTED" && body.connectOutcome === "connected";
+    } catch { return false; }
+  }, 8_000), true);
 });
 
 test("F2: helper IPC loss during connect unbinds; outcome still adopted after recovery", async (t) => {

@@ -61,9 +61,15 @@ and credential validation as before). Behind legacy `try-connect`:
   generation — there is no timer-based acceptance. Refusals before begin
   (busy/policy/latch/unavailable) propagate as wire errors; if proven
   acceptance cannot be obtained within the bounded acceptance wait
-  (default 2 s) the answer is an honest `operation_timeout` refusal,
-  never `accepted: true` (the already-started SMC operation is not
-  cancelled and its outcome still arrives via `get-status`). Physical
+  (default 2 s), the answer depends on the phase (Stage 2C-R2): before
+  `beginConnect` is invoked the intent is cancelled atomically (the SMC
+  checks the caller's token in the same tick that would invoke
+  `beginConnect`) and the refusal is a safe `operation_timeout` with a
+  guarantee that no late radio operation follows; after `beginConnect`
+  was invoked but before its result is known, the answer is
+  `connect_outcome_unknown` — never a false "did not begin" — and the
+  operation keeps its single-flight slot to physical settlement
+  (concurrent retries reject busy). Physical
   outcomes (`connected`/`failed`/`recovery_failed`) surface through the
   existing `get-status` reconciliation, and Web accepts **only** the
   terminal outcome whose `connectGeneration` equals the accepted one —

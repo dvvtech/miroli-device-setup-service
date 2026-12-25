@@ -143,23 +143,137 @@ test("F1 Helper: slow begin (>2s) still returns PROVEN acceptance with generatio
   assert.deepEqual(result, { accepted: true, connectGeneration: 1 });
 });
 
-test("F1 Helper: acceptance deadline expiry is an honest operation_timeout, background attempt still completes", async () => {
+test("F4 Helper: deadline before begin cancels the intent — NO late beginConnect after refusal; retry works", async () => {
   const gate = createDeferred();
   const { adapter, controller, helper } = await makeHelper({}, { acceptanceMs: 300 });
   await controller.enterSetupMode();
   adapter.getFactsGate = gate.promise;
   await assert.rejects(wireTryConnect(helper), { code: "operation_timeout" });
   assert.equal(adapter.calls.beginConnect, 0, "nothing was accepted at the deadline");
-  // The already-started SMC operation is NOT cancelled by the refusal:
+  // The cancelled intent must never begin later, even when the slow
+  // pre-begin facts read finally returns:
   gate.resolve();
-  assert.equal(
-    await waitUntil(() => adapter.calls.beginConnect === 1),
-    true,
-    "physical attempt began after the deadline",
+  await tick(150);
+  assert.equal(adapter.calls.beginConnect, 0, "no late radio operation after operation_timeout");
+  assert.equal(controller.getSetupModeStatus().state, "SETUP_ACTIVE");
+  assert.equal(controller.getSetupModeStatus().operation, null, "single-flight released after physical settle of the cancellation");
+  // A fresh attempt may proceed normally afterwards.
+  const result = await wireTryConnect(helper);
+  assert.deepEqual(result, { accepted: true, connectGeneration: 1 });
+  assert.equal(await waitUntil(() => controller.getSetupModeStatus().state === "NORMAL"), true);
+});
+
+test("F4 SMC: token cancelled during slow getFacts aborts before beginConnect", async () => {
+  const gate = createDeferred();
+  const { adapter, controller } = await makeController();
+  await controller.enterSetupMode();
+  adapter.getFactsGate = gate.promise;
+  const token = { cancelled: false, beginCalled: false };
+  const acceptance = controller.connectWifiAccepted(
+    { ssid: "Example-Home", password: "synthetic-test-secret", security: "WPA2-PSK" },
+    { acceptanceToken: token },
   );
+  const rejection = assert.rejects(acceptance, { code: "acceptance_cancelled" });
+  await tick(30);
+  token.cancelled = true;
+  gate.resolve();
+  await rejection;
+  assert.equal(token.beginCalled, false);
+  assert.equal(adapter.calls.beginConnect, 0);
+  assert.equal(await waitUntil(() => controller.getSetupModeStatus().operation === null), true);
+  assert.equal(controller.getSetupModeStatus().state, "SETUP_ACTIVE");
+});
+
+test("F4 SMC: pre-cancelled token never reaches beginConnect", async () => {
+  const { adapter, controller } = await makeController();
+  await controller.enterSetupMode();
+  const token = { cancelled: true, beginCalled: false };
+  await assert.rejects(
+    controller.connectWifiAccepted(
+      { ssid: "Example-Home", password: "synthetic-test-secret", security: "WPA2-PSK" },
+      { acceptanceToken: token },
+    ),
+    { code: "acceptance_cancelled" },
+  );
+  assert.equal(adapter.calls.beginConnect, 0);
+});
+
+test("F4 SMC: cancellation AFTER proven begin has no effect — attempt completes", async () => {
+  const gate = createDeferred();
+  const { adapter, controller } = await makeController({ connectOutcomeGate: gate.promise });
+  await controller.enterSetupMode();
+  const token = { cancelled: false, beginCalled: false };
+  const begun = await controller.connectWifiAccepted(
+    { ssid: "Example-Home", password: "synthetic-test-secret", security: "WPA2-PSK" },
+    { acceptanceToken: token },
+  );
+  assert.deepEqual(begun, { generation: 1 });
+  assert.equal(token.beginCalled, true);
+  token.cancelled = true; // too late — and must not matter
+  gate.resolve();
+  assert.equal(await waitUntil(() => controller.getSetupModeStatus().state === "NORMAL"), true);
+  assert.equal(adapter.calls.beginConnect, 1);
+});
+
+test("F4 SMC: hung beginConnect response — beginCalled marks the uncertainty boundary", async () => {
+  const gate = createDeferred();
+  const { adapter, controller } = await makeController();
+  await controller.enterSetupMode();
+  const originalBegin = adapter.beginConnect.bind(adapter);
+  adapter.beginConnect = async (credentials) => {
+    const begun = await originalBegin(credentials);
+    await gate.promise; // result reaches the SMC late
+    return begun;
+  };
+  const token = { cancelled: false, beginCalled: false };
+  let settled = false;
+  const acceptance = controller.connectWifiAccepted(
+    { ssid: "Example-Home", password: "synthetic-test-secret", security: "WPA2-PSK" },
+    { acceptanceToken: token },
+  ).then((v) => { settled = true; return v; });
+  assert.equal(await waitUntil(() => token.beginCalled === true), true, "SMC marked begin-invoked synchronously");
+  await tick(50);
+  assert.equal(settled, false, "acceptance unproven while beginConnect response is hung");
+  token.cancelled = true; // must not stop the in-flight begin
+  gate.resolve();
+  assert.deepEqual(await acceptance, { generation: 1 });
+  assert.equal(await waitUntil(() => controller.getSetupModeStatus().state === "NORMAL"), true);
+});
+
+test("F4 Helper: deadline during hung beginConnect returns connect_outcome_unknown; retry busy until physical settle", async () => {
+  const gate = createDeferred();
+  const { adapter, controller, helper } = await makeHelper({}, { acceptanceMs: 300 });
+  await controller.enterSetupMode();
+  const originalBegin = adapter.beginConnect.bind(adapter);
+  adapter.beginConnect = async (credentials) => {
+    const begun = await originalBegin(credentials);
+    await gate.promise;
+    return begun;
+  };
+  await assert.rejects(wireTryConnect(helper), { code: "connect_outcome_unknown" });
+  // Physical slot still held: concurrent retry is busy, not a second path.
+  await assert.rejects(wireTryConnect(helper), { code: "connect_busy" });
+  gate.resolve();
   assert.equal(await waitUntil(() => controller.getSetupModeStatus().state === "NORMAL"), true);
   const status = await adapter.getStatus();
-  assert.equal(status.connectGeneration, 1);
+  assert.equal(status.connectGeneration, 1, "the unknown attempt's generation is the truth on record");
+});
+
+test("F4 SMC: reconcile (NM restart) during pre-begin facts invalidates acceptance; nothing begins", async () => {
+  const gate = createDeferred();
+  const { adapter, controller } = await makeController();
+  await controller.enterSetupMode();
+  adapter.getFactsGate = gate.promise;
+  const acceptance = controller.connectWifiAccepted({
+    ssid: "Example-Home", password: "synthetic-test-secret", security: "WPA2-PSK",
+  });
+  const rejection = assert.rejects(acceptance, { code: "stale_operation" });
+  await tick(30);
+  const reconciling = controller.reconcile(); // invalidates the in-flight connect result
+  gate.resolve();
+  await rejection;
+  await reconciling;
+  assert.equal(adapter.calls.beginConnect, 0);
 });
 
 test("F1 Helper: pre-begin refusals are wire errors, never accepted (NORMAL state and latch)", async () => {

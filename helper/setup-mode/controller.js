@@ -303,7 +303,7 @@ export class SetupModeController {
   }
 
   connectWifi(credentials) {
-    return this.#runConnect(credentials, null);
+    return this.#runConnect(credentials, null, null);
   }
 
   // Stage 2C-R1 two-phase connect: resolves { generation } ONLY after the
@@ -316,10 +316,24 @@ export class SetupModeController {
   // getSetupModeStatus()/adapter status, exactly as with connectWifi().
   // Acceptance failure after begin (garbled generation) rejects without
   // cancelling the drained background attempt.
-  connectWifiAccepted(credentials) {
+  //
+  // Stage 2C-R2 (F4) cancellation boundary: callers may pass
+  // { acceptanceToken } — a caller-owned mutable token
+  // { cancelled, beginCalled }. The token is inspected in the SAME
+  // synchronous tick that invokes adapter.beginConnect(): if cancelled
+  // before that tick, the operation aborts with acceptance_cancelled
+  // and beginConnect is never called (no late radio effect, ever). In
+  // that same tick the SMC sets token.beginCalled = true immediately
+  // before invoking beginConnect, so a caller racing a deadline can
+  // reliably distinguish "cancelled before begin" (safe refusal) from
+  // "begin in flight, result unknown" (honest uncertainty). Once
+  // beginCalled, cancellation has no effect: the accepted physical
+  // attempt always runs to settlement under the single-flight lock —
+  // the lock is never released by a timer.
+  connectWifiAccepted(credentials, { acceptanceToken = null } = {}) {
     let notifyBegun;
     const begunPromise = new Promise((resolve) => { notifyBegun = resolve; });
-    const task = this.#runConnect(credentials, notifyBegun);
+    const task = this.#runConnect(credentials, notifyBegun, acceptanceToken);
     // If the operation ends without a proven begin, the acceptance
     // promise settles with that same error. Handlers are attached here
     // so neither promise can surface as unhandled when a caller stops
@@ -333,7 +347,7 @@ export class SetupModeController {
     ]);
   }
 
-  #runConnect(credentials, notifyBegun) {
+  #runConnect(credentials, notifyBegun, acceptanceToken) {
     return this.#runExclusive("connect", async (epoch) => {
       if (
         !credentials ||
@@ -349,6 +363,16 @@ export class SetupModeController {
       if (!decision.allowed) throw this.#deny(decision, "connect");
       this.#transition("CONNECTING");
       try {
+        // Stage 2C-R2 (F4) atomic cancellation boundary: no await
+        // between this check, the beginCalled mark, and the
+        // beginConnect invocation below, so no timer/deadline callback
+        // can interleave — either the token was cancelled first (abort,
+        // beginConnect never runs) or begin is already in flight when
+        // any later cancellation arrives (observed via beginCalled).
+        if (acceptanceToken?.cancelled) {
+          throw new SetupModeError("acceptance_cancelled", { stage: "connect-acceptance" });
+        }
+        if (acceptanceToken) acceptanceToken.beginCalled = true;
         const begun = await this.#adapter.beginConnect(credentials);
         // Only an explicitly accepted attempt counts as begun. Anything
         // else (accepted !== true, missing/garbled result) started no

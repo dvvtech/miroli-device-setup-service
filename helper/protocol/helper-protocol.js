@@ -49,6 +49,10 @@ const SAFE_ERROR_CODES = new Set([
   "reset_recovery_required",
   "setup_controller_unavailable",
   "setup_controller_not_ready",
+  // Stage 2C-R2 (F4): acceptance deadline expired after beginConnect
+  // was invoked but before its result was known — honest uncertainty,
+  // never a claim that the attempt did not begin.
+  "connect_outcome_unknown",
 ]);
 
 export class HelperProtocolError extends Error {

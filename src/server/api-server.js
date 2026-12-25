@@ -27,6 +27,7 @@ const SAFE_ERRORS = new Set([
   "operation_in_progress",
   "helper_unavailable",
   "operation_timeout",
+  "connect_outcome_unknown",
   "radio_mutations_disabled",
   "setup_mode_disabled",
   "session_required",
