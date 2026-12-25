@@ -22,7 +22,7 @@ export class UnixSocketServer {
   #customVerifier;
 
   constructor({ path: socketPath, service, maxConnections = 16, maxQueuedRequests = 8, readTimeoutMs = 5000,
-    allowedUids, allowedGids, peerCredentialVerifier } = {}) {
+    allowedUids, allowedGids, peerCredentialVerifier, socketMode = 0o660 } = {}) {
       if (!socketPath || !service) throw new TypeError("path and service are required");
     if (!Number.isInteger(maxConnections) || maxConnections < 1 || maxConnections > 128
         || !Number.isInteger(maxQueuedRequests) || maxQueuedRequests < 1 || maxQueuedRequests > 64
@@ -38,6 +38,13 @@ export class UnixSocketServer {
     this.readTimeoutMs = readTimeoutMs;
     this.allowedUids = [...new Set(allowedUids)];
     this.allowedGids = [...new Set(allowedGids)];
+    // Only the two established modes: 0660 for the legacy Web-facing
+    // socket (owner + miroli-helper group), 0600 for the root-only
+    // privileged control socket (owner only — no group access at all).
+    if (socketMode !== 0o660 && socketMode !== 0o600) {
+      throw new RangeError("socketMode must be 0o660 or 0o600");
+    }
+    this.socketMode = socketMode;
     this.peerCredentialVerifier = peerCredentialVerifier ?? new UnsupportedPeerCredentialVerifier();
     this.#customVerifier = peerCredentialVerifier !== undefined;
   }
@@ -79,12 +86,14 @@ export class UnixSocketServer {
         throw new Error("created socket has unexpected type, owner, or group");
       }
       this.#socketIdentity = { dev: created.dev, ino: created.ino, uid: created.uid };
-      await chmod(this.path, 0o660);
+      await chmod(this.path, this.socketMode);
       const info = await lstat(this.path);
       if (!info.isSocket() || info.uid !== process.getuid?.() || info.gid !== process.getgid?.()) {
         throw new Error("created socket has unexpected type, owner, or group");
       }
-      if ((info.mode & 0o777) !== 0o660) throw new Error("created socket permissions are not 0660");
+      if ((info.mode & 0o777) !== this.socketMode) {
+        throw new Error(`created socket permissions are not 0o${this.socketMode.toString(8)}`);
+      }
       this.#socketIdentity = { dev: info.dev, ino: info.ino, uid: info.uid };
     } catch (error) {
       await this.#closeListener();

@@ -265,6 +265,15 @@ export class NetworkManagerDbusAdapter {
   // never settles pending calls) can abandon it instead of hanging.
   #nmGeneration = 0;
   #nmGenWaiters = new Set();
+  // Stage 2B: optional listener notified (awaited, errors swallowed) once
+  // an NM-restart recovery pass — including its forced startup
+  // reconciliation — has settled, and likewise after a deferred forced
+  // reconciliation triggered by an NM (re)appearance. The production
+  // entrypoint uses it to re-reconcile the Setup Mode Controller on fresh
+  // facts. Never invoked for the plain startup reconciliation (the
+  // entrypoint reconciles the SMC explicitly there), never to activate
+  // anything, and never allowed to break adapter recovery.
+  #onNmRecoverySettled = null;
   #setupModeMutationsEnabled = false;
   #setupModeOptions;
 
@@ -1321,6 +1330,32 @@ export class NetworkManagerDbusAdapter {
     this.startNmRestartWatch();
   }
 
+  /**
+   * Stage 2B: register (or clear, with null) the single listener invoked
+   * after NM-restart recovery settles. Returns an unsubscribe function.
+   * The listener is awaited inside the recovery run so ordering is
+   * deterministic; its failures are logged and swallowed — recovery
+   * semantics never depend on the listener.
+   */
+  setOnNmRecoverySettled(handler) {
+    if (handler !== null && typeof handler !== "function") {
+      throw new TypeError("onNmRecoverySettled handler must be a function or null");
+    }
+    this.#onNmRecoverySettled = handler;
+    return () => { if (this.#onNmRecoverySettled === handler) this.#onNmRecoverySettled = null; };
+  }
+
+  async #notifyNmRecoverySettled(result) {
+    const handler = this.#onNmRecoverySettled;
+    if (!handler || this.#adapterClosed) return;
+    try {
+      await handler(result);
+    } catch (error) {
+      this.#logger?.warn?.("NetworkManager recovery-settled listener failed",
+        { code: error?.code, stage: error?.stage ?? "nm-recovery-settled" });
+    }
+  }
+
   stopNmRestartWatch() {
     this.#nmWatchGeneration += 1;
     this.#nmWatchPromise = null;
@@ -1414,6 +1449,13 @@ export class NetworkManagerDbusAdapter {
       }
     } while (this.#nmRecoveryRerunRequested && !this.#adapterClosed);
     this.#nmRecoveryRerunRequested = false;
+    // Stage 2B: the forced reconciliation above has settled (successfully
+    // or fail-closed). Let the SMC re-derive its state from fresh facts
+    // before the watch callback completes; a deferred result means an SMC
+    // (or other) radio operation owns the slot — the SMC reconciliation
+    // invalidates/awaits that operation itself and the deferred adapter
+    // run notifies again when it eventually settles.
+    await this.#notifyNmRecoverySettled(result);
     return result;
   }
 
@@ -1436,11 +1478,14 @@ export class NetworkManagerDbusAdapter {
     this.#pendingForcedReconciliation = false;
     if (this.#retryBlocked) return null;
     const run = this.reconcileStartupOnce({ force: true });
-    run.then((result) => {
+    run.then(async (result) => {
       if (result.action === "reconciliation-failed") {
         this.#logger?.warn?.("deferred startup reconciliation after NetworkManager recovery failed closed; connect stays blocked until a clean re-check",
           { code: result.errorCode ?? null, attempts: result.attempts ?? null });
       }
+      // Stage 2B: a deferred forced reconciliation has now settled —
+      // notify so the SMC re-derives from the fresh facts it produced.
+      await this.#notifyNmRecoverySettled(result);
     }).catch((error) => {
       this.#logger?.warn?.("deferred startup reconciliation failed", { code: error?.code });
     });

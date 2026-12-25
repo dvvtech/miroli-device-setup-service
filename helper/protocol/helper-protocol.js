@@ -10,6 +10,10 @@ const ALLOWED_OPERATIONS = new Set([
   "scan-wifi",
   "ensure-setup-profile",
   "try-connect",
+  // Stage 2B: read-only SMC status preparation for Stage 2C. This legacy
+  // surface gains NO enter/exit mutation — those exist only on the
+  // separate privileged control IPC. `get-status` is unchanged.
+  "get-setup-mode-status",
 ]);
 
 const SAFE_ERROR_CODES = new Set([
@@ -43,6 +47,8 @@ const SAFE_ERROR_CODES = new Set([
   "reset_confirmation_expired",
   "reset_confirmation_cooldown",
   "reset_recovery_required",
+  "setup_controller_unavailable",
+  "setup_controller_not_ready",
 ]);
 
 export class HelperProtocolError extends Error {
@@ -99,6 +105,7 @@ function validatePayload(operation, payload) {
     "get-identity": [],
     "get-status": [],
     "scan-wifi": [],
+    "get-setup-mode-status": [],
     "ensure-setup-profile": ["ssid", "security"],
     "try-connect": ["ssid", "password", "security"],
   }[operation];
@@ -197,6 +204,7 @@ function validateV2Payload(operation, payload) {
     "get-identity": [],
     "get-status": [],
     "scan-wifi": [],
+    "get-setup-mode-status": [],
     "ensure-setup-profile": ["ssid", "security"],
     "try-connect": ["ssid", "password", "security"],
   }[operation];

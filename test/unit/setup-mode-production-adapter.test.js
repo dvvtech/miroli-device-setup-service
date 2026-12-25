@@ -6,6 +6,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { NetworkManagerDbusAdapter } from "../../helper/network/network-manager-dbus-adapter.js";
 import { SetupModeController } from "../../helper/setup-mode/controller.js";
+import { SetupModeControlService } from "../../helper/control/setup-mode-control-service.js";
 
 const AP_UUID = "11111111-1111-4111-8111-111111111111";
 const HOME_UUID = "22222222-2222-4222-8222-222222222222";
@@ -963,6 +964,56 @@ test("R2 shutdown during STA restoration wait: late rejection settles honestly, 
   assert.equal(facts.staRestorePending, false);
   assert.equal(facts.staRestoreOutcome, "restore-failed");
   assert.equal(facts.staConfirmed, false);
+});
+
+// =====================================================================
+// Stage 2B: NM-restart recovery-settled hook drives SMC reconciliation.
+// =====================================================================
+
+test("2B NM restart triggers SMC re-reconciliation from fresh facts, without re-activating the AP", async () => {
+  const client = new FakeNmClient(); // home STA active, no AP
+  const adapter = makeAdapter(client);
+  const controller = new SetupModeController({ adapter });
+  const control = new SetupModeControlService({ controller });
+  let notifications = 0;
+  adapter.setOnNmRecoverySettled(async () => {
+    notifications += 1;
+    await control.reconcileAndNote();
+  });
+
+  await control.reconcileAndNote();
+  assert.equal(controller.getSetupModeStatus().state, "NORMAL");
+
+  await controller.enterSetupMode();
+  assert.equal(controller.getSetupModeStatus().state, "SETUP_ACTIVE");
+  const apActivations = client.calls.activateConnection.filter((p) => p === "/Settings/AP").length;
+
+  // NM restarts; the new incarnation autoconnected the home STA (no AP).
+  client.simulateNmRestart({ homeActive: true });
+  await adapter.onNetworkManagerReappeared();
+
+  assert.equal(notifications, 1, "hook fired once after the recovery pass settled");
+  assert.equal(control.reconciled, true);
+  assert.equal(controller.getSetupModeStatus().state, "NORMAL", "SMC derived NORMAL from fresh STA facts");
+  assert.equal((await adapter.getFacts()).apActive, false);
+  assert.equal(
+    client.calls.activateConnection.filter((p) => p === "/Settings/AP").length,
+    apActivations,
+    "reconciliation never activates the Setup AP",
+  );
+});
+
+test("2B a throwing recovery-settled listener never breaks NM recovery", async () => {
+  const client = new FakeNmClient();
+  const adapter = makeAdapter(client, { logger: { warn() {}, info() {}, error() {} } });
+  adapter.setOnNmRecoverySettled(async () => { throw new Error("listener boom"); });
+  client.simulateNmRestart({ homeActive: true });
+  const result = await adapter.onNetworkManagerReappeared();
+  assert.notEqual(result.action, "closed");
+  assert.equal((await adapter.getFacts()).staConfirmed, true);
+  // Unsubscribe works and clearing with null is accepted.
+  const off = adapter.setOnNmRecoverySettled(null);
+  off();
 });
 
 test("R2 raw success in same generation but STA not verified in fresh facts: no restored claim", async () => {
