@@ -6,7 +6,10 @@ import path from "node:path";
 import {
   readApUuidAnchor, expectedApUuidAnchorOwner, findSetupApProfile, restoreSetupAp, reconcileStartup, SetupApError,
 } from "../../helper/network/setup-ap.js";
-import { NetworkManagerDbusAdapter } from "../../helper/network/network-manager-dbus-adapter.js";
+import {
+  NetworkManagerDbusAdapter, isTransientStartupReconciliationError,
+} from "../../helper/network/network-manager-dbus-adapter.js";
+import { HelperService } from "../../helper/service/helper-service.js";
 import {
   NmDbusUnavailableError, DBUS_UNKNOWN_OBJECT_ERROR,
 } from "../../helper/network/nm-dbus-client.js";
@@ -669,12 +672,13 @@ function permanentProfile(uuid, ssid = "HomeNet", { idUuid = uuid } = {}) {
   };
 }
 
-function startupAdapter(client, { enableTryConnect = true } = {}) {
+function startupAdapter(client, { enableTryConnect = true, startupOptions = {}, setupAp = { expectedApUuid: AP_UUID } } = {}) {
   let n = 0;
   return new NetworkManagerDbusAdapter({
     client, enableTryConnect,
-    setupAp: { expectedApUuid: AP_UUID },
+    setupAp,
     requireStartupReconciliation: true,
+    startupOptions,
     tryConnectOptions: { timeoutMs: 2000, pollIntervalMs: 1, uuidFactory: () => `startup-uuid-${++n}` },
   });
 }
@@ -1001,4 +1005,325 @@ test("F3-R2: repeat call after clean success changes neither outcome nor block s
   assert.equal((await adapter.getStatus()).connectOutcome, "connected");
   assert.deepEqual(adapter.tryConnect({ ssid: "HomeNet", password: "secret-home-pw" }), { accepted: true });
   await adapter.waitForCurrentAttempt().catch(() => {});
+});
+
+// --- Stage 4J (D9): NetworkManager startup readiness + bounded retry ---------
+
+/** Deterministic clock/sleep for startup-readiness tests. */
+function fakeClock(start = 1_000) {
+  const clock = { now: start, sleeps: [] };
+  clock.nowFn = () => clock.now;
+  clock.sleep = async (ms) => { clock.sleeps.push(ms); clock.now += ms; };
+  return clock;
+}
+
+function nmUnavailable() {
+  return new NmDbusUnavailableError("NetworkManager is unavailable");
+}
+
+test("D9-1: NetworkManager available immediately — reconciliation runs exactly once", async () => {
+  const client = new FakeClient();
+  let probes = 0;
+  let deviceReads = 0;
+  client.getVersion = async () => { probes += 1; return "1.52"; };
+  const realDevices = client.getDevices.bind(client);
+  client.getDevices = async () => { deviceReads += 1; return realDevices(); };
+  const clock = fakeClock();
+  const adapter = startupAdapter(client, {
+    startupOptions: { sleep: clock.sleep, now: clock.nowFn, readinessTimeoutMs: 5_000, readinessPollIntervalMs: 100 },
+  });
+  const result = await adapter.reconcileStartupOnce();
+  assert.equal(result.action, "idle");
+  assert.equal(result.attempts, 1);
+  assert.equal(probes, 1, "one readiness probe");
+  assert.equal(deviceReads, 1, "reconciliation executed once (one device read per attempt)");
+  assert.deepEqual(clock.sleeps, [], "no waiting when NM is ready at once");
+  assert.deepEqual(client.mutations().filter((c) => c.m === "delete").map((c) => c.path), ["/Settings/90"]);
+  assert.equal(client.mutations().filter((c) => c.m === "activate").length, 0);
+});
+
+test("D9-2: NetworkManager appears after several probes — Helper waits, then startup proceeds", async () => {
+  const client = new FakeClient();
+  let probes = 0;
+  client.getVersion = async () => {
+    probes += 1;
+    if (probes < 3) throw nmUnavailable();
+    return "1.52";
+  };
+  const clock = fakeClock();
+  const adapter = startupAdapter(client, {
+    startupOptions: { sleep: clock.sleep, now: clock.nowFn, readinessTimeoutMs: 5_000, readinessPollIntervalMs: 250 },
+  });
+  const result = await adapter.reconcileStartupOnce();
+  assert.equal(result.action, "idle");
+  assert.equal(probes, 3);
+  assert.deepEqual(clock.sleeps, [250, 250], "bounded poll intervals between probes");
+  // No mutation happened before readiness (probes are read-only): the only
+  // mutation overall is the verified temp deletion during reconciliation.
+  assert.deepEqual(client.mutations().map((c) => c.m), ["delete"]);
+  assert.ok(client.profiles.has("/Settings/91"), "lookalike profile untouched");
+});
+
+test("D9-3: NetworkManager never appears before the deadline — fail-closed, no reconciliation, no mutation", async () => {
+  const client = new FakeClient();
+  let probes = 0;
+  let lists = 0;
+  client.getVersion = async () => { probes += 1; throw nmUnavailable(); };
+  const realList = client.listProfilePaths.bind(client);
+  client.listProfilePaths = async () => { lists += 1; return realList(); };
+  const clock = fakeClock();
+  const adapter = startupAdapter(client, {
+    startupOptions: {
+      sleep: clock.sleep, now: clock.nowFn,
+      readinessTimeoutMs: 300, readinessPollIntervalMs: 100, probeTimeoutMs: 50,
+    },
+  });
+  const result = await adapter.reconcileStartupOnce();
+  assert.equal(result.action, "reconciliation-failed");
+  assert.equal(result.errorCode, "network_manager_unavailable");
+  assert.equal(result.attempts, 0, "no reconciliation attempted without NM readiness");
+  assert.ok(probes >= 3, "probed repeatedly until the deadline");
+  assert.ok(clock.sleeps.every((ms) => ms <= 100), "poll sleeps bounded by the poll interval");
+  assert.equal(lists, 0, "reconciliation never started");
+  assert.equal(client.mutations().length, 0, "no deletion/activation without NM facts");
+  assert.ok(client.profiles.has("/Settings/90"), "temp left untouched, not deleted blindly");
+  assertConnectBlocked(adapter);
+  assert.equal((await adapter.getStatus()).connectOutcome, "recovery_failed");
+});
+
+test("D9-4: first reconciliation fails transiently, bounded retry succeeds — no unauthorized mutation", async () => {
+  const client = new FakeClient();
+  client.getVersion = async () => "1.52";
+  const realList = client.listProfilePaths.bind(client);
+  let lists = 0;
+  client.listProfilePaths = async () => {
+    lists += 1;
+    if (lists === 1) throw nmUnavailable();
+    return realList();
+  };
+  const clock = fakeClock();
+  const adapter = startupAdapter(client, {
+    startupOptions: {
+      sleep: clock.sleep, now: clock.nowFn,
+      readinessTimeoutMs: 5_000, readinessPollIntervalMs: 100,
+      maxAttempts: 3, retryDelayMs: 1_000,
+    },
+  });
+  const result = await adapter.reconcileStartupOnce();
+  assert.equal(result.action, "idle");
+  assert.equal(result.attempts, 2);
+  assert.deepEqual(clock.sleeps, [1_000], "one bounded retry delay");
+  assert.deepEqual(client.mutations().filter((c) => c.m === "delete").map((c) => c.path), ["/Settings/90"],
+    "verified temp deleted exactly once across attempts");
+  assert.equal(client.mutations().filter((c) => c.m === "activate").length, 0, "Setup AP never activated");
+  assert.ok(client.profiles.has("/Settings/91"), "foreign lookalike kept");
+  assert.ok(client.profiles.has("/Settings/1"), "user profile kept");
+  assert.ok(client.profiles.has("/Settings/50"), "AP profile kept");
+  assert.equal((await adapter.getStatus()).connectOutcome, null);
+});
+
+test("D9-5: all reconciliation attempts fail transiently — stays startup-blocked, bounded try count", async () => {
+  const client = new FakeClient();
+  client.getVersion = async () => "1.52";
+  let lists = 0;
+  client.listProfilePaths = async () => { lists += 1; throw nmUnavailable(); };
+  const clock = fakeClock();
+  const adapter = startupAdapter(client, {
+    startupOptions: {
+      sleep: clock.sleep, now: clock.nowFn,
+      readinessTimeoutMs: 5_000, readinessPollIntervalMs: 100,
+      maxAttempts: 3, retryDelayMs: 500,
+    },
+  });
+  const result = await adapter.reconcileStartupOnce();
+  assert.equal(result.action, "reconciliation-failed");
+  assert.equal(result.attempts, 3);
+  assert.equal(lists, 3, "exactly maxAttempts reconciliation tries, no infinite loop");
+  assert.deepEqual(clock.sleeps, [500, 1_000], "bounded doubling delays between attempts");
+  assert.equal(client.mutations().length, 0);
+  assertConnectBlocked(adapter);
+  assert.equal((await adapter.getStatus()).connectOutcome, "recovery_failed");
+});
+
+test("D9-6: permanent errors are not retried (ambiguous AP, anchor, timeout, permanent-May-remain)", async () => {
+  // Classifier contract (whitelist, fail-closed default).
+  assert.equal(isTransientStartupReconciliationError(nmUnavailable()), true);
+  assert.equal(isTransientStartupReconciliationError(new SetupApError("wifi_device_not_found", "x")), true);
+  assert.equal(isTransientStartupReconciliationError(new SetupApError("setup_ap_ambiguous", "x")), false);
+  assert.equal(isTransientStartupReconciliationError(new SetupApError("setup_ap_unavailable", "x")), false);
+  assert.equal(isTransientStartupReconciliationError(new SetupApError("temp_profile_mismatch", "x")), false);
+  assert.equal(isTransientStartupReconciliationError(new Error("plain")), false);
+  const timedOut = nmUnavailable();
+  timedOut.callTimeout = true;
+  assert.equal(isTransientStartupReconciliationError(timedOut), false, "timed-out calls are never blindly retried");
+  const mayRemain = new Error("x");
+  mayRemain.code = "permanent_creation_outcome_unknown";
+  mayRemain.permanentMayRemain = true;
+  assert.equal(isTransientStartupReconciliationError(mayRemain), false, "possibly-remaining permanent candidate: no retry");
+
+  // Behavioural: an ambiguous AP-shaped active connection fails closed after
+  // exactly one reconciliation attempt despite retry budget being available.
+  const client = new FakeClient();
+  client.getVersion = async () => "1.52";
+  client.presetActive({ connection: "/Settings/50", uuid: FOREIGN_ID_UUID, id: "miroli-setup-ap" });
+  let deviceReads = 0;
+  const realDevices = client.getDevices.bind(client);
+  client.getDevices = async () => { deviceReads += 1; return realDevices(); };
+  const clock = fakeClock();
+  const adapter = startupAdapter(client, {
+    startupOptions: {
+      sleep: clock.sleep, now: clock.nowFn,
+      readinessTimeoutMs: 5_000, readinessPollIntervalMs: 100,
+      maxAttempts: 3, retryDelayMs: 100,
+    },
+  });
+  const result = await adapter.reconcileStartupOnce();
+  assert.equal(result.action, "reconciliation-failed");
+  assert.equal(result.errorCode, "setup_ap_ambiguous");
+  assert.equal(result.attempts, 1, "permanent error: no pointless retries");
+  assert.equal(deviceReads, 1, "getDevices called by exactly one reconciliation attempt");
+  assert.deepEqual(clock.sleeps, [], "no retry delays spent");
+  assert.equal(client.mutations().filter((c) => c.m === "activate").length, 0);
+  assertConnectBlocked(adapter);
+});
+
+test("D9-7: concurrent reconciliation calls share one in-flight run (never parallel)", async () => {
+  const client = new FakeClient();
+  client.getVersion = async () => "1.52";
+  let deviceReads = 0;
+  let releaseLists;
+  const gate = new Promise((resolve) => { releaseLists = resolve; });
+  const realList = client.listProfilePaths.bind(client);
+  const realDevices = client.getDevices.bind(client);
+  client.getDevices = async () => { deviceReads += 1; return realDevices(); };
+  client.listProfilePaths = async () => { await gate; return realList(); };
+  const clock = fakeClock();
+  const adapter = startupAdapter(client, {
+    startupOptions: { sleep: clock.sleep, now: clock.nowFn, readinessTimeoutMs: 5_000, readinessPollIntervalMs: 100 },
+  });
+  const first = adapter.reconcileStartupOnce();
+  const second = adapter.reconcileStartupOnce();
+  releaseLists();
+  const [r1, r2] = await Promise.all([first, second]);
+  assert.equal(r1.action, "idle");
+  assert.strictEqual(r2, r1, "concurrent callers observe the same single run");
+  assert.equal(deviceReads, 1, "reconciliation body executed once, not in parallel");
+});
+
+test("D9-8: successful reconciliation is not re-run on a later call", async () => {
+  const client = new FakeClient();
+  client.getVersion = async () => "1.52";
+  let deviceReads = 0;
+  const realDevices = client.getDevices.bind(client);
+  client.getDevices = async () => { deviceReads += 1; return realDevices(); };
+  const clock = fakeClock();
+  const adapter = startupAdapter(client, {
+    startupOptions: { sleep: clock.sleep, now: clock.nowFn, readinessTimeoutMs: 5_000, readinessPollIntervalMs: 100 },
+  });
+  assert.equal((await adapter.reconcileStartupOnce()).action, "idle");
+  assert.equal(deviceReads, 1);
+  assert.equal((await adapter.reconcileStartupOnce()).action, "already-reconciled");
+  assert.equal(deviceReads, 1, "no second reconciliation after clean success");
+  assert.equal(client.mutations().filter((c) => c.m === "delete").length, 1);
+});
+
+test("D9-9/10: at final startup failure the socket service still answers read-only status, connect stays blocked", async () => {
+  const client = new FakeClient();
+  client.getVersion = async () => "1.52";
+  client.listProfilePaths = async () => { throw nmUnavailable(); };
+  const clock = fakeClock();
+  const adapter = startupAdapter(client, {
+    startupOptions: {
+      sleep: clock.sleep, now: clock.nowFn,
+      readinessTimeoutMs: 5_000, readinessPollIntervalMs: 100,
+      maxAttempts: 2, retryDelayMs: 10,
+    },
+  });
+  assert.equal((await adapter.reconcileStartupOnce()).action, "reconciliation-failed");
+  // The Unix socket opens after startup failure (entry order is covered by
+  // F3-M); the service over it must keep answering read-only status while
+  // refusing connect — the preserved fail-closed contract.
+  const service = new HelperService({ adapter });
+  const request = (requestId, operation, payload = {}) => Buffer.from(JSON.stringify({
+    version: 2, requestId, deviceEpoch: null, operation, payload,
+  }));
+  const statusReply = JSON.parse(await service.handle(request("11111111-1111-4111-8111-111111111111", "get-status")));
+  assert.equal(statusReply.ok, true);
+  assert.equal(statusReply.result.connectOutcome, "recovery_failed");
+  assert.equal(statusReply.result.available, true);
+  const connectReply = JSON.parse(await service.handle(request(
+    "22222222-2222-4222-8222-222222222222", "try-connect",
+    { ssid: "HomeNet", password: "secret-home-pw", security: "WPA2-PSK" },
+  )));
+  assert.equal(connectReply.ok, false);
+  assert.equal(connectReply.error.code, "connect_busy", "connect blocked until a successful reconciliation");
+  assert.equal(client.mutations().length, 0, "no mutation slipped through");
+});
+
+test("D9-11: transient-failure recovery does not clear an ordinary retry-blocked latch", async () => {
+  const client = new FakeClient({ tempBehavior: "wrong" });
+  client.profiles.delete("/Settings/90");
+  client.getVersion = async () => "1.52";
+  const clock = fakeClock();
+  let n = 0;
+  // No setupAp: a failed attempt with a temp profile ends recovery_failed
+  // and latches the ordinary F5/F6 block. Startup reconciliation (even a
+  // successful bounded retry sequence) must never clear that latch.
+  const adapter = new NetworkManagerDbusAdapter({
+    client, enableTryConnect: true, requireStartupReconciliation: true,
+    startupOptions: { sleep: clock.sleep, now: clock.nowFn, readinessTimeoutMs: 5_000, readinessPollIntervalMs: 100 },
+    tryConnectOptions: { timeoutMs: 2000, pollIntervalMs: 1, uuidFactory: () => `d9-uuid-${++n}` },
+  });
+  assert.equal((await adapter.reconcileStartupOnce()).action, "idle");
+  assert.deepEqual(adapter.tryConnect({ ssid: "HomeNet", password: "secret-home-pw" }), { accepted: true });
+  await adapter.waitForCurrentAttempt().catch(() => {});
+  assert.equal((await adapter.getStatus()).connectOutcome, "recovery_failed");
+  assertConnectBlocked(adapter);
+  assert.equal((await adapter.reconcileStartupOnce()).action, "already-reconciled");
+  assert.equal((await adapter.getStatus()).connectOutcome, "recovery_failed", "ordinary latch survives startup re-checks");
+  assertConnectBlocked(adapter);
+});
+
+test("D9-readiness: a hanging readiness probe is bounded by probeTimeoutMs and does not hang startup", async () => {
+  const client = new FakeClient();
+  let probes = 0;
+  client.getVersion = async () => {
+    probes += 1;
+    if (probes === 1) return new Promise(() => {}); // never settles
+    return "1.52";
+  };
+  const clock = fakeClock();
+  const adapter = startupAdapter(client, {
+    startupOptions: {
+      sleep: clock.sleep, now: clock.nowFn,
+      readinessTimeoutMs: 5_000, readinessPollIntervalMs: 100, probeTimeoutMs: 20,
+    },
+  });
+  const result = await adapter.reconcileStartupOnce();
+  assert.equal(result.action, "idle", "startup proceeded after the bounded probe timed out and NM answered");
+  assert.ok(probes >= 2);
+});
+
+test("D9-anchor: unreadable anchor is permanent — one attempt, fail-closed, no mutation before anchor check", async () => {
+  const client = new FakeClient();
+  client.getVersion = async () => "1.52";
+  let lists = 0;
+  const realList = client.listProfilePaths.bind(client);
+  client.listProfilePaths = async () => { lists += 1; return realList(); };
+  const clock = fakeClock();
+  const adapter = startupAdapter(client, {
+    setupAp: { anchorPath: "/nonexistent/miroli-setup-ap-uuid" },
+    startupOptions: {
+      sleep: clock.sleep, now: clock.nowFn,
+      readinessTimeoutMs: 5_000, readinessPollIntervalMs: 100,
+      maxAttempts: 3, retryDelayMs: 100,
+    },
+  });
+  const result = await adapter.reconcileStartupOnce();
+  assert.equal(result.action, "reconciliation-failed");
+  assert.equal(result.errorCode, "setup_ap_unavailable");
+  assert.equal(result.attempts, 1, "anchor failure is permanent: no retries");
+  assert.equal(lists, 0, "reconciliation body never ran without a trusted anchor");
+  assert.equal(client.mutations().length, 0);
+  assertConnectBlocked(adapter);
 });

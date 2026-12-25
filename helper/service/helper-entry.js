@@ -47,7 +47,7 @@ const service = new HelperService({ adapter, logger: console });
 if (adapterMode === "dbus-next") {
   const startup = await adapter.reconcileStartupOnce();
   if (startup.action === "reconciliation-failed") {
-    console.error(`helper startup reconciliation failed closed (code=${startup.errorCode ?? "unknown"}); connect retry blocked`);
+    console.error(`helper startup reconciliation failed closed (code=${startup.errorCode ?? "unknown"}, attempts=${startup.attempts ?? "?"}); connect retry blocked`);
   }
 }
 const server = await new UnixSocketServer({ path: socketPath, service, allowedUids, allowedGids }).listen();

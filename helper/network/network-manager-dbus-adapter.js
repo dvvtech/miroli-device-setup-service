@@ -36,6 +36,45 @@ export function permanentCandidateMayRemain(error) {
 }
 
 /**
+ * Stage 4J (D9): bounded startup-readiness defaults. The readiness wait and
+ * the reconciliation retries are also bounded by the attempt count below, so
+ * startup can never loop forever. 30s of readiness polling covers a slow
+ * NetworkManager start on the Pi while staying well inside systemd's usual
+ * start timeout; a 5s per-probe bound matches the existing recovery call
+ * timeout (DEFAULT_RECOVERY_CALL_TIMEOUT_MS in setup-ap.js).
+ */
+export const DEFAULT_STARTUP_READINESS_TIMEOUT_MS = 30_000;
+export const DEFAULT_STARTUP_READINESS_POLL_INTERVAL_MS = 1_000;
+export const DEFAULT_STARTUP_PROBE_TIMEOUT_MS = 5_000;
+export const DEFAULT_STARTUP_RECONCILE_ATTEMPTS = 3;
+export const DEFAULT_STARTUP_RECONCILE_RETRY_DELAY_MS = 1_000;
+
+/**
+ * Transient-vs-permanent classification for startup reconciliation retries
+ * (whitelist, fail-closed default): only NetworkManager unavailability and
+ * a not-yet-visible Wi-Fi device may resolve by waiting/retrying while NM
+ * starts. Everything else is permanent for this startup sequence — anchor
+ * problems (setup_ap_unavailable), ownership mismatches
+ * (temp_profile_mismatch), ambiguous AP state (setup_ap_ambiguous),
+ * a missing promoter, unknown codes, and plain errors.
+ *
+ * Two classes are excluded explicitly even if they carry a transient-looking
+ * code: a timed-out D-Bus call (callTimeout) may still take effect late in
+ * NM, so blindly retrying it is unsafe; and an outcome where a permanent
+ * candidate may remain (permanentCandidateMayRemain) must never be retried,
+ * or promotion could create a second permanent candidate.
+ */
+export function isTransientStartupReconciliationError(error) {
+  if (!error || typeof error !== "object") return false;
+  if (error.callTimeout === true) return false;
+  if (permanentCandidateMayRemain(error)) return false;
+  if (error instanceof NmDbusUnavailableError) return true;
+  return error.code === "network_manager_unavailable"
+    || error.code === "wifi_device_not_found"
+    || error.code === "wifi_device_unavailable";
+}
+
+/**
  * Strict AP-recovery success contract: only an explicit, complete result
  * counts as restored. `restored === true` alone is not enough — the AP
  * object path, its IPv4 address and the attempts used must be present, and
@@ -128,17 +167,34 @@ export class NetworkManagerDbusAdapter {
   #inSetupSession = false;
   #setupAp = null;
   #logger = null;
+  // Stage 4J (D9): the single in-flight startup reconciliation (readiness
+  // wait + bounded retries), or null. Concurrent callers share it instead of
+  // running reconciliation in parallel.
+  #startupReconciliation = null;
+  #startupOptions;
 
   constructor({
     client = new NmDbusClient(), interfaceName = "wlan0", enableTryConnect = false,
     tryConnectOptions = {}, setupAp = null, logger = null,
-    requireStartupReconciliation = false,
+    requireStartupReconciliation = false, startupOptions = {},
   } = {}) {
     this.#client = client;
     this.#interfaceName = interfaceName;
     this.#setupAp = setupAp;
     this.#logger = logger;
     this.#startupBlocked = requireStartupReconciliation === true;
+    const positive = (value, fallback) => (Number.isFinite(value) && value > 0 ? value : fallback);
+    this.#startupOptions = {
+      readinessTimeoutMs: positive(startupOptions.readinessTimeoutMs, DEFAULT_STARTUP_READINESS_TIMEOUT_MS),
+      readinessPollIntervalMs: positive(startupOptions.readinessPollIntervalMs, DEFAULT_STARTUP_READINESS_POLL_INTERVAL_MS),
+      probeTimeoutMs: positive(startupOptions.probeTimeoutMs, DEFAULT_STARTUP_PROBE_TIMEOUT_MS),
+      maxAttempts: Number.isInteger(startupOptions.maxAttempts) && startupOptions.maxAttempts >= 1
+        ? startupOptions.maxAttempts : DEFAULT_STARTUP_RECONCILE_ATTEMPTS,
+      retryDelayMs: positive(startupOptions.retryDelayMs, DEFAULT_STARTUP_RECONCILE_RETRY_DELAY_MS),
+      sleep: typeof startupOptions.sleep === "function"
+        ? startupOptions.sleep : (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+      now: typeof startupOptions.now === "function" ? startupOptions.now : () => Date.now(),
+    };
     // Stage 3/4 code stays inert until explicitly enabled (gate 1B before real
     // radio use); when enabled, tryConnect is exposed over the wire protocol.
     if (enableTryConnect) {
@@ -374,8 +430,21 @@ export class NetworkManagerDbusAdapter {
    *    is claimed and retry is not blocked by startup alone.
    * Idempotent: a second run re-reads NM facts, deletes nothing that was
    * already gone, and never deletes permanent/user profiles.
+   *
+   * Stage 4J (D9): before the first attempt this waits (bounded) for
+   * NetworkManager to actually answer on D-Bus, and transient failures are
+   * retried a bounded number of times with bounded delays — never in
+   * parallel (concurrent callers share the single in-flight run), never
+   * infinitely, and never for permanent errors (see
+   * isTransientStartupReconciliationError). Final failure stays fail-closed
+   * exactly as above; the entry point still opens the socket afterwards so
+   * read-only status remains available while connect stays blocked.
    */
   async reconcileStartupOnce() {
+    // Stage 4J (D9): concurrent callers share the single in-flight startup
+    // reconciliation (readiness wait + bounded retries) — reconciliation
+    // never runs in parallel with itself.
+    if (this.#startupReconciliation) return this.#startupReconciliation;
     // No-op guards (idempotent repeat): a clean successful reconciliation is
     // never re-run, and an ordinary F5/F6 #retryBlocked latch (set by a real
     // attempt's recovery_failed) is never cleared or overwritten by startup
@@ -384,18 +453,105 @@ export class NetworkManagerDbusAdapter {
     if ((this.#startupReconciled && !this.#startupBlocked) || this.#retryBlocked) {
       return { action: "already-reconciled" };
     }
-    const failClosed = (error) => {
-      this.#logger?.warn?.("startup reconciliation failed closed; retry blocked until a successful re-check",
-        { code: error?.code, stage: error?.stage });
-      // Startup-only block: deliberately NOT #retryBlocked, so a later
-      // successful re-check can release connect (F3-R2) without ever
-      // touching the ordinary attempt latch.
-      this.#startupBlocked = true;
-      this.#startupReconciled = false;
-      this.#lastConnectOutcome = "recovery_failed";
-      return { action: "reconciliation-failed", errorCode: error?.code ?? null };
-    };
+    const run = this.#runStartupReconciliation();
+    this.#startupReconciliation = run;
     try {
+      return await run;
+    } finally {
+      if (this.#startupReconciliation === run) this.#startupReconciliation = null;
+    }
+  }
+
+  #failStartupClosed(error, attempts = 1) {
+    this.#logger?.warn?.("startup reconciliation failed closed; retry blocked until a successful re-check",
+      { code: error?.code, stage: error?.stage, attempts });
+    // Startup-only block: deliberately NOT #retryBlocked, so a later
+    // successful re-check can release connect (F3-R2) without ever
+    // touching the ordinary attempt latch.
+    this.#startupBlocked = true;
+    this.#startupReconciled = false;
+    this.#lastConnectOutcome = "recovery_failed";
+    return { action: "reconciliation-failed", errorCode: error?.code ?? null, attempts };
+  }
+
+  /**
+   * Stage 4J (D9): wait (bounded) until NetworkManager actually answers on
+   * D-Bus before any reconciliation is attempted. The probe is a factual
+   * availability check — the real client's `getVersion()` version-property
+   * read, falling back to `getDevices()` for clients without it — never the
+   * mere presence of a systemd unit. Each probe is bounded by
+   * probeTimeoutMs (a late settlement is discarded, mirroring
+   * SetupApError's boundedCall: the underlying call is not cancelled) and
+   * the whole wait by readinessTimeoutMs. Returns true when NM answered,
+   * false when the deadline passed without a single successful probe; no
+   * reconciliation (and therefore no mutation) happens before readiness.
+   */
+  async #waitForNetworkManagerReady() {
+    const { readinessTimeoutMs, readinessPollIntervalMs, probeTimeoutMs, sleep, now } = this.#startupOptions;
+    const deadline = now() + readinessTimeoutMs;
+    const probe = typeof this.#client.getVersion === "function"
+      ? () => this.#client.getVersion()
+      : () => this.#client.getDevices();
+    for (;;) {
+      let ready = false;
+      let timer = null;
+      const probePromise = Promise.resolve().then(probe);
+      try {
+        await Promise.race([
+          probePromise,
+          new Promise((resolve) => { timer = setTimeout(() => resolve("timeout"), probeTimeoutMs); }),
+        ]).then((outcome) => { ready = outcome !== "timeout"; });
+      } catch {
+        ready = false;
+      } finally {
+        if (timer) clearTimeout(timer);
+        // A timed-out probe may settle late; swallow it so it can neither
+        // surface as an unhandled rejection nor be read as readiness.
+        probePromise.catch(() => {});
+      }
+      if (ready) return true;
+      const remainingMs = deadline - now();
+      if (remainingMs <= 0) return false;
+      await sleep(Math.min(readinessPollIntervalMs, remainingMs));
+    }
+  }
+
+  /**
+   * Stage 4J (D9) driver: readiness wait, then reconcileStartup with a
+   * bounded number of attempts for transient errors only (see
+   * isTransientStartupReconciliationError), with bounded doubling delays
+   * between attempts. Permanent errors fail closed immediately. Success
+   * proceeds to normal operation; final failure stays startup-blocked
+   * (fail-closed) exactly as before. Never throws.
+   */
+  async #runStartupReconciliation() {
+    const { maxAttempts, retryDelayMs, sleep } = this.#startupOptions;
+    if (!(await this.#waitForNetworkManagerReady())) {
+      return this.#failStartupClosed(
+        new NmDbusUnavailableError("NetworkManager did not become available before the startup readiness deadline"),
+        0,
+      );
+    }
+    for (let attempt = 1; ; attempt += 1) {
+      try {
+        const result = await this.#attemptStartupReconciliation();
+        return { ...result, attempts: attempt };
+      } catch (error) {
+        if (attempt < maxAttempts && isTransientStartupReconciliationError(error)) {
+          const delayMs = retryDelayMs * 2 ** (attempt - 1);
+          this.#logger?.warn?.("startup reconciliation hit a transient NetworkManager error; bounded retry",
+            { code: error?.code, stage: error?.stage, attempt, delayMs });
+          await sleep(delayMs);
+          continue;
+        }
+        return this.#failStartupClosed(error, attempt);
+      }
+    }
+  }
+
+  /** One reconciliation attempt; throws on failure (the caller latches fail-closed). */
+  async #attemptStartupReconciliation() {
+    {
       const expectedApUuid = this.#setupAp ? await this.#expectedApUuid() : null;
       const promoteTemp = this.#connector
         ? ({ tempPath, settings }) => this.#connector.promoteExistingTemp({
@@ -442,8 +598,6 @@ export class NetworkManagerDbusAdapter {
       }
       this.#logger?.info?.("startup reconciliation complete", { action: result.action });
       return result;
-    } catch (error) {
-      return failClosed(error);
     }
   }
 
