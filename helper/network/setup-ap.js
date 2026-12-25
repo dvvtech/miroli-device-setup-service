@@ -88,6 +88,17 @@ function anchorError(reason, message, cause) {
 }
 
 /**
+ * Expected anchor owner for the current reader. A root reader (uid 0) must
+ * expect root:root regardless of its primary group: the production unit runs
+ * User=root with Group=miroli-helper, so getgid() is that group's GID, while
+ * provisioning creates the anchor as 0:0. An unprivileged reader (dev/CI)
+ * expects its own uid/gid — never a third party.
+ */
+export function expectedApUuidAnchorOwner({ uid = process.getuid?.(), gid = process.getgid?.() } = {}) {
+  return uid === 0 ? { uid: 0, gid: 0 } : { uid, gid };
+}
+
+/**
  * Read and validate the expected Setup AP profile UUID anchor (stage 4).
  * Fail-closed: anything unusual (missing file, symlink, wrong owner/mode on
  * POSIX, oversized or malformed content) means the AP profile is not trusted.
@@ -105,11 +116,9 @@ export async function readApUuidAnchor({ anchorPath = DEFAULT_AP_ANCHOR_PATH } =
     const stat = await handle.stat();
     if (!stat.isFile()) throw anchorError("anchor_invalid", "Setup AP UUID anchor is not a regular file");
     if (process.platform !== "win32") {
-      // Production helper runs as root: anchor must be root:root 0600. When the
-      // reader itself is unprivileged (dev/CI), owner and group must be the
-      // reader's own uid/gid instead — never a third party. Mode is strict.
-      const expectedUid = process.getuid?.() === 0 ? 0 : process.getuid?.();
-      const expectedGid = process.getgid?.() === 0 ? 0 : process.getgid?.();
+      // Production helper runs as root: anchor must be root:root 0600 (see
+      // expectedApUuidAnchorOwner for the uid/gid rule). Mode is strict.
+      const { uid: expectedUid, gid: expectedGid } = expectedApUuidAnchorOwner();
       if (stat.uid !== expectedUid || stat.gid !== expectedGid) {
         throw anchorError("anchor_permissions", "Setup AP UUID anchor has an unexpected owner or group");
       }

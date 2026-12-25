@@ -8,6 +8,11 @@
 (рабочее дерево перед Stage 4G чистое). Linux CI Stage 4F/4F-R1, согласно заданию, закрыт;
 в этом отчёте он не перепроверялся на устройстве.
 
+**Stage 4G-R1 (добавлено после детального ревью): блокер B9 подтверждён по коду и минимально
+исправлен** — см. раздел 0.1. Исправление только в логике проверки владельца anchor
+(`helper/network/setup-ap.js`) + регрессионный unit-тест; `Group=miroli-helper` в юните не тронут.
+На Raspberry Pi по-прежнему ничего не менялось и не выполнялось.
+
 ---
 
 ## 0. Вывод
@@ -26,9 +31,43 @@ Unix socket/SO_PEERCRED + D-Bus к NetworkManager» согласована ме�
 | B3 | Неиспользуемая native-зависимость `better-sqlite3` всё ещё в `package.json`/`package-lock.json` | Production-entrypoints ledger не импортируют, но `npm ci` всё равно будет собирать/скачивать этот native-модуль на Pi 3 — лишнее время и точка отказа | D3: либо отдельный кодовый этап удаления зависимости, либо осознанно принять сборку на устройстве сейчас |
 | B4 | Противоречие прав на `/etc/miroli` | Provisioning кода требует каталог `root:root 0700` и отказывается его чинить; `systemd/README.md` описывает env-файлы `0640 root:miroli-helper`. В каталоге `0700` групповое чтение физически невозможно | D4: функционально верен вариант `0700 root:root` + env `0600 root:root` (systemd читает EnvironmentFile от root до exec) |
 | B5 | Helper не ждёт NetworkManager при старте | Unit зависит только от `dbus.service`; если NM ещё не поднялся, reconciliation падает fail-closed, сокет всё равно открывается, а `startupBlocked` снимается только явным повторным вызовом внутри процесса — wire-операции для этого нет, лечится только ручным перезапуском helper | D9: строгий пред-старт чек «NM активен» + процедура ручного рестарта; `After=NetworkManager.service` — будущий отдельный этап |
-| B6 | Канал AP, страна, PSK не определены | Provisioning требует канал 1/6/11 от оператора; Stage 1 зафиксировал на Pi страну DE (`phy#0` — 99/world); сгенерированный PSK нигде не печатается и его владелец должен получить безопасно | D6, D7 |
+| B6 | Канал AP, страна, PSK не определены | Provisioning требует канал 1/6/11 от оператора; сгенерированный PSK нигде не печатается и его владелец должен получить безопасно. Про regulatory страны см. уточнение в D6: снимок Stage 1 (global DE, `phy#0=99`) сам по себе не доказывает эффективный домен на момент deployment | D6, D7 |
 | B7 | Сборка native addon на устройстве | `peer_credentials.node` собирается node-gyp под конкретную связку Linux/arm64/Node 22; Windows-артефакт этапа разработки не переносится. На Pi нужны python3/make/g++ и доступ node-gyp к заголовкам Node (сеть или кэш) | D5 |
 | B8 | Нет автозапуска и нет Restart — осознанно | После reboot сервисы не поднимутся; после падения — останутся мёртвыми до ручного старта. Это заданное поведение Stage 1/4, но владелец должен подтвердить, что на первом запуске это приемлемо | D10 |
+
+### 0.1 B9 (Stage 4G-R1): несовпадение GID helper и provisioning anchor — ПОДТВЕРЖДЁН И ИСПРАВЛЕН
+
+Проверка по фактическому коду:
+
+- `systemd/miroli-helper.service`: `User=root` + `Group=miroli-helper`. По семантике systemd
+  (`systemd.exec`, `Group=`) основной GID процесса выставляется в GID указанной группы
+  независимо от uid; `User=root` сам по себе GID 0 не даёт (он был бы primary-группой root
+  только при отсутствии `Group=`). Итог: helper-процесс имеет `uid=0`, `gid=<miroli-helper> ≠ 0`.
+- Provisioning пишет anchor как `root:root 0600` (`writeApUuidAnchor(... {uid=0, gid=0})` по умолчанию).
+- Старая формула в `readApUuidAnchor()` вычисляла ожидаемые uid и gid **независимо**:
+  `expectedGid = getgid()===0 ? 0 : getgid()`. Для systemd-helper это давало
+  `expectedGid = <miroli-helper>`, а `stat.gid` корректного anchor равен `0` → ложный отказ
+  `anchor_permissions`. Локальная симуляция этой пары значений на рабочей станции подтверждает:
+  старая формула — mismatch, исправленная — match. Следствие на устройстве было бы: startup
+  reconciliation падает fail-closed (`setup_ap_unavailable`/`anchor_permissions` →
+  `startupBlocked`, сокет открывается, но connect заблокирован навсегда до рестарта), при полном
+  соответствии anchor provisioning'у.
+
+Минимальное исправление (внесено в Stage 4G-R1, только `helper/network/setup-ap.js`):
+
+- Добавлена `expectedApUuidAnchorOwner({uid, gid})`: reader с `uid===0` ожидает ровно `0:0`;
+  непривилегированный reader (dev/CI) по-прежнему ожидает ровно свой uid/gid. `readApUuidAnchor`
+  теперь использует её вместо двух независимых тернаров.
+- `Group=miroli-helper` в юните **не изменён**: тот же GID нужен владельцу `/run/miroli`
+  и сокета (`0660`, проверка каталога сокета по `getgid()` helper-процесса) и primary-группе Web.
+- Регрессионный тест в `test/unit/setup-ap.test.js`: `(0,0)→0:0`, `(0,<group>)→0:0`,
+  `(1000,1000)→1000:1000`, `(1000,0)→1000:0`. Существующие POSIX-тесты anchor (valid file,
+  foreign group, mode) не ослаблены; на Windows они по-прежнему skip, на Linux CI — как раньше.
+- Остаточная проверка, которую нельзя закрыть без Linux/root: позитивный сценарий
+  «настоящий root-процесс с чужим primary GID читает настоящий `root:root 0600` файл» в CI от
+  непривилегированного пользователя невоспроизводим (файлу с владельцем 0 нужен root для chown).
+  Поэтому в шагах 7–8 плана PASS по-прежнему требует журнал reconciliation и `stat` anchor на самом
+  устройстве — это теперь проверка исправления B9 в реальной среде, а не только логики.
 
 Ниже — факты, таблицы и точная последовательность. Ничего из неоднозначностей
 самостоятельно не «исправлено»: там, где код и документация расходятся, зафиксировано
@@ -109,7 +148,7 @@ SO_PEERCRED проверяет именно эффективные uid/gid пи�
 | `/etc/miroli` | `root:root` | ровно **`0700`**, не symlink | Создание оператором до provisioning, либо сам provisioning при отсутствии | Жёсткое требование provisioning: существующий каталог иного владельца/режима — отказ без авторемонта (`assertAnchorDirectory`). Если каталог уже есть с другим режимом — СТОП, не `chmod` вслепую (D4) |
 | `/etc/miroli/helper.env` | `root:root` | **`0600`** (рекомендация вместо README `0640`) | Оператор, шаг 4 | Читается systemd (root) как EnvironmentFile. Секретов по дизайну нет, но файл влияет на allowlist/gates — доступ только root |
 | `/etc/miroli/web.env` | `root:root` | **`0600`** | Оператор, шаг 4 | Аналогично; в каталоге `0700` групповое чтение всё равно невозможно (B4/D4) |
-| `/etc/miroli/setup-ap-uuid` | `root:root` | ровно **`0600`**, обычный файл (не symlink), размер ≤ 37 байт, содержимое `<uuid>\n` | Только provisioning-скрипт (шаг 5) | Reader helper открывает с `O_NOFOLLOW` и проверяет uid/gid=текущего процесса (у root-helper это `0:0`), режим и каноничность UUID |
+| `/etc/miroli/setup-ap-uuid` | `root:root` | ровно **`0600`**, обычный файл (не symlink), размер ≤ 37 байт, содержимое `<uuid>\n` | Только provisioning-скрипт (шаг 5) | Reader helper открывает с `O_NOFOLLOW` и проверяет ожидаемого владельца по `expectedApUuidAnchorOwner()`: для root-helper ровно `0:0` независимо от его primary GID `miroli-helper` (B9, раздел 0.1), для непривилегированного reader — его собственный uid/gid; также проверяются режим и каноничность UUID |
 | `/run/miroli/` | `root:miroli-helper` | ровно **`0750`**, реальный каталог, `realpath` без symlink | systemd `RuntimeDirectory=miroli` + `RuntimeDirectoryMode=0750` в helper-юните | Код сокета требует: владелец uid `0` или текущий uid, gid = egid helper, режим ровно `0750`. Каталог удаляется по остановке юнита (по умолчанию) |
 | `/run/miroli/helper.sock` | `root:miroli-helper` | ровно **`0660`**, socket | Создаёт native listener helper | Код проверяет тип/uid/gid после bind и ставит `0660`; Web (egid `miroli-helper`) может connect |
 | `/etc/NetworkManager/system-connections/*.nmconnection` | `root:root` | `0600` (пишет сам NM) | NetworkManager по D-Bus `AddConnection2` с `TO_DISK` | Вручную не создавать и не править в этом deployment |
@@ -248,8 +287,9 @@ Provisioning запускает только root; не-root — выход с �
 1. `helper-entry.js:27` — `expectedApUuid: process.env.MIROLI_SETUP_AP_UUID || undefined`.
 2. `network-manager-dbus-adapter.js:149-154` — если `expectedApUuid` задан, он возвращается
    **сразу**, anchor-файл не читается вообще. Иначе вызывается `readApUuidAnchor()`.
-3. `setup-ap.js:96-130` — anchor-путь строг: `O_NOFOLLOW`, regular file, владелец/группа =
-   uid/gid текущего процесса (у root-helper: `0:0`), режим ровно `0600`, размер ≤37,
+3. `setup-ap.js` (`readApUuidAnchor` + `expectedApUuidAnchorOwner`, Stage 4G-R1) — anchor-путь строг:
+   `O_NOFOLLOW`, regular file, ожидаемый владелец по правилу B9 (root-helper: ровно `0:0`
+   независимо от primary GID; непривилегированный reader: собственный uid/gid), режим ровно `0600`, размер ≤37,
    содержимое — каноничный UUID. Всё это к env-значению не применяется: даже мусорная строка
    просто не совпадёт ни с одним профилем (fail-closed по факту), а валидный чужой UUID —
    молча станет «доверенной» AP, потому что `isSetupApProfile` сверяет только
@@ -445,7 +485,9 @@ iw dev wlan0 info; nmcli device status   # AP НЕ активирована, wla
 - Ожидаемо: создан TO_DISK профиль `miroli-setup-ap` (`autoconnect=no`, mode `ap`, band `bg`,
   канал выбранный, `ipv4.method=shared`, `192.168.4.1/24`, `ipv6=ignore`, интерфейс `wlan0`),
   anchor `root:root 0600` со значением UUID профиля; повторный запуск — `already-provisioned`
-  без изменений. SSID вида `Miroli-Setup-[0-9A-F]{4,8}`, PSK существует только внутри профиля NM.
+  без изменений. SSID генератора provisioning — ровно `Miroli-Setup-` + 4 uppercase hex
+  (`randomBytes(2)`; валидатор readback допускает 4–8 символов для чужих provisioned-профилей,
+  но генератор всегда даёт 4), PSK существует только внутри профиля NM.
 - PASS: UUID в anchor == UUID в `nmcli`; профиль неактивен; радио не переключилось.
 - FAIL: provisioning упал после создания профиля (компенсация в коде удаляет только свой
   verified-профиль и свой anchor; если `profileMayRemain=true` — СТОП и ручная инвентаризация,
@@ -645,7 +687,7 @@ journalctl -u miroli-helper.service --no-pager -n 20 | grep -E 'reconciliation|f
 | D3 | **`better-sqlite3` в зависимостях** (B3) | Отдельный кодовый этап удаления до сборки на Pi, либо письменно принять сборку/скачивание лишнего native-модуля на устройстве |
 | D4 | **Права `/etc/miroli`** (B4) | Каталог `root:root 0700`, env `0600 root:root`; `systemd/README.md` считать устаревшим в этой части и поправить отдельным документационным этапом |
 | D5 | **Доставка и сборка на Pi**: коммит, метод передачи репозитория, сеть/кэш для node-gyp, наличие python3/make/g++, apt при необходимости | Фиксированный коммит, сборка на самом Pi, запрет переноса Windows `node_modules/build` |
-| D6 | **Канал и страна**: 1/6/11 при фактически показанной Stage 1 стране DE и `phy#0=99` | Владелец называет один канал до шага 5; страна/regulatory на устройстве проверяются в шаге 1 и не «чинятся» наугад |
+| D6 | **Канал и страна**: код допускает только 1/6/11. Снимок Stage 1 показывал global regulatory domain `DE` при `phy#0 = 99` (world/unset на уровне phy): это разные уровни regulatory-конфигурации, и один снимок не доказывает, какой домен реально применяется к `wlan0` в момент deployment и какие каналы фактически разрешены | Владелец называет один канал до шага 5 с учётом фактического места эксплуатации; в шаге 1 заново проверяются `iw reg get` (global и phy) и доступность канала у phy, ничего не «чинится» наугад; если уровни расходятся — это стоп-фактор до выбора канала, а не мелочь |
 | D7 | **Получение и хранение PSK Setup AP**: provisioning PSK не печатает; владелец должен root-чтением секрета профиля NM один раз получить его и напечатать QR/наклейку вне репозитория и журналов | Способ и место хранения фиксируются до этапа B; в репозиторий, journal и этот отчёт PSK не попадает никогда |
 | D8 | **Независимый доступ на время радио-этапов**: Ethernet/локальная консоль и присутствие оператора | Подтвердить до шагов 7, A, D. SSH только по wlan0 — недостаточное предусловие |
 | D9 | **Порядок старта helper при неготовом NM** (B5) | Ручной пред-старт чек `NetworkManager active` + процедура «stop → исправить → start» при failed-closed; `After=NetworkManager.service`/re-reconcile — будущий кодовый этап |

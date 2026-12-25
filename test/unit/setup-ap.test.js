@@ -4,7 +4,7 @@ import { mkdtemp, writeFile, chmod, chown, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import {
-  readApUuidAnchor, findSetupApProfile, restoreSetupAp, reconcileStartup, SetupApError,
+  readApUuidAnchor, expectedApUuidAnchorOwner, findSetupApProfile, restoreSetupAp, reconcileStartup, SetupApError,
 } from "../../helper/network/setup-ap.js";
 import { NetworkManagerDbusAdapter } from "../../helper/network/network-manager-dbus-adapter.js";
 import {
@@ -138,6 +138,17 @@ test("anchor: valid file returns lowercase UUID", async (t) => {
   await writeFile(file, `${AP_UUID.toUpperCase()}\n`);
   if (process.platform !== "win32") await chmod(file, 0o600);
   assert.equal(await readApUuidAnchor({ anchorPath: file }), AP_UUID);
+});
+
+test("anchor owner: root reader expects 0:0 regardless of its primary group (B9)", () => {
+  // systemd User=root + Group=miroli-helper: uid 0, egid = the group, not 0.
+  // Provisioning writes the anchor as root:root, so a root reader must not
+  // derive the expected GID from its own (non-root) primary group.
+  assert.deepEqual(expectedApUuidAnchorOwner({ uid: 0, gid: 0 }), { uid: 0, gid: 0 });
+  assert.deepEqual(expectedApUuidAnchorOwner({ uid: 0, gid: 1001 }), { uid: 0, gid: 0 });
+  // Unprivileged reader (dev/CI) still expects exactly its own uid/gid.
+  assert.deepEqual(expectedApUuidAnchorOwner({ uid: 1000, gid: 1000 }), { uid: 1000, gid: 1000 });
+  assert.deepEqual(expectedApUuidAnchorOwner({ uid: 1000, gid: 0 }), { uid: 1000, gid: 0 });
 });
 
 test("anchor: missing file and malformed content fail closed", async (t) => {
