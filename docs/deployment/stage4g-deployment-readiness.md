@@ -25,6 +25,15 @@
 > `autoconnect=false`, и ни один сервис не активирует её при загрузке или при
 > (пере)появлении NM.
 >
+> **Актуализация Stage 4N-R1 (HEAD после `b1f330a`):** Stage 4K-F (`19a096b`) и
+> 4K-F-R1 (`8de00c0`) добавили автоматическую повторную регистрацию watcher после
+> неудачной первой попытки (исторический `could not watch…` — не терминален);
+> Stage 4N-R1 добавил положительное подтверждение `NetworkManager restart watcher
+> registered`, которое пишется только после фактического завершения асинхронной
+> регистрации. Поэтому watcher-проверка шагов 7/12 смотрит **последнее** событие
+> регистрации в журнале текущей инвокации. Команды доставки шага 3 разделены на
+> отдельный блок рабочей станции и отдельный блок Raspberry Pi.
+>
 > **Этот документ не является разрешением на deployment**: команды ниже —
 > описание будущего одобренного deployment-этапа; `enable`, запуск и проверки на
 > устройстве в рамках Stage 4K-E не выполняются. Актуальные решения владельца —
@@ -146,8 +155,15 @@ Unix socket/SO_PEERCRED + D-Bus к NetworkManager» согласована ме�
   прокси и выполняет forced re-reconciliation с теми же ограниченными retry.
   Сигналы во время активной попытки/recovery и trailing-edge сигналы во время
   recovery-прохода не теряются (Stage 4K-R1/R2: coalesced-латч, проходы строго
-  последовательны). Ручной перезапуск helper остаётся запасным действием при
-  исчерпанных повторах и fail-closed латче (шаг 7).
+  последовательны). Неудачная первая регистрация watcher автоматически повторяется
+  при следующей reconciliation/по защёлкнутому запросу (Stage 4K-F/-R1), а успешная
+  асинхронно завершённая регистрация подтверждается строкой
+  `NetworkManager restart watcher registered` (Stage 4N-R1; при pending, закрытом
+  адаптере или устаревшем поколении строка не пишется). Исторический
+  `could not watch…`, автоматический повтор и подтверждённый успех — три разных
+  факта журнала; deployment-проверка опирается на последнее событие (шаги 7/12).
+  Ручной перезапуск helper остаётся запасным действием при исчерпанных повторах
+  и fail-closed латче (шаг 7).
 - Операции helper по проводу: `get-identity`, `get-status`, `scan-wifi`, `ensure-setup-profile`,
   `try-connect`. Для D-Bus адаптера `ensure-setup-profile`/`begin-connect`/`rollback`-семантика
   закрыта (`radio_mutations_disabled`), `try-connect` доступен только при
@@ -503,8 +519,9 @@ cat /etc/miroli/setup-ap-uuid   # сверить с nmcli UUID профиля (�
 
 ## 6. Последовательность первого запуска (будущие команды; сейчас не выполнялись)
 
-Общие правила: все команды выполняет оператор на Pi с локального доступа или независимого
-канала (Ethernet/консоль), когда такой канал доступен. По принятому **D8 независимый канал
+Общие правила: команды выполняет оператор на Pi с локального доступа или независимого
+канала (Ethernet/консоль), когда такой канал доступен; единственное исключение —
+блок A шага 3 (rsync-доставка), который выполняется на рабочей станции (см. шаг 3). По принятому **D8 независимый канал
 не обязателен** для первого deployment и радиоопераций: допускается расчёт на автоматическое
 восстановление, принятый риск потери удалённого доступа зафиксирован в
 [stage4h-owner-decisions.md](stage4h-owner-decisions.md) (D8); независимый канал при его
@@ -620,26 +637,41 @@ stat -c '%U:%G %a %n' /opt/miroli /etc/miroli
   tarball репозитория; **`<EXPECTED_COMMIT_SHA>` зафиксирован до deployment (§6 preamble)
   — без него шаг не выполняется**; доступность сети/кэша для node-gyp. Зависимость
   `better-sqlite3` удалена Stage 4I (D3) и присутствовать не должна.
-- Команды (описание):
+- Команды доставки выполняются **в двух разных местах** — ниже два отдельных блока, не
+  смешивать их в одном shell. Placeholders `<EXPECTED_COMMIT_SHA>`, `<operator>` и
+  `<pi-address>` нужно заменить фактическими значениями из записи deployment перед
+  выполнением (команды записаны без начальных `#` и готовы к выполнению как есть после
+  такой замены).
+
+**Блок A — рабочая станция.** Этот блок выполняется **на рабочей станции из корня
+локального checkout репозитория** (там, где `.git` и HEAD равен `<EXPECTED_COMMIT_SHA>`),
+**не на Raspberry Pi**. Каталог назначения на Pi (`/opt/miroli/device-setup-service`)
+перед доставкой создаётся оператором на устройстве (`install -d -m 0755`, см. блок B);
+права уже созданного `rsync`'ом каталога в любом случае выравниваются в блоке B. Источник — локальный `./`, удалённая сторона —
+`<operator>@<pi-address>:/opt/miroli/device-setup-service/`. `node_modules/` и `build/`
+исключены и не переносятся; `.git` НЕ исключается — по нему ниже, уже на устройстве,
+проверяется SHA. `--rsync-path="sudo rsync"` — когда оператор по SSH не root и целевой
+каталог ему не принадлежит; альтернатива — вход по SSH под root (решение владельца,
+фиксируется в записи deployment). Команды блока целиком:
 
 ```sh
-# На устройстве (root): целевой каталог:
+git rev-parse HEAD
+test "$(git rev-parse HEAD)" = "<EXPECTED_COMMIT_SHA>" \
+  || { echo "STOP: workstation HEAD does not match EXPECTED_COMMIT_SHA"; exit 1; }
+test -d .git || { echo "STOP: run rsync from the repository root"; exit 1; }
+rsync -av --exclude='node_modules/' --exclude='build/' --exclude='coverage/' \
+  --exclude='*.log' --exclude='.DS_Store' --rsync-path="sudo rsync" \
+  ./ <operator>@<pi-address>:/opt/miroli/device-setup-service/
+```
+
+Вариант git вместо блока A (на устройстве): clone репозитория и checkout
+`<EXPECTED_COMMIT_SHA>` — в этом случае блок A целиком пропускается.
+
+**Блок B — Raspberry Pi (root).** Этот блок выполняется **на устройстве**, после блока A
+(или git-варианта). Проверка коммита обязательна в обоих вариантах доставки:
+
+```sh
 install -d -m 0755 /opt/miroli/device-setup-service
-# Доставка ровно зафиксированного коммита — команда rsync выполняется НА РАБОЧЕЙ СТАНЦИИ
-# из корня локального checkout репозитория (там, где .git и HEAD == <EXPECTED_COMMIT_SHA>),
-# источник — локальный ./, удалённая сторона — <operator>@<pi-address>:/opt/... .
-# node_modules/build/ и прочие локальные артефакты НЕ переносятся; .git НЕ исключается —
-# по нему на устройстве проверяется SHA ниже. --rsync-path="sudo rsync" — когда оператор
-# по SSH не root и целевой каталог ему не принадлежит; альтернатива — вход по SSH под root
-# (решение владельца, фиксируется в записи deployment). Эту команду на Pi не выполнять.
-#   [рабочая станция, корень репозитория:]
-#   git rev-parse HEAD        # обязан равняться <EXPECTED_COMMIT_SHA> до передачи
-#   test -d .git || { echo "STOP: run rsync from the repository root"; exit 1; }
-#   rsync -av --exclude='node_modules/' --exclude='build/' --exclude='coverage/' \
-#     --exclude='*.log' --exclude='.DS_Store' --rsync-path="sudo rsync" \
-#     ./ <operator>@<pi-address>:/opt/miroli/device-setup-service/
-# Вариант git (на устройстве): clone репозитория и checkout <EXPECTED_COMMIT_SHA>.
-# Проверка коммита обязательна в обоих вариантах доставки (на устройстве, root):
 git -C /opt/miroli/device-setup-service rev-parse HEAD
 test "$(git -C /opt/miroli/device-setup-service rev-parse HEAD)" \
   = "<EXPECTED_COMMIT_SHA>" \
@@ -791,8 +823,14 @@ nmcli -t -f NAME,UUID,TYPE connection show
 systemctl start miroli-helper.service
 systemctl is-active miroli-helper.service
 journalctl -u miroli-helper.service --no-pager -n 50
-# Регистрация NM restart watcher (A-03/R1), fail-closed. Пустой InvocationID, ошибка
-# systemctl/journalctl или пустой журнал — FAIL/exit 1, а не PASS по отсутствию строки:
+# Регистрация NM restart watcher (A-03/R1, Stage 4N-R1), fail-closed. Проверяется ПОСЛЕДНЕЕ
+# по времени событие регистрации в журнале ТЕКУЩЕЙ инвокации: маркер
+# "NetworkManager restart watcher registered" пишется кодом только после фактического
+# завершения асинхронной регистрации (AddMatch), при актуальном поколении и незакрытом
+# адаптере; более ранняя строка "could not watch for NetworkManager restarts" допустима,
+# если позже пришла повторная успешная регистрация (Stage 4K-F/-R1). Отсутствие обоих
+# событий — FAIL (отсутствие warning не считается доказательством). Пустой InvocationID,
+# ошибка systemctl/journalctl или пустой журнал — FAIL/exit 1:
 invocation_id=$(systemctl show miroli-helper.service -p InvocationID --value) \
   || { echo "FAIL: cannot read InvocationID of miroli-helper.service"; exit 1; }
 [ -n "$invocation_id" ] \
@@ -802,35 +840,43 @@ journal_text=$(journalctl "_SYSTEMD_INVOCATION_ID=$invocation_id" --no-pager) \
 [ -n "$journal_text" ] \
   || { echo "FAIL: journal for current helper invocation is empty"; exit 1; }
 case "$journal_text" in
-  *"could not watch for NetworkManager restarts"*)
-    echo "FAIL: NetworkManager restart watcher is not installed"; exit 1 ;;
-esac
-case "$journal_text" in
   *"startup reconciliation complete"*) ;;
   *) echo "FAIL: no startup reconciliation completion in current invocation journal"; exit 1 ;;
 esac
-echo "OK: watcher check passed for current helper invocation (see limitation below)"
+warn_marker="could not watch for NetworkManager restarts"
+ok_marker="NetworkManager restart watcher registered"
+last_warn_line=$(printf '%s\n' "$journal_text" | grep -n -F -e "$warn_marker" | tail -n 1 | cut -d: -f1 || true)
+last_ok_line=$(printf '%s\n' "$journal_text" | grep -n -F -e "$ok_marker" | tail -n 1 | cut -d: -f1 || true)
+case "$last_warn_line" in ''|*[!0-9]*) last_warn_line=0 ;; esac
+case "$last_ok_line" in ''|*[!0-9]*) last_ok_line=0 ;; esac
+[ "$last_ok_line" -gt "$last_warn_line" ] \
+  || { echo "FAIL: last NetworkManager watcher event in current invocation journal is not a confirmed registration"; exit 1; }
+echo "OK: watcher registration confirmed in current helper invocation"
 ```
 
 - Ожидаемо PASS-журнал: `startup reconciliation complete` с `action=normal`
   (рабочее домашнее соединение, свой permanent не активен — на первом запуске это ожидаемо)
   либо `action=idle`, если на момент старта нет рабочего соединения. Домашняя сеть при этом не тронута.
-  Дополнительно обязателен PASS watcher-проверки A-03/R1 (код 0 блока выше): непустой
-  `InvocationID`, журнал текущей инвокации успешно получен и непуст, в нём **нет** строки
-  `could not watch for NetworkManager restarts` и есть `startup reconciliation complete` —
-  одного сообщения reconciliation недостаточно: без watcher helper не обнаружит последующий
-  рестарт NM (D10) и deployment не может считаться PASS по восстановлению. **Ограничение
-  проверки (честно):** положительного лога успешной регистрации watcher в текущем коде нет —
-  успешный `AddMatch` молчалив, логируется только отказ. Поэтому проверка негативная: она
-  доказывает «ошибка регистрации не зафиксирована в полном журнале завершённой инвокации»,
-  но не отличает завершённую регистрацию от зависшей (pending) `AddMatch`, которая тоже не
-  даст строки отказа. Строгое доказательство регистрации потребовало бы программного лога
-  успеха — это изменение кода и вне scope Stage 4M-R1; остаточный риск фиксируется здесь
-  и принимается записью deployment.
+  Дополнительно обязателен PASS watcher-проверки A-03/R1 в редакции Stage 4N-R1 (код 0
+  блока выше): непустой `InvocationID`, журнал текущей инвокации успешно получен и непуст,
+  есть `startup reconciliation complete`, и **последнее** по времени событие регистрации
+  watcher в этом журнале — `NetworkManager restart watcher registered`. Одного сообщения
+  reconciliation недостаточно: без watcher helper не обнаружит последующий рестарт NM (D10)
+  и deployment не может считаться PASS по восстановлению. Семантика двух маркеров:
+  `could not watch for NetworkManager restarts` — исторический отказ конкретной попытки
+  регистрации (код затем автоматически повторяет регистрацию при следующей reconciliation /
+  по защёлкнутому запросу, Stage 4K-F/-R1); `NetworkManager restart watcher registered` —
+  фактическое подтверждение, которое код пишет **только после** успешного завершения
+  асинхронной регистрации (`AddMatch`/`watchNmRestarts`), при актуальном поколении и
+  незакрытом адаптере (Stage 4N-R1). Поэтому: последнее событие — registered → PASS (даже
+  если раньше был warning и повторная попытка его исправила); последнее — could not watch
+  → FAIL; событий нет (в т.ч. регистрация ещё pending) → FAIL; пустой/непрочитанный журнал
+  → FAIL. Отсутствие warning само по себе никогда не считается доказательством регистрации.
 - **FAIL-признаки**: `startup reconciliation failed closed`, `action=reconciliation-failed`,
   `action=ap-active`/`ap-restored`/`promoted` на первом запуске (неожиданное состояние),
-  `FAIL: NetworkManager restart watcher is not installed` или сама диагностическая строка
-  watcher в журнале текущей инвокации (даже при «reconciliation complete»);
+  `FAIL: last NetworkManager watcher event ... is not a confirmed registration`
+  (последнее событие — отказ, либо подтверждённой регистрации нет вовсе, даже при
+  «reconciliation complete»);
   `FAIL: cannot read InvocationID...`, `FAIL: InvocationID ... is empty`,
   `FAIL: journalctl failed...`, `FAIL: journal ... is empty` — отсутствие диагностической
   строки при ошибке получения журнала никогда не считается PASS.
@@ -842,8 +888,11 @@ echo "OK: watcher check passed for current helper invocation (see limitation bel
   исправить причину на устройстве, затем запустить снова (ручной старт; wire-операции
   пере-reconciliation по-прежнему нет). Если причина была в отсутствии/перезапуске NM,
   при его (пере)появлении helper сам сбрасывает старое D-Bus-соединение/прокси и выполняет
-  forced re-reconciliation с ограниченными повторами (Stage 4K/R1/R2), включая сигналы,
-  пришедшие во время активной попытки или recovery-прохода. Давать `try-connect` такому helper
+  forced re-reconciliation с ограниченными повторами (Stage 4K/R1/R2; неудачная
+  регистрация watcher при этом автоматически повторяется — Stage 4K-F/-R1 —
+  и считается установленной только после строки `NetworkManager restart watcher
+  registered`, Stage 4N-R1), включая сигналы, пришедшие во время активной попытки
+  или recovery-прохода. Давать `try-connect` такому helper
   нельзя в любом случае (он и так отвечает `connect_busy` до чистой reconciliation).
 - Откат шага: `systemctl stop miroli-helper.service`; проверить, что домашнее соединение на месте
   (`nmcli device status`), а stale-подобных остатков не должно требоваться: штатная остановка
@@ -951,9 +1000,11 @@ cat /etc/miroli/setup-ap-uuid; nmcli -t -f UUID connection show id miroli-setup-
 # не выводятся). Здесь аудит не дублируется.
 iw dev wlan0 info; nmcli device status; ip -br addr
 journalctl -u miroli-helper.service --no-pager -n 20 | grep -E 'reconciliation|failed'
-# Watcher текущей инвокации helper — тот же fail-closed блок A-03/R1, что в шаге 7
-# (непустой InvocationID; ошибка/пустота journalctl — FAIL/exit 1; строка отказа watcher
-# в журнале — FAIL; далее ограничение негативной проверки, см. шаг 7):
+# Watcher текущей инвокации helper — тот же fail-closed блок A-03/R1 (Stage 4N-R1),
+# что в шаге 7: непустой InvocationID; ошибка/пустота journalctl — FAIL/exit 1;
+# обязателен "startup reconciliation complete"; последнее событие регистрации —
+# "NetworkManager restart watcher registered" (ранний "could not watch..." допустим
+# только если позже была успешная повторная регистрация); событий нет — FAIL:
 invocation_id=$(systemctl show miroli-helper.service -p InvocationID --value) \
   || { echo "FAIL: cannot read InvocationID of miroli-helper.service"; exit 1; }
 [ -n "$invocation_id" ] \
@@ -963,14 +1014,18 @@ journal_text=$(journalctl "_SYSTEMD_INVOCATION_ID=$invocation_id" --no-pager) \
 [ -n "$journal_text" ] \
   || { echo "FAIL: journal for current helper invocation is empty"; exit 1; }
 case "$journal_text" in
-  *"could not watch for NetworkManager restarts"*)
-    echo "FAIL: NetworkManager restart watcher is not installed"; exit 1 ;;
-esac
-case "$journal_text" in
   *"startup reconciliation complete"*) ;;
   *) echo "FAIL: no startup reconciliation completion in current invocation journal"; exit 1 ;;
 esac
-echo "OK: watcher check passed for current helper invocation (see limitation below)"
+warn_marker="could not watch for NetworkManager restarts"
+ok_marker="NetworkManager restart watcher registered"
+last_warn_line=$(printf '%s\n' "$journal_text" | grep -n -F -e "$warn_marker" | tail -n 1 | cut -d: -f1 || true)
+last_ok_line=$(printf '%s\n' "$journal_text" | grep -n -F -e "$ok_marker" | tail -n 1 | cut -d: -f1 || true)
+case "$last_warn_line" in ''|*[!0-9]*) last_warn_line=0 ;; esac
+case "$last_ok_line" in ''|*[!0-9]*) last_ok_line=0 ;; esac
+[ "$last_ok_line" -gt "$last_warn_line" ] \
+  || { echo "FAIL: last NetworkManager watcher event in current invocation journal is not a confirmed registration"; exit 1; }
+echo "OK: watcher registration confirmed in current helper invocation"
 ```
 
 - Чек-лист владельца (подтверждается словами, не кодом): зафиксирован способ доступа к shell
@@ -979,10 +1034,11 @@ echo "OK: watcher check passed for current helper invocation (see limitation bel
   при неудачном восстановлении AP осознаётся; рядом телефон для подключения;
   выбран канал (D6) и способ получения PSK (D7); понятно, что активация AP разорвёт текущее
   домашнее соединение на единственном `wlan0`; MagicMirror на устройстве в этот момент не требует сети.
-- PASS: пара anchor/профиль сверена, AP неактивна, helper здоров, watcher-чек A-03/R1 пройден
-  кодом 0 (непустой InvocationID, журнал инвокации получен, нет строки
-  `could not watch for NetworkManager restarts`, есть `startup reconciliation complete`;
-  с зафиксированным в шаге 7 ограничением негативной проверки), полный аудит окружения
+- PASS: пара anchor/профиль сверена, AP неактивна, helper здоров, watcher-чек A-03/R1
+  (Stage 4N-R1) пройден кодом 0 (непустой InvocationID, журнал инвокации получен и непуст,
+  есть `startup reconciliation complete`, и последнее событие регистрации watcher —
+  `NetworkManager restart watcher registered`; более ранний `could not watch...` допустим
+  только при последующей успешной повторной регистрации, см. шаг 7), полный аудит окружения
   §3.4 части 1+2 пройден кодом 0 (env-файлы и эффективное окружение обоих юнитов), чек-лист
   подтверждён.
   **Выход шага — только готовность; команда активации в первом запуске не выполняется.**
@@ -1044,9 +1100,14 @@ echo "OK: watcher check passed for current helper invocation (see limitation bel
 
 - Рестарт NM при живом helper (Stage 4K/D10): helper по `NameOwnerChanged` сбрасывает старое
   D-Bus-соединение и кэшированные прокси и выполняет forced re-reconciliation с ограниченными
-  повторами; сигналы во время попытки/recovery не теряются (4K-R1/R2). Остаточный риск —
-  ошибка регистрации watch или исчерпанные повторы: тогда fail-closed с диагностикой в журнале
-  и ручное действие оператора по шагу 7.
+  повторами; сигналы во время попытки/recovery не теряются (4K-R1/R2). Регистрация watcher
+  различает в журнале три факта: исторический отказ отдельной попытки (`could not watch…`,
+  не терминален сам по себе), автоматическую повторную попытку (Stage 4K-F/-R1) и фактическое
+  подтверждение успеха (`NetworkManager restart watcher registered`, Stage 4N-R1 — пишется
+  только после завершения асинхронной регистрации при актуальном поколении). Остаточный риск —
+  все ограниченные попытки регистрации исчерпаны: тогда последнее событие — отказ,
+  watcher-проверка шагов 7/12 даёт FAIL, helper остаётся fail-closed с диагностикой в журнале,
+  и оператор действует по шагу 7 (стоп → причина → ручной старт).
 - Нет wire-операции пере-reconciliation: startup-failed helper остаётся с заблокированным
   connect (`connect_busy`) до чистой reconciliation — при (пере)появлении NM helper запускает
   её сам, иначе нужен ручной перезапуск после исправления причины (для read-only первого

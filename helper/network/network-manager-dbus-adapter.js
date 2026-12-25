@@ -595,6 +595,10 @@ export class NetworkManagerDbusAdapter {
         this.#nmWatchPromise = null;
         this.#nmWatchRetryRequested = false;
         if (typeof unsubscribe === "function") this.#nmWatchUnsubscribe = unsubscribe;
+        // Stage 4N-R1: positive observability — the async registration
+        // above has factually completed, the generation is current and
+        // the adapter is not closed, so the watch is installed now.
+        this.#logger?.info?.("NetworkManager restart watcher registered");
       },
       (error) => {
         const current = generation === this.#nmWatchGeneration;

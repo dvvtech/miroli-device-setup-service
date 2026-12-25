@@ -2043,3 +2043,163 @@ test("4K-F-R1-5: shutdown during a pending retry leaves no subscription, callbac
   assert.equal(second.watch.calls, 1, "rejection after shutdown triggers no retry registration");
   assert.equal(second.watch.unsubscribed, 0, "no subscription was ever installed");
 });
+
+// --- Stage 4N-R1: positive watcher-registration observability ----------------
+
+/**
+ * Capturing logger that preserves warn/info ordering, so tests can prove
+ * a historical registration failure followed by the one factual success
+ * confirmation ("NetworkManager restart watcher registered").
+ */
+function watcherLogCapture() {
+  const events = [];
+  return {
+    events,
+    logger: {
+      info: (msg) => events.push(`info:${msg}`),
+      warn: (...items) => events.push(`warn:${items.join(" ")}`),
+      error: () => {}, debug: () => {},
+    },
+    registeredCount() {
+      return events.filter((e) => e === "info:NetworkManager restart watcher registered").length;
+    },
+  };
+}
+
+function watcherObservabilityAdapter(client, logger) {
+  const clock = fakeClock();
+  return startupAdapter(client, {
+    logger,
+    startupOptions: {
+      sleep: clock.sleep, now: clock.nowFn,
+      readinessTimeoutMs: 300, readinessPollIntervalMs: 100, probeTimeoutMs: 50,
+    },
+  });
+}
+
+test("4N-R1-1: successful AddMatch logs exactly one confirmed registration", async () => {
+  const { client, watch } = controllableWatchClient();
+  const capture = watcherLogCapture();
+  const adapter = watcherObservabilityAdapter(client, capture.logger);
+
+  adapter.startNmRestartWatch();
+  watch.pending[0].resolve();
+  await new Promise((resolve) => setImmediate(resolve));
+  await new Promise((resolve) => setImmediate(resolve));
+
+  assert.equal(watch.calls, 1, "one registration attempt");
+  assert.equal(capture.registeredCount(), 1,
+    "exactly one success confirmation after the async registration completed");
+});
+
+test("4N-R1-2: failed first registration then successful retry logs warning before registered", async () => {
+  const { client, watch } = controllableWatchClient();
+  const capture = watcherLogCapture();
+  const adapter = watcherObservabilityAdapter(client, capture.logger);
+
+  adapter.startNmRestartWatch();
+  const reconciling = adapter.reconcileStartupOnce(); // production order: latches the retry
+  watch.pending[0].reject(addMatchBoom());
+  await until(() => watch.calls >= 2, "automatic retry registration started");
+  watch.pending[1].resolve();
+  assert.equal((await reconciling).action, "idle", "startup reconciliation itself was unaffected");
+  await new Promise((resolve) => setImmediate(resolve));
+
+  const warnIndex = capture.events.findIndex(
+    (e) => e.startsWith("warn:") && e.includes("could not watch for NetworkManager restarts"));
+  const registeredIndex = capture.events.findIndex(
+    (e) => e === "info:NetworkManager restart watcher registered");
+  assert.ok(warnIndex >= 0, "historical first failure stays diagnosable");
+  assert.ok(registeredIndex > warnIndex,
+    "the later factual confirmation supersedes the historical failure");
+  assert.equal(capture.registeredCount(), 1, "exactly one confirmation for the retried subscription");
+});
+
+test("4N-R1-3: failed retry leaves no registered confirmation", async () => {
+  const { client, watch } = controllableWatchClient();
+  const capture = watcherLogCapture();
+  const adapter = watcherObservabilityAdapter(client, capture.logger);
+
+  adapter.startNmRestartWatch();
+  const reconciling = adapter.reconcileStartupOnce();
+  // Reject the initial attempt and every bounded retry attempt that the
+  // existing 4K-F/-R1 machinery legitimately starts, until none remain.
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    const pending = watch.pending[attempt];
+    if (!pending) break;
+    pending.reject(addMatchBoom());
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  await reconciling.catch(() => {});
+  await new Promise((resolve) => setTimeout(resolve, 10));
+
+  assert.equal(capture.registeredCount(), 0,
+    "no success confirmation when every registration attempt failed");
+  assert.ok(capture.events.some(
+    (e) => e.startsWith("warn:") && e.includes("could not watch for NetworkManager restarts")),
+  "failures remain diagnosable");
+});
+
+test("4N-R1-4: pending registration promise never logs registered prematurely", async () => {
+  const { client, watch } = controllableWatchClient();
+  const capture = watcherLogCapture();
+  const adapter = watcherObservabilityAdapter(client, capture.logger);
+
+  adapter.startNmRestartWatch();
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(watch.calls, 1, "registration still in flight");
+  assert.equal(capture.registeredCount(), 0,
+    "pending AddMatch must not produce a success confirmation");
+
+  watch.pending[0].resolve();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(capture.registeredCount(), 1, "confirmation appears only after factual completion");
+});
+
+test("4N-R1-5: shutdown or stale generation never logs a false registered", async () => {
+  // (a) Adapter closed while the registration is pending; late resolve.
+  const first = controllableWatchClient();
+  const captureA = watcherLogCapture();
+  const adapterA = watcherObservabilityAdapter(first.client, captureA.logger);
+  adapterA.startNmRestartWatch();
+  adapterA.close();
+  first.watch.pending[0].resolve();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(captureA.registeredCount(), 0,
+    "late confirmation after shutdown is not logged as registered");
+  assert.equal(first.watch.unsubscribed, 1, "the late unsubscribe is still invoked immediately");
+
+  // (b) Watch stopped (generation superseded) while pending; late resolve.
+  const second = controllableWatchClient();
+  const captureB = watcherLogCapture();
+  const adapterB = watcherObservabilityAdapter(second.client, captureB.logger);
+  adapterB.startNmRestartWatch();
+  adapterB.stopNmRestartWatch();
+  second.watch.pending[0].resolve();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(captureB.registeredCount(), 0,
+    "confirmation from a stale generation is not logged as registered");
+  assert.equal(second.watch.unsubscribed, 1, "the stale unsubscribe is still invoked immediately");
+});
+
+test("4N-R1-6: repeated registration requests do not duplicate the confirmation", async () => {
+  const { client, watch } = controllableWatchClient();
+  const capture = watcherLogCapture();
+  const adapter = watcherObservabilityAdapter(client, capture.logger);
+
+  adapter.startNmRestartWatch();
+  adapter.startNmRestartWatch(); // duplicate while pending: shared attempt
+  adapter.startNmRestartWatch();
+  watch.pending[0].resolve();
+  await new Promise((resolve) => setImmediate(resolve));
+  await adapter.reconcileStartupOnce();
+  adapter.startNmRestartWatch(); // duplicates after installation: no-ops
+  adapter.startNmRestartWatch();
+  await adapter.reconcileStartupOnce();
+  await new Promise((resolve) => setImmediate(resolve));
+
+  assert.equal(watch.calls, 1, "one subscription, one registration attempt");
+  assert.equal(watch.callbacks.length, 1, "exactly one live callback");
+  assert.equal(capture.registeredCount(), 1,
+    "exactly one confirmation for the single installed subscription");
+});

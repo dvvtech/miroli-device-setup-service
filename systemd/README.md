@@ -23,7 +23,16 @@ declared for autostart at boot:
   failures a bounded number of times, and — since D10 — watches for
   NetworkManager (re)appearance (`NameOwnerChanged`): on reappearance
   it drops the old D-Bus connection and cached proxies, re-subscribes
-  and runs a forced re-reconciliation. Starting the helper never
+  and runs a forced re-reconciliation. Three journal facts are distinct:
+  a historical `could not watch for NetworkManager restarts` (one failed
+  registration attempt; registration is automatically retried at the
+  next reconciliation opportunity, Stage 4K-F/-R1, still bounded), and
+  `NetworkManager restart watcher registered` (Stage 4N-R1), written
+  only after the asynchronous registration has actually completed with
+  a current generation and an open adapter — never for a pending,
+  closed, or stale registration. The deployment check therefore
+  requires the registered marker to be the last watcher event of the
+  current invocation. Starting the helper never
   activates the Setup AP: the AP profile is provisioned with
   `autoconnect=false`, and reconciliation restores the AP only after
   an explicit setup trigger, never on boot or NM (re)appearance alone.
@@ -77,7 +86,13 @@ the new D-Bus name owner, discards the stale connection/proxies,
 reconciles again with the same bounded retries, and stays fail-closed
 (`connect_busy`) until a reconciliation confirms a safe state.
 Concurrent (re)appearance signals coalesce; reconciliation never runs
-in parallel with itself.
+in parallel with itself. A failed watcher registration (`could not
+watch…`) is historical per attempt and is automatically retried at
+the next reconciliation opportunity (bounded, Stage 4K-F/-R1); only
+`NetworkManager restart watcher registered` confirms that the
+asynchronous registration actually completed (Stage 4N-R1). If the
+last watcher event of an invocation is a failure — or there is no
+registration event at all — the deployment check fails closed.
 
 ## Files on the device
 
