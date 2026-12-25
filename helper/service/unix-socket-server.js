@@ -8,6 +8,10 @@ import { FrameDecoder } from "../protocol/frame-decoder.js";
 
 const require = createRequire(import.meta.url);
 
+// Sentinel distinguishing an operation-timeout expiry (connection-level
+// abandonment only) from an error thrown by the operation itself.
+const OPERATION_TIMEOUT = Symbol("operation-timeout");
+
 export class UnsupportedPeerCredentialVerifier {
   constructor() { this.supported = false; }
   async verify() { throw new Error("SO_PEERCRED verification is unavailable"); }
@@ -22,11 +26,16 @@ export class UnixSocketServer {
   #customVerifier;
 
   constructor({ path: socketPath, service, maxConnections = 16, maxQueuedRequests = 8, readTimeoutMs = 5000,
+    operationTimeoutMs = null,
     allowedUids, allowedGids, peerCredentialVerifier, socketMode = 0o660 } = {}) {
       if (!socketPath || !service) throw new TypeError("path and service are required");
     if (!Number.isInteger(maxConnections) || maxConnections < 1 || maxConnections > 128
         || !Number.isInteger(maxQueuedRequests) || maxQueuedRequests < 1 || maxQueuedRequests > 64
-        || !Number.isFinite(readTimeoutMs) || readTimeoutMs <= 0) throw new RangeError("Invalid helper server limits");
+        || !Number.isFinite(readTimeoutMs) || readTimeoutMs <= 0
+        || (operationTimeoutMs !== null
+          && (!Number.isFinite(operationTimeoutMs) || operationTimeoutMs <= 0))) {
+      throw new RangeError("Invalid helper server limits");
+    }
     if (!Array.isArray(allowedUids) || allowedUids.length === 0 || !allowedUids.every(isId)
         || !Array.isArray(allowedGids) || allowedGids.length === 0 || !allowedGids.every(isId)) {
       throw new TypeError("explicit allowedUids and allowedGids policies are required");
@@ -36,6 +45,17 @@ export class UnixSocketServer {
     this.maxConnections = maxConnections;
     this.maxQueuedRequests = maxQueuedRequests;
     this.readTimeoutMs = readTimeoutMs;
+    // Stage 2B-R1 (F1): bounded wait for ONE service.handle() call once a
+    // complete frame has been received, measured from the start of that
+    // call's processing — not from connect. Expiry destroys the
+    // connection (the client stopped waiting within its bound) but can
+    // never cancel the underlying operation or release its physical
+    // slot: handle() keeps running detached and only its response write
+    // is abandoned. Defaults to readTimeoutMs, which preserves the
+    // legacy Helper IPC bound; the privileged control socket passes an
+    // explicit larger value because SMC enter/exit legitimately run for
+    // tens of seconds.
+    this.operationTimeoutMs = operationTimeoutMs ?? readTimeoutMs;
     this.allowedUids = [...new Set(allowedUids)];
     this.allowedGids = [...new Set(allowedGids)];
     // Only the two established modes: 0660 for the legacy Web-facing
@@ -155,9 +175,27 @@ export class UnixSocketServer {
     let queued = 0;
     let verified = nativeCredentials !== null;
     let verificationPromise;
-    const timer = setTimeout(() => socket.destroy(), this.readTimeoutMs);
-    timer.unref?.();
-    socket.once("close", () => { clearTimeout(timer); this.#sockets.delete(socket); });
+    // Stage 2B-R1 (F1): the read timer bounds only the wait for the NEXT
+    // complete frame. It is armed when the connection is idle (nothing
+    // queued/in-flight) and deliberately NOT extended by partial chunks,
+    // so a slow-drip client cannot hold the connection forever. As soon
+    // as a complete frame is decoded the timer is cleared and the
+    // per-operation timeout governs that request instead; when the
+    // queue drains it re-arms for the next frame (idle clients still
+    // expire). An in-flight operation can therefore never be torn down
+    // by readTimeoutMs merely for being slow.
+    let readTimer = null;
+    const clearReadTimer = () => {
+      if (readTimer) { clearTimeout(readTimer); readTimer = null; }
+    };
+    const armReadTimer = () => {
+      clearReadTimer();
+      if (this.#closed || socket.destroyed || queued > 0) return;
+      readTimer = setTimeout(() => socket.destroy(), this.readTimeoutMs);
+      readTimer.unref?.();
+    };
+    armReadTimer();
+    socket.once("close", () => { clearReadTimer(); this.#sockets.delete(socket); });
     socket.on("data", async (chunk) => {
       try {
         if (!verified) {
@@ -174,16 +212,43 @@ export class UnixSocketServer {
         }
         const frames = decoder.push(chunk);
         if (queued + frames.length > this.maxQueuedRequests) { socket.destroy(); return; }
+        if (frames.length > 0) clearReadTimer();
         queued += frames.length;
         for (const frame of frames) {
           queue = queue.then(async () => {
-            const response = await this.service.handle(frame);
-            if (!response) { socket.destroy(); return; }
-            if (!socket.destroyed) {
-              if (socket.writableLength > 64 * 1024) { socket.destroy(); return; }
-              socket.write(encodeFrame(response));
+            const operation = (async () => {
+              const response = await this.service.handle(frame);
+              if (!response) { socket.destroy(); return; }
+              if (!socket.destroyed) {
+                if (socket.writableLength > 64 * 1024) { socket.destroy(); return; }
+                socket.write(encodeFrame(response));
+              }
+            })();
+            // Bounded wait for the RESULT only. On expiry the connection
+            // is destroyed, but `operation` itself is not (and cannot be)
+            // cancelled here: the physical radio operation and its slot
+            // continue to settlement inside the service/adapter, and a
+            // later request observes the state it actually produced. The
+            // detached operation's late rejection is swallowed; its late
+            // response write is guarded by socket.destroyed above.
+            operation.catch(() => {});
+            let opTimer = null;
+            const deadline = new Promise((_, reject) => {
+              opTimer = setTimeout(() => reject(OPERATION_TIMEOUT), this.operationTimeoutMs);
+            });
+            opTimer.unref?.();
+            try {
+              await Promise.race([operation, deadline]);
+            } catch (error) {
+              socket.destroy();
+              if (error !== OPERATION_TIMEOUT) throw error;
+            } finally {
+              if (opTimer) clearTimeout(opTimer);
             }
-          }).catch(() => socket.destroy()).finally(() => { queued -= 1; });
+          }).catch(() => socket.destroy()).finally(() => {
+            queued -= 1;
+            if (queued === 0) armReadTimer();
+          });
         }
       } catch { socket.destroy(); }
     });

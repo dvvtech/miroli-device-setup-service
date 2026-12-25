@@ -31,3 +31,25 @@ jobs:
 
       - name: Check patch whitespace
         run: git diff --check
+
+  # Stage 2B-R1 F2: the production control IPC policy is root-only
+  # (SO_PEERCRED uid 0 / gid 0), so its native tests only execute
+  # meaningfully as root. GitHub-hosted runners provide passwordless
+  # sudo for the runner user; no credentials are passed to any script.
+  control-ipc-root:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies (builds the native SO_PEERCRED addon)
+        run: npm ci
+
+      - name: Run native control IPC tests as root
+        run: sudo -n env PATH="$PATH" node --test test/integration-helper/setup-control-socket.test.js

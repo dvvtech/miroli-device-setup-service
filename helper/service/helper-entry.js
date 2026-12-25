@@ -137,6 +137,12 @@ if (setupControlService) {
     allowedUids: [0],
     allowedGids: [0],
     socketMode: 0o600,
+    // Stage 2B-R1 (F1): SMC enter/exit legitimately run far longer than
+    // the 5s frame-read bound (adapter caller-visible operation timeout
+    // is 30s plus confirmation fact reads). The operation wait is still
+    // bounded; expiry only abandons the connection, never the physical
+    // operation or its slot.
+    operationTimeoutMs: 120_000,
   }).listen();
 }
 const shutdown = async () => {
