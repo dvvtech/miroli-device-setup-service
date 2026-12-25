@@ -198,8 +198,17 @@ export class NetworkManagerDbusAdapter {
   // D10: NetworkManager (re)appearance watch (client.watchNmRestarts) and
   // the single in-flight recovery run triggered by it, or null.
   #nmWatchUnsubscribe = null;
+  #nmWatchPromise = null;
+  #nmWatchGeneration = 0;
   #nmRecovery = null;
   #adapterClosed = false;
+  // D10-R1: a forced reconciliation requested while a connect attempt
+  // or its AP recovery owned the client. Coalesced flag (any number of
+  // NM (re)appearance signals during one active operation produce one
+  // forced run after the operation releases the client). Consumed only
+  // when the forced run actually starts; dropped on shutdown or when
+  // the ordinary #retryBlocked latch makes it meaningless.
+  #pendingForcedReconciliation = false;
 
   constructor({
     client = new NmDbusClient(), interfaceName = "wlan0", enableTryConnect = false,
@@ -266,6 +275,10 @@ export class NetworkManagerDbusAdapter {
     this.#currentRecovery = recovery;
     recovery.finally(() => {
       if (this.#currentRecovery === recovery) this.#currentRecovery = null;
+      // D10-R1: AP recovery just released the client — a forced
+      // reconciliation latched during attempt+recovery may now run
+      // (the guard inside re-checks that the attempt slot is free too).
+      this.#runPendingForcedReconciliationIfIdle();
     });
     return recovery;
   }
@@ -347,7 +360,13 @@ export class NetworkManagerDbusAdapter {
     })();
     this.#currentAttempt = attempt;
     this.#inSetupSession = true;
-    const clear = () => { if (this.#currentAttempt === attempt) this.#currentAttempt = null; };
+    const clear = () => {
+      if (this.#currentAttempt === attempt) this.#currentAttempt = null;
+      // D10-R1: the busy slot may just have been released (attempt done,
+      // no recovery running in this branch) — start a latched forced
+      // reconciliation if one was requested during the attempt.
+      this.#runPendingForcedReconciliationIfIdle();
+    };
     attempt.then(
       (result) => {
         if (result?.outcome === "connected" && result.tempDeleted === true) {
@@ -491,7 +510,12 @@ export class NetworkManagerDbusAdapter {
       // or its AP recovery is running — those own the client right now;
       // and #retryBlocked above is still never touched.
       if (this.#currentAttempt || this.#currentRecovery) {
-        this.#logger?.warn?.("startup reconciliation deferred: a connection attempt or AP recovery is in progress");
+        // D10-R1: never lose the signal. Latch one pending forced run
+        // (repeated signals coalesce onto this single flag); it starts
+        // from #runPendingForcedReconciliationIfIdle once the attempt
+        // and its AP recovery have released the client.
+        this.#pendingForcedReconciliation = true;
+        this.#logger?.warn?.("startup reconciliation deferred until the active connection attempt/AP recovery completes");
         return { action: "reconciliation-deferred" };
       }
       this.#startupReconciled = false;
@@ -515,10 +539,12 @@ export class NetworkManagerDbusAdapter {
    * startup stays fail-closed exactly as before.
    */
   startNmRestartWatch() {
-    if (this.#nmWatchUnsubscribe) return () => this.stopNmRestartWatch();
+    if (this.#nmWatchUnsubscribe || this.#nmWatchPromise) return () => this.stopNmRestartWatch();
     if (typeof this.#client.watchNmRestarts !== "function") return () => {};
+    const generation = ++this.#nmWatchGeneration;
+    let registration;
     try {
-      this.#nmWatchUnsubscribe = this.#client.watchNmRestarts(() => {
+      registration = this.#client.watchNmRestarts(() => {
         void this.onNetworkManagerReappeared().catch((error) => {
           this.#logger?.warn?.("NetworkManager recovery handling failed", { code: error?.code });
         });
@@ -526,13 +552,37 @@ export class NetworkManagerDbusAdapter {
     } catch (error) {
       this.#logger?.warn?.("could not watch for NetworkManager restarts; recovery stays manual until restart",
         { code: error?.code ?? error?.name });
-      this.#nmWatchUnsubscribe = null;
       return () => {};
     }
+    // Real clients confirm the D-Bus AddMatch asynchronously: the watch
+    // counts as installed only once that registration resolves. A
+    // rejection (or a synchronous throw above) is fail-closed — logged,
+    // no watch, startup/recovery semantics unchanged. If this watch
+    // was stopped/superseded while registering, its late unsubscribe
+    // is invoked immediately instead of being stored.
+    this.#nmWatchPromise = Promise.resolve(registration).then(
+      (unsubscribe) => {
+        if (generation !== this.#nmWatchGeneration || this.#adapterClosed) {
+          try { unsubscribe?.(); } catch { /* already gone */ }
+          return;
+        }
+        this.#nmWatchPromise = null;
+        if (typeof unsubscribe === "function") this.#nmWatchUnsubscribe = unsubscribe;
+      },
+      (error) => {
+        if (generation === this.#nmWatchGeneration) this.#nmWatchPromise = null;
+        if (!this.#adapterClosed) {
+          this.#logger?.warn?.("could not watch for NetworkManager restarts; recovery stays manual until restart",
+            { code: error?.code ?? error?.name });
+        }
+      },
+    );
     return () => this.stopNmRestartWatch();
   }
 
   stopNmRestartWatch() {
+    this.#nmWatchGeneration += 1;
+    this.#nmWatchPromise = null;
     const unsubscribe = this.#nmWatchUnsubscribe;
     this.#nmWatchUnsubscribe = null;
     try { unsubscribe?.(); } catch { /* already gone underneath us */ }
@@ -589,9 +639,40 @@ export class NetworkManagerDbusAdapter {
     return result;
   }
 
+  /**
+   * D10-R1: start the latched forced reconciliation if (and only if)
+   * the client is idle right now. The flag is consumed before the run
+   * starts so concurrent release points cannot double-start it;
+   * reconcileStartupOnce itself also dedupes in-flight runs. Dropped
+   * silently on shutdown, and dropped (fail-closed) when the ordinary
+   * #retryBlocked latch is set, because a forced startup run must
+   * never clear that latch.
+   */
+  #runPendingForcedReconciliationIfIdle() {
+    if (!this.#pendingForcedReconciliation) return null;
+    if (this.#adapterClosed) {
+      this.#pendingForcedReconciliation = false;
+      return null;
+    }
+    if (this.#currentAttempt || this.#currentRecovery || this.#startupReconciliation) return null;
+    this.#pendingForcedReconciliation = false;
+    if (this.#retryBlocked) return null;
+    const run = this.reconcileStartupOnce({ force: true });
+    run.then((result) => {
+      if (result.action === "reconciliation-failed") {
+        this.#logger?.warn?.("deferred startup reconciliation after NetworkManager recovery failed closed; connect stays blocked until a clean re-check",
+          { code: result.errorCode ?? null, attempts: result.attempts ?? null });
+      }
+    }).catch((error) => {
+      this.#logger?.warn?.("deferred startup reconciliation failed", { code: error?.code });
+    });
+    return run;
+  }
+
   /** D10 shutdown: drop the watch subscription and close the D-Bus client. Idempotent. */
   close() {
     this.#adapterClosed = true;
+    this.#pendingForcedReconciliation = false;
     this.stopNmRestartWatch();
     try { this.#client.close?.(); } catch { /* already broken underneath us */ }
   }

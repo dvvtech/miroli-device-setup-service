@@ -116,10 +116,23 @@ export function wrapDbusSettings(settings, Variant) {
  * ActivateConnection. Callers gate enablement; this client stays read-only
  * unless those methods are invoked explicitly.
  */
+// Real D-Bus match rule for "NetworkManager got a (new) owner": the
+// bus driver is the sender of NameOwnerChanged, and arg0 restricts the
+// subscription to the org.freedesktop.NetworkManager name only.
+export const NM_NAME_OWNER_CHANGED_MATCH_RULE =
+  "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',"
+  + "member='NameOwnerChanged',arg0='org.freedesktop.NetworkManager'";
+
 export class NmDbusClient {
   #busFactory;
   #bus = null;
   #proxies = new Map();
+  // Active watchNmRestarts entries { bus, handler, active, registered },
+  // plus a refcount for the shared match rule above (the daemon keeps a
+  // single registration per rule; RemoveMatch must only be sent when
+  // the last watcher on this client goes away).
+  #nmWatches = new Set();
+  #nmMatchRefCount = 0;
 
   constructor({ busFactory = null } = {}) {
     this.#busFactory = busFactory;
@@ -153,11 +166,89 @@ export class NmDbusClient {
     const bus = this.#bus;
     this.#bus = null;
     this.#proxies.clear();
+    // Best-effort teardown of every NameOwnerChanged watch on the old
+    // bus: handlers are removed locally and, for registrations that
+    // completed, RemoveMatch is sent before disconnecting. A watch
+    // whose AddMatch is still in flight is marked inactive; when its
+    // registration settles it is removed without ever firing the
+    // callback (and never reuses the closed bus as a live client).
+    for (const entry of [...this.#nmWatches]) {
+      this.#teardownNmWatch(entry, { removeMatch: entry.registered });
+    }
     try {
       bus?.disconnect?.();
     } catch {
       // Already broken/closed underneath us; nothing left to release.
     }
+  }
+
+  #teardownNmWatch(entry, { removeMatch = true } = {}) {
+    if (!entry.active && !entry.registered) {
+      this.#nmWatches.delete(entry);
+      return;
+    }
+    const wasRegistered = entry.registered;
+    entry.active = false;
+    entry.registered = false;
+    this.#removeBusMessageHandler(entry.bus, entry.handler);
+    this.#nmWatches.delete(entry);
+    if (removeMatch && wasRegistered) {
+      void this.#removeNmMatch(entry.bus).catch(() => {
+        // Best effort on a closing/broken bus: the daemon drops the
+        // match when the connection goes away anyway.
+      });
+    }
+  }
+
+  #removeBusMessageHandler(bus, handler) {
+    try {
+      if (typeof bus?.removeListener === "function") bus.removeListener("message", handler);
+      else if (typeof bus?.off === "function") bus.off("message", handler);
+    } catch { /* handler already gone */ }
+  }
+
+  /** Send AddMatch/RemoveMatch for the NM NameOwnerChanged rule, refcounted per client. */
+  async #addNmMatch(bus) {
+    if (this.#nmMatchRefCount > 0) {
+      this.#nmMatchRefCount += 1;
+      return;
+    }
+    await this.#callBusDriver(bus, "AddMatch", NM_NAME_OWNER_CHANGED_MATCH_RULE);
+    this.#nmMatchRefCount = 1;
+  }
+
+  async #removeNmMatch(bus) {
+    if (this.#nmMatchRefCount <= 0) return;
+    this.#nmMatchRefCount -= 1;
+    if (this.#nmMatchRefCount > 0) return;
+    await this.#callBusDriver(bus, "RemoveMatch", NM_NAME_OWNER_CHANGED_MATCH_RULE);
+  }
+
+  /**
+   * One call to the bus driver (org.freedesktop.DBus). Uses the public
+   * dbus-next `call(Message)` API; falls back to the internal
+   * `_addMatch`/`_removeMatch` helpers when a bus object offers no
+   * `call` (thin wrappers/mocks). Failures propagate to the caller.
+   */
+  async #callBusDriver(bus, member, rule) {
+    if (typeof bus?.call === "function") {
+      const { Message } = require("dbus-next");
+      await bus.call(new Message({
+        path: "/org/freedesktop/DBus",
+        destination: "org.freedesktop.DBus",
+        interface: "org.freedesktop.DBus",
+        member,
+        signature: "s",
+        body: [rule],
+      }));
+      return;
+    }
+    const fallback = member === "AddMatch" ? bus?._addMatch : bus?._removeMatch;
+    if (typeof fallback === "function") {
+      await fallback.call(bus, rule);
+      return;
+    }
+    throw new Error(`D-Bus bus object cannot issue ${member}`);
   }
 
   async #proxy(path) {
@@ -217,21 +308,51 @@ export class NmDbusClient {
     });
   }
 
-  /** Invoke callback when NetworkManager (re)appears on the bus. Returns unsubscribe. */
-  watchNmRestarts(callback) {
+  /**
+   * Invoke callback when NetworkManager (re)appears on the bus.
+   * Registers a real AddMatch for NameOwnerChanged restricted to the
+   * NetworkManager name; the returned promise resolves to an
+   * unsubscribe function only after the daemon confirmed the match.
+   * The callback can never fire before that confirmation. On
+   * registration failure the handler is removed again and the promise
+   * rejects with NmDbusUnavailableError (fail-closed: the caller must
+   * treat the watch as not installed). Unsubscribing removes the
+   * handler and, for the last watcher, sends RemoveMatch.
+   */
+  async watchNmRestarts(callback) {
     const bus = this.#getBus();
-    const handler = (message) => {
+    if (typeof bus.on !== "function") {
+      throw new NmDbusUnavailableError("NetworkManager restart watch is unavailable: bus cannot deliver messages");
+    }
+    const entry = { bus, handler: null, active: true, registered: false };
+    entry.handler = (message) => {
+      if (!entry.active || !entry.registered) return;
       if (message?.type === "signal" && message?.member === "NameOwnerChanged"
         && message.body?.[0] === NM && typeof message.body?.[2] === "string" && message.body[2] !== "") {
         callback();
       }
     };
-    if (typeof bus.on !== "function") return () => {};
-    bus.on("message", handler);
-    return () => {
-      if (typeof bus.removeListener === "function") bus.removeListener("message", handler);
-      else if (typeof bus.off === "function") bus.off("message", handler);
-    };
+    bus.on("message", entry.handler);
+    this.#nmWatches.add(entry);
+    try {
+      await this.#addNmMatch(bus);
+    } catch (error) {
+      entry.active = false;
+      this.#removeBusMessageHandler(bus, entry.handler);
+      this.#nmWatches.delete(entry);
+      throw new NmDbusUnavailableError(
+        "NetworkManager restart watch registration (AddMatch) failed", { cause: error },
+      );
+    }
+    if (!entry.active) {
+      // close()/teardown ran while AddMatch was in flight: never mark
+      // registered, never fire, and undo the match best-effort.
+      this.#nmWatches.delete(entry);
+      await this.#removeNmMatch(bus).catch(() => {});
+      return () => {};
+    }
+    entry.registered = true;
+    return () => this.#teardownNmWatch(entry);
   }
 
   async getDevices() {

@@ -672,11 +672,11 @@ function permanentProfile(uuid, ssid = "HomeNet", { idUuid = uuid } = {}) {
   };
 }
 
-function startupAdapter(client, { enableTryConnect = true, startupOptions = {}, setupAp = { expectedApUuid: AP_UUID } } = {}) {
+function startupAdapter(client, { enableTryConnect = true, startupOptions = {}, setupAp = { expectedApUuid: AP_UUID }, logger = null } = {}) {
   let n = 0;
   return new NetworkManagerDbusAdapter({
     client, enableTryConnect,
-    setupAp,
+    setupAp, logger,
     requireStartupReconciliation: true,
     startupOptions,
     tryConnectOptions: { timeoutMs: 2000, pollIntervalMs: 1, uuidFactory: () => `startup-uuid-${++n}` },
@@ -1457,8 +1457,8 @@ test("D9-R1: permanent AP-lookup error (AccessDenied) fails closed without retri
  * prove no pre-close read happens after recovery), and the captured
  * watch callback simulates a NameOwnerChanged for NM.
  */
-function watchableClient() {
-  const client = new FakeClient();
+function watchableClient(clientOptions = {}) {
+  const client = new FakeClient(clientOptions);
   const state = {
     available: false,
     closeCalls: 0,
@@ -1486,14 +1486,19 @@ function watchableClient() {
   return { client, state };
 }
 
-function d10Adapter(client) {
+function d10Adapter(client, logs = null) {
   const clock = fakeClock();
   return startupAdapter(client, {
+    logger: logs ? { info: (msg) => logs.push(msg), warn: () => {}, error: () => {}, debug: () => {} } : null,
     startupOptions: {
       sleep: clock.sleep, now: clock.nowFn,
       readinessTimeoutMs: 300, readinessPollIntervalMs: 100, probeTimeoutMs: 50,
     },
   });
+}
+
+function reconciliationsCompleted(logs) {
+  return logs.filter((m) => m === "startup reconciliation complete").length;
 }
 
 test("D10-1: NM appears after the initial readiness deadline — fresh client, forced re-reconciliation clears the block", async () => {
@@ -1609,4 +1614,176 @@ test("D10-6: adapter close() unsubscribes the watch, closes the client, and stop
   assert.deepEqual(await adapter.onNetworkManagerReappeared(), { action: "closed" });
   assert.equal(state.lists, listsBefore, "no reconciliation after close");
   stop(); // the entry-point unsubscribe stays safe after adapter close
+});
+
+// --- D10-R1: deferred forced reconciliation (signal must not be lost) --------
+
+/** Poll a condition on the real timer without depending on fake-clock sleeps. */
+async function until(condition, label) {
+  for (let i = 0; i < 200; i += 1) {
+    if (await condition()) return;
+    await new Promise((resolve) => setTimeout(resolve, 1));
+  }
+  throw new Error(`condition never became true: ${label}`);
+}
+
+/**
+ * One forced reconciliation attempt reads the profile list twice
+ * (reconcileStartup's own scan + findSetupApProfile). Counting lists
+ * therefore counts forced attempts.
+ */
+const LISTS_PER_RECONCILE_ATTEMPT = 2;
+
+test("D10-R1-1: NM restart during an active connect — signal latched, exactly one forced reconciliation after the attempt completes", async () => {
+  const { client, state } = watchableClient();
+  state.available = true;
+  const logs = [];
+  const adapter = d10Adapter(client, logs);
+  adapter.startNmRestartWatch();
+  assert.equal((await adapter.reconcileStartupOnce()).action, "idle");
+
+  // Hold the attempt inside its AP security verification.
+  let releaseVerify;
+  const verifyGate = new Promise((resolve) => { releaseVerify = resolve; });
+  let verifyEntered = false;
+  const realProps = client.getAccessPointProps.bind(client);
+  client.getAccessPointProps = async (...args) => {
+    verifyEntered = true;
+    await verifyGate;
+    return realProps(...args);
+  };
+  assert.deepEqual(adapter.tryConnect({ ssid: "HomeNet", password: "secret-home-pw" }), { accepted: true });
+  await until(() => verifyEntered, "attempt entered security verification");
+  const reconciliationsAtSignal = reconciliationsCompleted(logs);
+
+  const deferred = await adapter.onNetworkManagerReappeared();
+  assert.equal(deferred.action, "reconciliation-deferred");
+  assert.equal(state.closeCalls, 1, "client was reset for the fresh NM incarnation");
+  assert.equal(reconciliationsCompleted(logs), reconciliationsAtSignal,
+    "no reconciliation ran while the attempt owned the client");
+  assert.throws(() => adapter.tryConnect({ ssid: "HomeNet", password: "secret-home-pw" }),
+    (e) => e.code === "connect_busy", "attempt still holding the busy slot");
+
+  releaseVerify();
+  await adapter.waitForCurrentAttempt();
+  await until(() => reconciliationsCompleted(logs) > reconciliationsAtSignal, "deferred reconciliation ran");
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(reconciliationsCompleted(logs) - reconciliationsAtSignal, 1,
+    "exactly one deferred forced reconciliation after the attempt released the client");
+  assert.equal(client.mutations().filter((c) => c.m === "activate").length, 2,
+    "only the attempt's own temp + promotion activations; the deferred reconciliation activated nothing");
+  // FakeClient keeps the promoted temp's active entry visible, so the
+  // forced reconciliation cannot derive "connected" from it; what must
+  // hold is: no recovery_failed latch appeared and the adapter is idle.
+  const status = await adapter.getStatus();
+  assert.equal(status.connecting, false);
+  assert.notEqual(status.connectOutcome, "recovery_failed");
+});
+
+test("D10-R1-2: NM restart during AP recovery — deferred reconciliation runs once recovery settles, AP restored by recovery itself", async () => {
+  const { client, state } = watchableClient({ tempBehavior: "wrong" });
+  state.available = true;
+  const adapter = d10Adapter(client);
+  adapter.startNmRestartWatch();
+  assert.equal((await adapter.reconcileStartupOnce()).action, "idle");
+  client.profiles.delete("/Settings/90"); // consumed by the initial reconciliation baseline
+
+  // Gate only the AP activation performed by AP recovery.
+  let releaseAp;
+  const apGate = new Promise((resolve) => { releaseAp = resolve; });
+  let apGateEntered = false;
+  const realActivate = client.activateConnection.bind(client);
+  client.activateConnection = async (path) => {
+    if (client.profiles.get(path)?.connection?.id === "miroli-setup-ap" && !apGateEntered) {
+      apGateEntered = true;
+      await apGate;
+    }
+    return realActivate(path);
+  };
+
+  assert.deepEqual(adapter.tryConnect({ ssid: "HomeNet", password: "wrong-pw-123456" }), { accepted: true });
+  await until(() => apGateEntered, "AP recovery entered its activation");
+  assert.ok(adapter.waitForCurrentRecovery(), "AP recovery is running");
+  const listsAtSignal = state.lists;
+
+  const deferred = await adapter.onNetworkManagerReappeared();
+  assert.equal(deferred.action, "reconciliation-deferred");
+  assert.equal(state.lists, listsAtSignal, "no reconciliation while attempt+recovery own the client");
+
+  releaseAp();
+  await adapter.waitForCurrentRecovery();
+  await until(() => state.lists >= listsAtSignal + LISTS_PER_RECONCILE_ATTEMPT, "deferred reconciliation ran");
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(state.lists - listsAtSignal, LISTS_PER_RECONCILE_ATTEMPT,
+    "exactly one deferred forced reconciliation after attempt+recovery completed");
+  assert.equal(client.mutations().filter((c) => c.m === "activate").length, 2,
+    "temp activation + recovery AP activation; deferred reconciliation added none");
+  assert.equal((await adapter.getStatus()).connectOutcome, "failed",
+    "confirmed AP recovery outcome preserved (ap-active reconciliation reports failed)");
+});
+
+test("D10-R1-3: several NM signals during one active attempt coalesce into one deferred reconciliation", async () => {
+  const { client, state } = watchableClient();
+  state.available = true;
+  const logs = [];
+  const adapter = d10Adapter(client, logs);
+  adapter.startNmRestartWatch();
+  await adapter.reconcileStartupOnce();
+
+  let releaseVerify;
+  const verifyGate = new Promise((resolve) => { releaseVerify = resolve; });
+  let verifyEntered = false;
+  const realProps = client.getAccessPointProps.bind(client);
+  client.getAccessPointProps = async (...args) => {
+    verifyEntered = true;
+    await verifyGate;
+    return realProps(...args);
+  };
+  adapter.tryConnect({ ssid: "HomeNet", password: "secret-home-pw" });
+  await until(() => verifyEntered, "attempt entered security verification");
+  const reconciliationsAtSignal = reconciliationsCompleted(logs);
+
+  assert.equal((await adapter.onNetworkManagerReappeared()).action, "reconciliation-deferred");
+  assert.equal((await adapter.onNetworkManagerReappeared()).action, "reconciliation-deferred");
+  if (state.watchCallback) state.watchCallback();
+  await new Promise((resolve) => setTimeout(resolve, 10));
+
+  releaseVerify();
+  await adapter.waitForCurrentAttempt();
+  await until(() => reconciliationsCompleted(logs) > reconciliationsAtSignal, "deferred reconciliation ran");
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(reconciliationsCompleted(logs) - reconciliationsAtSignal, 1,
+    "multiple signals during one attempt produced exactly one forced reconciliation");
+});
+
+test("D10-R1-4: shutdown cancels a latched deferred reconciliation — nothing runs after close", async () => {
+  const { client, state } = watchableClient();
+  state.available = true;
+  const logs = [];
+  const adapter = d10Adapter(client, logs);
+  adapter.startNmRestartWatch();
+  await adapter.reconcileStartupOnce();
+
+  let releaseVerify;
+  const verifyGate = new Promise((resolve) => { releaseVerify = resolve; });
+  let verifyEntered = false;
+  const realProps = client.getAccessPointProps.bind(client);
+  client.getAccessPointProps = async (...args) => {
+    verifyEntered = true;
+    await verifyGate;
+    return realProps(...args);
+  };
+  adapter.tryConnect({ ssid: "HomeNet", password: "secret-home-pw" });
+  await until(() => verifyEntered, "attempt entered security verification");
+
+  assert.equal((await adapter.onNetworkManagerReappeared()).action, "reconciliation-deferred");
+  const reconciliationsAtClose = reconciliationsCompleted(logs);
+  adapter.close();
+  assert.equal(state.watchCallback, null, "watch unsubscribed at shutdown");
+
+  releaseVerify();
+  await adapter.waitForCurrentAttempt().catch(() => {});
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(reconciliationsCompleted(logs), reconciliationsAtClose,
+    "no deferred reconciliation after shutdown");
 });

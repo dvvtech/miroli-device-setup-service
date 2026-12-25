@@ -2,7 +2,10 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { NetworkManagerDbusAdapter, securityLabel } from "../../helper/network/network-manager-dbus-adapter.js";
-import { NmDbusClient, unwrapDbusValue } from "../../helper/network/nm-dbus-client.js";
+import { EventEmitter } from "node:events";
+import {
+  NmDbusClient, unwrapDbusValue, NM_NAME_OWNER_CHANGED_MATCH_RULE,
+} from "../../helper/network/nm-dbus-client.js";
 import { HelperService } from "../../helper/service/helper-service.js";
 import { encodeHelperRequest } from "../../helper/protocol/helper-protocol.js";
 
@@ -192,4 +195,115 @@ test("HelperService surfaces the normalized code for a failing D-Bus read", asyn
   }))).toString("utf8"));
   assert.equal(reply.ok, false);
   assert.equal(reply.error.code, "network_manager_unavailable");
+});
+
+// --- D10-R1: real AddMatch registration for NameOwnerChanged ----------------
+
+/** Controllable stand-in for a dbus-next bus: records bus-driver calls. */
+class FakeWatchBus {
+  constructor() {
+    this.emitter = new EventEmitter();
+    this.calls = [];
+    this.addMatchGate = null;
+    this.addMatchError = null;
+    this.disconnected = false;
+  }
+  on(event, fn) { this.emitter.on(event, fn); return this; }
+  removeListener(event, fn) { this.emitter.removeListener(event, fn); return this; }
+  off(event, fn) { return this.removeListener(event, fn); }
+  disconnect() { this.disconnected = true; }
+  async call(msg) {
+    this.calls.push({ member: msg.member, path: msg.path, destination: msg.destination, body: [...(msg.body ?? [])] });
+    if (msg.member === "AddMatch") {
+      if (this.addMatchError) throw this.addMatchError;
+      if (this.addMatchGate) await this.addMatchGate;
+    }
+    return {};
+  }
+  emitMessage(msg) { this.emitter.emit("message", msg); }
+  members() { return this.calls.map((c) => c.member); }
+}
+
+function nmAppeared(name = "org.freedesktop.NetworkManager") {
+  return { type: "signal", member: "NameOwnerChanged", body: [name, "", ":1.42"] };
+}
+
+test("D10-R1 watch: real AddMatch restricts to NM NameOwnerChanged; callback only after registration; unsubscribe sends RemoveMatch", async () => {
+  const bus = new FakeWatchBus();
+  let releaseAdd;
+  bus.addMatchGate = new Promise((resolve) => { releaseAdd = resolve; });
+  const client = new NmDbusClient({ busFactory: () => bus });
+  let calls = 0;
+  const watching = client.watchNmRestarts(() => { calls += 1; });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(bus.members(), ["AddMatch"], "AddMatch issued to the bus driver");
+  assert.equal(bus.calls[0].destination, "org.freedesktop.DBus");
+  assert.equal(bus.calls[0].path, "/org/freedesktop/DBus");
+  assert.equal(bus.calls[0].body[0], NM_NAME_OWNER_CHANGED_MATCH_RULE);
+  assert.match(NM_NAME_OWNER_CHANGED_MATCH_RULE, /arg0='org\.freedesktop\.NetworkManager'/u,
+    "match rule is restricted to the NetworkManager name");
+
+  bus.emitMessage(nmAppeared());
+  assert.equal(calls, 0, "no recovery before the daemon confirmed AddMatch");
+
+  releaseAdd();
+  const unsubscribe = await watching;
+  bus.emitMessage(nmAppeared());
+  assert.equal(calls, 1, "NameOwnerChanged for NM fires after successful registration");
+  bus.emitMessage(nmAppeared("org.freedesktop.login1"));
+  bus.emitMessage({ type: "signal", member: "NameOwnerChanged", body: ["org.freedesktop.NetworkManager", ":1.1", ""] });
+  assert.equal(calls, 1, "other names and owner-loss do not fire");
+
+  unsubscribe();
+  assert.deepEqual(bus.members(), ["AddMatch", "RemoveMatch"], "unsubscribe removes the match");
+  assert.equal(bus.calls[1].body[0], NM_NAME_OWNER_CHANGED_MATCH_RULE);
+  bus.emitMessage(nmAppeared());
+  assert.equal(calls, 1, "handler removed on unsubscribe");
+});
+
+test("D10-R1 watch: AddMatch failure rejects fail-closed, handler removed, no callback ever", async () => {
+  const bus = new FakeWatchBus();
+  bus.addMatchError = new Error("AddMatch boom");
+  const client = new NmDbusClient({ busFactory: () => bus });
+  let calls = 0;
+  await assert.rejects(client.watchNmRestarts(() => { calls += 1; }), (error) => {
+    assert.equal(error.code, "network_manager_unavailable");
+    assert.equal(error.cause?.message, "AddMatch boom");
+    return true;
+  });
+  assert.deepEqual(bus.members(), ["AddMatch"], "no RemoveMatch for a registration that never happened");
+  bus.emitMessage(nmAppeared());
+  assert.equal(calls, 0);
+});
+
+test("D10-R1 watch: close() removes a live subscription on the old bus (RemoveMatch before disconnect) and never reuses it", async () => {
+  const bus = new FakeWatchBus();
+  const client = new NmDbusClient({ busFactory: () => bus });
+  let calls = 0;
+  await client.watchNmRestarts(() => { calls += 1; });
+  bus.emitMessage(nmAppeared());
+  assert.equal(calls, 1);
+
+  client.close();
+  assert.deepEqual(bus.members(), ["AddMatch", "RemoveMatch"], "close() unregisters the match best-effort");
+  assert.equal(bus.disconnected, true);
+  bus.emitMessage(nmAppeared());
+  assert.equal(calls, 1, "old-bus handler is gone after close");
+});
+
+test("D10-R1 watch: close() during a pending AddMatch never fires the callback and undoes the match when it lands", async () => {
+  const bus = new FakeWatchBus();
+  let releaseAdd;
+  bus.addMatchGate = new Promise((resolve) => { releaseAdd = resolve; });
+  const client = new NmDbusClient({ busFactory: () => bus });
+  let calls = 0;
+  const watching = client.watchNmRestarts(() => { calls += 1; });
+  await new Promise((resolve) => setImmediate(resolve));
+  client.close();
+  releaseAdd();
+  await watching;
+  // The late RemoveMatch is best-effort on the already-closed bus.
+  assert.deepEqual(bus.members(), ["AddMatch", "RemoveMatch"]);
+  bus.emitMessage(nmAppeared());
+  assert.equal(calls, 0, "a watch closed mid-registration must never fire");
 });
