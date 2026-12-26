@@ -232,8 +232,68 @@ class FakeWatchBus {
 }
 
 function nmAppeared(name = "org.freedesktop.NetworkManager") {
-  return { type: "signal", member: "NameOwnerChanged", body: [name, "", ":1.42"] };
+  return {
+    type: 4, sender: "org.freedesktop.DBus", path: "/org/freedesktop/DBus",
+    interface: "org.freedesktop.DBus", member: "NameOwnerChanged", signature: "sss",
+    body: [name, "", ":1.42"],
+  };
 }
+
+test("owner replacement discards pending proxy introspection and old replies", async () => {
+  const bus = new FakeWatchBus();
+  const client = new NmDbusClient({ busFactory: () => bus });
+  const stop = await client.watchNmRestarts(() => {});
+  const change = nmAppeared();
+  let release;
+  const stale = new Promise(resolve => { release = resolve; });
+  let calls = 0;
+  const proxy = value => ({ getInterface: () => ({ Get: () => value }) });
+  bus.getProxyObject = () => ++calls === 1 ? stale : proxy("current");
+  const old = client.getVersion();
+  bus.emitMessage(change);
+  assert.equal(await client.getVersion(), "current");
+  release(proxy("old"));
+  await assert.rejects(old, { code: "network_manager_unavailable" });
+  assert.equal(await client.getVersion(), "current");
+  assert.equal(calls, 2);
+
+  const [name] = change.body;
+  bus.emitMessage({ ...change, body: [name, ":1.42", ":1.43"] });
+  let started;
+  const entered = new Promise(resolve => { started = resolve; });
+  bus.getProxyObject = () => ({ getInterface: () => ({
+    Get: () => new Promise(resolve => { release = resolve; started(); }),
+  }) });
+  const pending = client.getVersion();
+  await entered;
+  bus.emitMessage({ ...change, body: [name, ":1.43", ""] });
+  release("late");
+  await assert.rejects(pending, { code: "network_manager_unavailable" });
+  stop();
+  client.close();
+});
+
+test("owner loss blocks calls and stale cleanup cannot target a replacement owner", async () => {
+  const bus = new FakeWatchBus();
+  const client = new NmDbusClient({ busFactory: () => bus });
+  let deletes = 0;
+  bus.getProxyObject = () => ({ getInterface: () => ({
+    Get: () => "available", Delete: () => { deletes++; },
+  }) });
+  const stop = await client.watchNmRestarts(() => {});
+  const [name] = nmAppeared().body;
+  await client.withCurrentOwner(async () => {
+    assert.equal(await client.getVersion(), "available");
+    bus.emitMessage({ ...nmAppeared(), body: [name, ":1.41", ""] });
+    await assert.rejects(client.getVersion(), { code: "network_manager_unavailable" });
+    bus.emitMessage(nmAppeared());
+    await assert.rejects(client.deleteConnection("/Settings/1"), { code: "network_manager_unavailable" });
+  });
+  assert.equal(deletes, 0);
+  assert.equal(await client.getVersion(), "available");
+  stop();
+  client.close();
+});
 
 test("D10-R1 watch: real AddMatch restricts to NM NameOwnerChanged; callback only after registration; unsubscribe sends RemoveMatch", async () => {
   const bus = new FakeWatchBus();
@@ -258,8 +318,14 @@ test("D10-R1 watch: real AddMatch restricts to NM NameOwnerChanged; callback onl
   bus.emitMessage(nmAppeared());
   assert.equal(calls, 1, "NameOwnerChanged for NM fires after successful registration");
   bus.emitMessage(nmAppeared("org.freedesktop.login1"));
-  bus.emitMessage({ type: "signal", member: "NameOwnerChanged", body: ["org.freedesktop.NetworkManager", ":1.1", ""] });
-  assert.equal(calls, 1, "other names and owner-loss do not fire");
+  const [name] = nmAppeared().body;
+  for (const patch of [
+    { type: "signal" }, { type: 2 }, { sender: ":1.22" }, { sender: undefined },
+    { path: "/" }, { interface: "org.example" }, { signature: "ss" }, { member: "Other" },
+    { body: [name, "bad", ""] }, { body: [name, "", ""] }, { body: [name, null, ":1.3"] },
+    { body: [name, "", ":1.3", "extra"] }, { body: [name, ":1.4", ":1.4"] },
+  ]) bus.emitMessage({ ...nmAppeared(), ...patch });
+  assert.equal(calls, 1, "other names, malformed or untrusted signals do not fire");
 
   unsubscribe();
   assert.deepEqual(bus.members(), ["AddMatch", "RemoveMatch"], "unsubscribe removes the match");

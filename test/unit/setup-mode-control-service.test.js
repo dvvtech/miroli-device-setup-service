@@ -121,6 +121,17 @@ test("reconciliation in progress rejects mutations fail-closed", async () => {
   assert.equal((await call(service, "enter-setup-mode")).state, "SETUP_ACTIVE");
 });
 
+test("a late reconciliation cannot reopen control after NM owner loss", async () => {
+  const { service } = makeControl();
+  const pending = service.reconcileAndNote();
+  service.noteReconciliationStarted();
+  await pending;
+  assert.equal(service.getStatusSnapshot().reconciled, false);
+  await assert.rejects(call(service, "enter-setup-mode"), { code: "setup_controller_not_ready" });
+  await service.reconcileAndNote();
+  assert.equal(service.reconciled, true);
+});
+
 test("terminal recovery latch denies enter/exit after reconciliation", async () => {
   const { adapter, service } = makeControl({ retryBlocked: true });
   const settled = await service.reconcileAndNote();

@@ -1616,6 +1616,74 @@ test("D10-6: adapter close() unsubscribes the watch, closes the client, and stop
   stop(); // the entry-point unsubscribe stays safe after adapter close
 });
 
+test("D10 loss immediately retires facts without recovery, replacement rejects a stale pass", async () => {
+  const { client, state } = watchableClient();
+  state.available = true;
+  const logs = [];
+  const adapter = d10Adapter(client, logs);
+  adapter.startNmRestartWatch();
+  await adapter.reconcileStartupOnce();
+  const first = (await adapter.getFacts()).nmGeneration;
+  const notify = state.watchCallback;
+  let settled = 0, invalidations = 0;
+  adapter.setOnNmRecoverySettled(() => { settled++; }, () => { invalidations++; });
+  const lists = state.lists;
+  const devices = client.getDevices.bind(client);
+  let release;
+  client.getDevices = () => new Promise(resolve => { release = () => resolve(devices()); });
+  const read = adapter.getStatus();
+  notify({ oldOwner: ":1.2", newOwner: "" });
+  assert.equal(invalidations, 1);
+  release();
+  await assert.rejects(read, { code: "network_manager_unavailable" });
+  await assert.rejects(adapter.getFacts(), { code: "network_manager_unavailable" });
+  assertConnectBlocked(adapter);
+  assert.equal(state.lists, lists);
+  assert.equal(settled, 0);
+  assert.equal(state.watchCallback, notify);
+
+  release = null;
+  notify({ oldOwner: "", newOwner: ":1.3" });
+  await until(() => release, "first recovery entered device read");
+  const completed = reconciliationsCompleted(logs);
+  notify({ oldOwner: ":1.3", newOwner: ":1.4" });
+  assert.equal(invalidations, 3);
+  assertConnectBlocked(adapter);
+  client.getDevices = devices;
+  release();
+  await until(() => settled === 1, "latest owner reconciled");
+  assert.equal(reconciliationsCompleted(logs), completed + 1);
+  const facts = await adapter.getFacts();
+  assert.equal(facts.nmGeneration, first + 3);
+  assert.equal(facts.startupBlocked, false);
+  assert.equal(client.mutations().filter(c => c.m === "activate").length, 0);
+  adapter.close();
+  notify({ oldOwner: ":1.4", newOwner: "" });
+  assert.equal(invalidations, 3);
+});
+
+test("D10 loss during startup blocks late success until a fresh owner appears", async () => {
+  const { client, state } = watchableClient();
+  state.available = true;
+  const adapter = d10Adapter(client);
+  let release;
+  client.getVersion = () => new Promise(resolve => { release = resolve; });
+  const startup = adapter.reconcileStartupOnce();
+  await until(() => release, "startup probe entered");
+  state.watchCallback({ oldOwner: ":1.1", newOwner: "" });
+  release("1.52");
+  assert.equal((await startup).action, "reconciliation-failed");
+  assert.equal(state.lists, 0);
+  assertConnectBlocked(adapter);
+  client.getVersion = async () => "1.52";
+  let settled = false;
+  adapter.setOnNmRecoverySettled(() => { settled = true; });
+  state.watchCallback({ oldOwner: "", newOwner: ":1.2" });
+  await until(() => settled, "new owner reconciled");
+  assert.equal((await adapter.getFacts()).startupBlocked, false);
+  adapter.close();
+});
+
 // --- D10-R1: deferred forced reconciliation (signal must not be lost) --------
 
 /** Poll a condition on the real timer without depending on fake-clock sleeps. */
@@ -1665,16 +1733,13 @@ test("D10-R1-1: NM restart during an active connect — signal latched, exactly 
     (e) => e.code === "connect_busy", "attempt still holding the busy slot");
 
   releaseVerify();
-  await adapter.waitForCurrentAttempt();
+  await assert.rejects(adapter.waitForCurrentAttempt(), { code: "network_manager_unavailable" });
   await until(() => reconciliationsCompleted(logs) > reconciliationsAtSignal, "deferred reconciliation ran");
   await new Promise((resolve) => setTimeout(resolve, 10));
   assert.equal(reconciliationsCompleted(logs) - reconciliationsAtSignal, 1,
     "exactly one deferred forced reconciliation after the attempt released the client");
-  assert.equal(client.mutations().filter((c) => c.m === "activate").length, 2,
-    "only the attempt's own temp + promotion activations; the deferred reconciliation activated nothing");
-  // FakeClient keeps the promoted temp's active entry visible, so the
-  // forced reconciliation cannot derive "connected" from it; what must
-  // hold is: no recovery_failed latch appeared and the adapter is idle.
+  assert.equal(client.mutations().filter((c) => c.m === "activate").length, 0,
+    "pre-restart security verification cannot authorize activation on the new owner");
   const status = await adapter.getStatus();
   assert.equal(status.connecting, false);
   assert.notEqual(status.connectOutcome, "recovery_failed");
@@ -1749,7 +1814,7 @@ test("D10-R1-3: several NM signals during one active attempt coalesce into one d
   await new Promise((resolve) => setTimeout(resolve, 10));
 
   releaseVerify();
-  await adapter.waitForCurrentAttempt();
+  await assert.rejects(adapter.waitForCurrentAttempt(), { code: "network_manager_unavailable" });
   await until(() => reconciliationsCompleted(logs) > reconciliationsAtSignal, "deferred reconciliation ran");
   await new Promise((resolve) => setTimeout(resolve, 10));
   assert.equal(reconciliationsCompleted(logs) - reconciliationsAtSignal, 1,

@@ -97,7 +97,7 @@ if (setupControlService && adapterMode === "dbus-next") {
     } catch (error) {
       console.error(`setup-mode reconciliation after NetworkManager recovery failed closed (code=${error?.code ?? "unknown"})`);
     }
-  });
+  }, () => setupControlService.noteReconciliationStarted());
 }
 // D10: watch for NetworkManager (re)appearance BEFORE the first
 // reconciliation, so an NM that only comes up after the bounded startup

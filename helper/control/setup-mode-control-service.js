@@ -22,6 +22,7 @@ export class SetupModeControlService {
   #controller;
   #logger;
   #reconciled = false;
+  #revision = 0;
 
   constructor({ controller, logger = null } = {}) {
     if (!controller
@@ -44,6 +45,7 @@ export class SetupModeControlService {
   }
 
   noteReconciliationStarted() {
+    this.#revision += 1;
     this.#reconciled = false;
   }
 
@@ -57,10 +59,12 @@ export class SetupModeControlService {
   // not a license to accept mutations — the SMC policy denies those.
   async reconcileAndNote() {
     this.noteReconciliationStarted();
+    const revision = this.#revision;
     try {
       return await this.#controller.reconcile();
     } finally {
-      this.noteReconciliationSettled();
+      // A newer owner change may have invalidated this pass while it drained.
+      if (revision === this.#revision) this.noteReconciliationSettled();
     }
   }
 

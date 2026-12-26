@@ -209,6 +209,8 @@ export class NetworkManagerDbusAdapter {
   // explicit opportunity, never a loop.
   #nmWatchRetryRequested = false;
   #nmRecovery = null;
+  #nmOwnerLost = false;
+  #onNmInvalidated = null;
   #adapterClosed = false;
   // D10-R1: a forced reconciliation requested while a connect attempt
   // or its AP recovery owned the client. Coalesced flag (any number of
@@ -221,10 +223,8 @@ export class NetworkManagerDbusAdapter {
   // in-flight recovery run. A signal arriving after the current pass has
   // started reading NM facts (its first reconciliation attempt) is latched
   // here — coalesced to one flag — so #runNmRecovery loops into one more
-  // forced pass instead of losing the signal. A signal arriving before
-  // any fact read of the current pass (still in the readiness probe, or
-  // queued behind the initial startup run) is covered by that pass's own
-  // upcoming reads and is not latched. Dropped on shutdown.
+  // forced pass instead of losing the signal. A verified owner change
+  // also invalidates a readiness probe. Loss cancels the pending pass.
   #nmRecoveryRerunRequested = false;
   #nmRecoveryAttemptBaseline = 0;
   #startupAttemptCount = 0;
@@ -255,9 +255,8 @@ export class NetworkManagerDbusAdapter {
   // still running inside a Setup AP operation. Exposed via getFacts().
   #lastStaRestoreOutcome = null;
   #staRestorePending = false;
-  // Stage 2A-R2: NetworkManager generation, advanced every time the
-  // D-Bus client is dropped for a (re)appeared NM incarnation in
-  // #runNmRecovery. STA restoration captures the generation before its
+  // Advance synchronously on loss, replacement or appearance, before
+  // waiting for recovery. STA restoration captures the generation before its
   // raw ActivateConnection; a change means any reply/poll snapshot from
   // the old incarnation is untrusted and only a fresh facts read may
   // confirm restoration. Waiters are resolved on advance so a restore
@@ -331,10 +330,14 @@ export class NetworkManagerDbusAdapter {
     return null;
   }
 
+  #withCurrentOwner(operation) {
+    return this.#client.withCurrentOwner ? this.#client.withCurrentOwner(operation) : operation();
+  }
+
   /** AP recovery after a failed attempt: delete verified temp, restore AP. Never throws. */
   #recoverAfterFailure(error, ssid) {
     if (!this.#setupAp || !error?.tempPath) return null;
-    const recovery = (async () => {
+    const recovery = this.#withCurrentOwner(async () => {
       try {
         const expectedApUuid = await this.#expectedApUuid();
         // Optional injected restore (tests only; production config never sets
@@ -356,7 +359,7 @@ export class NetworkManagerDbusAdapter {
           { code: recoveryError?.code, stage: recoveryError?.stage });
         return { restored: false, error: recoveryError };
       }
-    })();
+    });
     this.#currentRecovery = recovery;
     recovery.finally(() => {
       if (this.#currentRecovery === recovery) this.#currentRecovery = null;
@@ -426,18 +429,21 @@ export class NetworkManagerDbusAdapter {
     // The previous outcome is dropped here, before the helper answers
     // "accepted", so no later get-status can report it for this attempt.
     const generation = ++this.#connectGeneration;
+    const nmGeneration = this.#nmGeneration;
     this.#lastConnectOutcome = null;
     // Stage 2A: physical-completion record for waitForConnectOutcome().
     // Replaces the previous attempt's record synchronously, so a waiter
     // can never be handed the previous generation's completion.
     let resolveDone;
     const donePromise = new Promise((resolve) => { resolveDone = resolve; });
-    const done = { generation, outcome: null, promise: donePromise, resolve: resolveDone };
+    const done = { generation, nmGeneration, outcome: null, promise: donePromise, resolve: resolveDone };
     this.#attemptDone = done;
     const recordOutcome = (outcome) => {
       if (this.#connectGeneration !== generation) return;
-      this.#lastConnectOutcome = outcome;
-      done.outcome = outcome;
+      if (nmGeneration === this.#nmGeneration) {
+        this.#lastConnectOutcome = outcome;
+        done.outcome = outcome;
+      }
       // ANY recovery_failed terminal outcome latches the retry block for
       // the lifetime of this helper process (tempDeleted=false, AP
       // restore not explicitly confirmed, restore threw, or a permanent
@@ -447,10 +453,11 @@ export class NetworkManagerDbusAdapter {
       // runs before clear() releases the busy slot in every branch.
       if (outcome === "recovery_failed") this.#retryBlocked = true;
     };
-    const attempt = (async () => {
+    const attempt = this.#withCurrentOwner(async () => {
       await this.#verifyApSecurity(credentials);
+      this.#assertCurrentNm(nmGeneration);
       return this.#connector.run({ ...credentials, interfaceName: this.#interfaceName });
-    })();
+    });
     this.#currentAttempt = attempt;
     this.#inSetupSession = true;
     const clear = () => {
@@ -506,7 +513,8 @@ export class NetworkManagerDbusAdapter {
         // settles (restored or not), so a retry cannot start while Setup AP
         // restoration is still in flight. The outcome is recorded before
         // the lock is released, so get-status never misses it.
-        const recovery = this.#recoverAfterFailure(error, credentials.ssid);
+        const recovery = nmGeneration === this.#nmGeneration
+          ? this.#recoverAfterFailure(error, credentials.ssid) : null;
         if (!recovery) {
           // Recovery could not even be launched (no Setup AP configured, or
           // no usable tempPath). If a temp profile was created for this
@@ -579,6 +587,8 @@ export class NetworkManagerDbusAdapter {
    * callers (SMC) land in RECOVERY_FAILED on unreadable facts.
    */
   async #readRadioFacts() {
+    const generation = this.#nmGeneration;
+    this.#assertCurrentNm(generation);
     const { callTimeoutMs } = this.#setupModeOptions;
     const devices = await boundedCall("get-facts", () => this.#client.getDevices(), callTimeoutMs);
     const device = (devices ?? []).find(
@@ -626,6 +636,7 @@ export class NetworkManagerDbusAdapter {
       && await this.#verifyStaProfile(staCandidate, expectedApUuid))
       ? staCandidate
       : null;
+    this.#assertCurrentNm(generation);
     const staConfirmed = Boolean(verifiedSta);
     const facts = {
       available: true,
@@ -786,12 +797,14 @@ export class NetworkManagerDbusAdapter {
       }
       const activePath = await Promise.resolve()
         .then(() => this.#client.activateConnection(before.apProfile.path, before.device.path));
+      this.#assertCurrentNm(before.facts.nmGeneration);
       await this.#waitForActivated(activePath, {
         connectionPath: before.apProfile.path,
         devicePath: before.device.path,
         uuid: before.apProfile.uuid,
         stage: "activate-ap",
       });
+      this.#assertCurrentNm(before.facts.nmGeneration);
       this.#inSetupSession = true;
       return (await this.#readRadioFacts()).facts;
     });
@@ -818,8 +831,10 @@ export class NetworkManagerDbusAdapter {
         .then(() => this.#client.deactivateConnection(before.apConn.path));
       const deadline = now() + waitTimeoutMs;
       for (;;) {
+        this.#assertCurrentNm(before.facts.nmGeneration);
         const actives = await boundedCall("deactivate-ap",
           () => this.#client.getActiveConnections(), callTimeoutMs);
+        this.#assertCurrentNm(before.facts.nmGeneration);
         const still = (actives ?? []).find(
           (a) => a?.connection === before.apProfile.path && a?.state === ACTIVATED
             && Array.isArray(a?.devices) && a.devices.includes(before.device.path),
@@ -894,6 +909,12 @@ export class NetworkManagerDbusAdapter {
     const waiters = [...this.#nmGenWaiters];
     this.#nmGenWaiters.clear();
     for (const resolve of waiters) resolve(this.#nmGeneration);
+  }
+
+  #assertCurrentNm(generation) {
+    if (this.#nmOwnerLost || generation !== this.#nmGeneration) {
+      throw new NmDbusUnavailableError("NetworkManager owner unavailable or changed");
+    }
   }
 
   /**
@@ -1004,6 +1025,7 @@ export class NetworkManagerDbusAdapter {
       }
       // F1/R2: raw call awaited to settlement (or discarded on NM
       // generation change) and confirmed on fresh current facts.
+      this.#assertCurrentNm(before.facts.nmGeneration);
       return this.#activateAndConfirmSta({
         path: prev.path, uuid: prev.uuid, devicePath: before.device.path,
         restoredOutcome: "restored",
@@ -1056,6 +1078,7 @@ export class NetworkManagerDbusAdapter {
     if (candidates.length === 1 && !enumerationFailed) {
       const [only] = candidates;
       // F1/R2: same generation-safe activation + fresh confirmation.
+      this.#assertCurrentNm(before.facts.nmGeneration);
       return this.#activateAndConfirmSta({
         path: only.path, uuid: only.uuid, devicePath: before.device.path,
         restoredOutcome: "restored-saved",
@@ -1149,7 +1172,10 @@ export class NetworkManagerDbusAdapter {
     const done = this.#attemptDone;
     if (!done) return { outcome: null, generation: this.#connectGeneration };
     const settled = await done.promise;
-    return { outcome: settled.outcome, generation: settled.generation };
+    return {
+      outcome: done.nmGeneration === this.#nmGeneration ? settled.outcome : null,
+      generation: settled.generation,
+    };
   }
 
   async #wifiDevice() {
@@ -1200,6 +1226,7 @@ export class NetworkManagerDbusAdapter {
     // when it settles, see #ensureNmRestartWatch); an installed watch
     // is left untouched and a client without the watch is unaffected.
     this.#ensureNmRestartWatch();
+    if (this.#nmOwnerLost) return { action: "reconciliation-failed", errorCode: "network_manager_unavailable" };
     // Stage 4J (D9): concurrent callers share the single in-flight startup
     // reconciliation (readiness wait + bounded retries) — reconciliation
     // never runs in parallel with itself.
@@ -1251,6 +1278,7 @@ export class NetworkManagerDbusAdapter {
    * startup stays fail-closed exactly as before.
    */
   startNmRestartWatch() {
+    if (this.#adapterClosed) return () => {};
     if (this.#nmWatchUnsubscribe || this.#nmWatchPromise) return () => this.stopNmRestartWatch();
     if (typeof this.#client.watchNmRestarts !== "function") return () => {};
     // Starting a fresh attempt consumes any latched retry request: that
@@ -1259,8 +1287,26 @@ export class NetworkManagerDbusAdapter {
     const generation = ++this.#nmWatchGeneration;
     let registration;
     try {
-      registration = this.#client.watchNmRestarts(() => {
-        void this.onNetworkManagerReappeared().catch((error) => {
+      registration = this.#client.watchNmRestarts((change) => {
+        if (this.#adapterClosed || generation !== this.#nmWatchGeneration) return;
+        if (change) {
+          this.#nmOwnerLost = change.newOwner === "";
+          this.#advanceNmGeneration();
+          this.#startupBlocked = true;
+          this.#startupReconciled = false;
+          this.#lastConnectOutcome = null;
+          this.#previousStaConnection = null;
+          this.#lastStaRestoreOutcome = null;
+          try { this.#onNmInvalidated?.(); } catch {
+            this.#logger?.warn?.("NetworkManager invalidation listener failed");
+          }
+          if (this.#nmOwnerLost) {
+            this.#pendingForcedReconciliation = false;
+            this.#nmRecoveryRerunRequested = false;
+            return; // Stay subscribed. Loss alone must not trigger recovery.
+          }
+        }
+        void this.onNetworkManagerReappeared(change).catch((error) => {
           this.#logger?.warn?.("NetworkManager recovery handling failed", { code: error?.code });
         });
       });
@@ -1337,12 +1383,18 @@ export class NetworkManagerDbusAdapter {
    * deterministic; its failures are logged and swallowed — recovery
    * semantics never depend on the listener.
    */
-  setOnNmRecoverySettled(handler) {
+  setOnNmRecoverySettled(handler, onInvalidated = null) {
     if (handler !== null && typeof handler !== "function") {
       throw new TypeError("onNmRecoverySettled handler must be a function or null");
     }
     this.#onNmRecoverySettled = handler;
-    return () => { if (this.#onNmRecoverySettled === handler) this.#onNmRecoverySettled = null; };
+    this.#onNmInvalidated = onInvalidated;
+    return () => {
+      if (this.#onNmRecoverySettled === handler) {
+        this.#onNmRecoverySettled = null;
+        this.#onNmInvalidated = null;
+      }
+    };
   }
 
   async #notifyNmRecoverySettled(result) {
@@ -1374,19 +1426,17 @@ export class NetworkManagerDbusAdapter {
    * that arrives after the run started reading facts latches one trailing
    * extra pass (D10-R2). Never throws.
    */
-  async onNetworkManagerReappeared() {
+  async onNetworkManagerReappeared(change) {
     if (this.#adapterClosed) return { action: "closed" };
     if (this.#nmRecovery) {
-      // D10-R2 trailing edge: the current recovery pass is already reading
-      // NM facts, so this newer (re)appearance is not covered by it — latch
-      // one coalesced extra pass. Before the first fact read the pass's own
-      // upcoming reads cover this signal, so nothing is latched.
-      if (this.#startupAttemptCount > this.#nmRecoveryAttemptBaseline) {
+      // Verified changes invalidate even a readiness probe. Duplicate
+      // explicit requests only need another pass once fact reads began.
+      if (change || this.#startupAttemptCount > this.#nmRecoveryAttemptBaseline) {
         this.#nmRecoveryRerunRequested = true;
       }
       return this.#nmRecovery;
     }
-    const run = this.#runNmRecovery();
+    const run = this.#runNmRecovery(change);
     this.#nmRecovery = run;
     try {
       return await run;
@@ -1395,7 +1445,7 @@ export class NetworkManagerDbusAdapter {
     }
   }
 
-  async #runNmRecovery() {
+  async #runNmRecovery(change) {
     let result;
     // D10-R2: loop only on a trailing-edge signal latched during the
     // previous pass (see onNetworkManagerReappeared). Passes run strictly
@@ -1414,24 +1464,18 @@ export class NetworkManagerDbusAdapter {
         this.#nmRecoveryRerunRequested = false;
         return { action: "closed" };
       }
-      // Drop the old bus connection and every cached proxy: they belong
-      // to the previous NetworkManager incarnation and must not be used
-      // again. The next client operation lazily opens a fresh bus.
-      // The watch subscription lived on the old bus, so re-subscribe.
-      try {
+      if (this.#nmOwnerLost) return { action: "reconciliation-failed", errorCode: "network_manager_unavailable" };
+      // A verified signal already retired the proxies. Keep the driver's
+      // match live so a rapid loss/replacement cannot fall between buses.
+      // Explicit recovery without a signal still needs a full client reset.
+      if (!change) {
         this.stopNmRestartWatch();
-        this.#client.close?.();
-      } catch (error) {
-        this.#logger?.warn?.("could not reset the NetworkManager D-Bus client before recovery", { code: error?.code });
+        try { this.#client.close?.(); } catch (error) {
+          this.#logger?.warn?.("could not reset the NetworkManager D-Bus client before recovery", { code: error?.code });
+        }
+        this.#advanceNmGeneration();
+        this.startNmRestartWatch();
       }
-      // Stage 2A-R2: the client lifecycle turned over — anything still
-      // in flight from the previous incarnation (raw calls, poll
-      // snapshots) is stale by definition. Advance the generation so
-      // waiters (STA restoration) discard it and re-confirm on facts
-      // read through the fresh client. Reconciliation itself still
-      // defers behind a held Setup AP slot below.
-      this.#advanceNmGeneration();
-      if (!this.#adapterClosed) this.startNmRestartWatch();
       // Signals received before this point are covered by the forced run
       // below (it re-reads facts on the fresh client), so the trailing-edge
       // latch and its attempt baseline start here, just before it runs.
@@ -1447,15 +1491,10 @@ export class NetworkManagerDbusAdapter {
         this.#logger?.warn?.("startup reconciliation after NetworkManager recovery failed closed; connect stays blocked until a clean re-check",
           { code: result.errorCode ?? null, attempts: result.attempts ?? null });
       }
-    } while (this.#nmRecoveryRerunRequested && !this.#adapterClosed);
-    this.#nmRecoveryRerunRequested = false;
-    // Stage 2B: the forced reconciliation above has settled (successfully
-    // or fail-closed). Let the SMC re-derive its state from fresh facts
-    // before the watch callback completes; a deferred result means an SMC
-    // (or other) radio operation owns the slot — the SMC reconciliation
-    // invalidates/awaits that operation itself and the deferred adapter
-    // run notifies again when it eventually settles.
-    await this.#notifyNmRecoverySettled(result);
+      if (!this.#nmOwnerLost && !this.#nmRecoveryRerunRequested) {
+        await this.#notifyNmRecoverySettled(result);
+      }
+    } while (this.#nmRecoveryRerunRequested && !this.#adapterClosed && !this.#nmOwnerLost);
     return result;
   }
 
@@ -1478,7 +1517,9 @@ export class NetworkManagerDbusAdapter {
     this.#pendingForcedReconciliation = false;
     if (this.#retryBlocked) return null;
     const run = this.reconcileStartupOnce({ force: true });
+    const generation = this.#nmGeneration;
     run.then(async (result) => {
+      if (generation !== this.#nmGeneration || this.#nmOwnerLost) return;
       if (result.action === "reconciliation-failed") {
         this.#logger?.warn?.("deferred startup reconciliation after NetworkManager recovery failed closed; connect stays blocked until a clean re-check",
           { code: result.errorCode ?? null, attempts: result.attempts ?? null });
@@ -1525,13 +1566,13 @@ export class NetworkManagerDbusAdapter {
    * false when the deadline passed without a single successful probe; no
    * reconciliation (and therefore no mutation) happens before readiness.
    */
-  async #waitForNetworkManagerReady() {
+  async #waitForNetworkManagerReady(generation) {
     const { readinessTimeoutMs, readinessPollIntervalMs, probeTimeoutMs, sleep, now } = this.#startupOptions;
     const deadline = now() + readinessTimeoutMs;
     const probe = typeof this.#client.getVersion === "function"
       ? () => this.#client.getVersion()
       : () => this.#client.getDevices();
-    for (;;) {
+    while (generation === this.#nmGeneration && !this.#adapterClosed) {
       let ready = false;
       let timer = null;
       const probePromise = Promise.resolve().then(probe);
@@ -1548,11 +1589,13 @@ export class NetworkManagerDbusAdapter {
         // surface as an unhandled rejection nor be read as readiness.
         probePromise.catch(() => {});
       }
+      if (generation !== this.#nmGeneration || this.#adapterClosed) return false;
       if (ready) return true;
       const remainingMs = deadline - now();
       if (remainingMs <= 0) return false;
       await sleep(Math.min(readinessPollIntervalMs, remainingMs));
     }
+    return false;
   }
 
   /**
@@ -1564,8 +1607,13 @@ export class NetworkManagerDbusAdapter {
    * (fail-closed) exactly as before. Never throws.
    */
   async #runStartupReconciliation() {
+    const generation = this.#nmGeneration;
     const { maxAttempts, retryDelayMs, sleep } = this.#startupOptions;
-    if (!(await this.#waitForNetworkManagerReady())) {
+    const stale = () => generation !== this.#nmGeneration || this.#adapterClosed;
+    const discarded = { action: "reconciliation-failed", errorCode: "network_manager_unavailable" };
+    const ready = await this.#waitForNetworkManagerReady(generation);
+    if (stale()) return discarded;
+    if (!ready) {
       return this.#failStartupClosed(
         new NmDbusUnavailableError("NetworkManager did not become available before the startup readiness deadline"),
         0,
@@ -1578,10 +1626,12 @@ export class NetworkManagerDbusAdapter {
     // reconcileStartupOnce entry point fires when it settles.
     this.#ensureNmRestartWatch(false);
     for (let attempt = 1; ; attempt += 1) {
+      if (stale()) return discarded;
       try {
-        const result = await this.#attemptStartupReconciliation();
+        const result = await this.#withCurrentOwner(() => this.#attemptStartupReconciliation(generation));
         return { ...result, attempts: attempt };
       } catch (error) {
+        if (stale()) return discarded;
         if (attempt < maxAttempts && isTransientStartupReconciliationError(error)) {
           const delayMs = retryDelayMs * 2 ** (attempt - 1);
           this.#logger?.warn?.("startup reconciliation hit a transient NetworkManager error; bounded retry",
@@ -1595,12 +1645,13 @@ export class NetworkManagerDbusAdapter {
   }
 
   /** One reconciliation attempt; throws on failure (the caller latches fail-closed). */
-  async #attemptStartupReconciliation() {
+  async #attemptStartupReconciliation(generation) {
     {
       // D10-R2: entering a fact-reading attempt — from here on, a coalesced
       // NM (re)appearance during an in-flight recovery counts as trailing-edge.
       this.#startupAttemptCount += 1;
       const expectedApUuid = this.#setupAp ? await this.#expectedApUuid() : null;
+      this.#assertCurrentNm(generation);
       const promoteTemp = this.#connector
         ? ({ tempPath, settings }) => this.#connector.promoteExistingTemp({
             tempPath, settings, interfaceName: this.#interfaceName,
@@ -1614,6 +1665,7 @@ export class NetworkManagerDbusAdapter {
         ...(this.#setupAp?.restoreOptions ? { restoreOptions: this.#setupAp.restoreOptions } : {}),
         logger: this.#logger,
       });
+      this.#assertCurrentNm(generation);
       this.#startupReconciled = true;
       this.#startupBlocked = false;
       if (result.action === "promoted") {
@@ -1650,10 +1702,14 @@ export class NetworkManagerDbusAdapter {
   }
 
   async getStatus() {
+    const generation = this.#nmGeneration;
+    this.#assertCurrentNm(generation);
     const device = await this.#wifiDevice();
     const actives = await this.#client.getActiveConnections();
     const active = actives.find((a) => (a.devices ?? []).includes(device.path)) ?? null;
     const activated = active?.state === ACTIVATED ? active : null;
+    const apVerified = await this.#isAnchoredApActive(activated);
+    this.#assertCurrentNm(generation);
     return {
       available: true,
       wifiState: device.mode === 3 ? "ap" : "managed",
@@ -1672,7 +1728,7 @@ export class NetworkManagerDbusAdapter {
       // (same criteria as SMC getFacts/#readRadioFacts), not merely a
       // profile carrying the AP's id/name. False whenever it cannot be
       // proven (no AP config, profile missing, read failure).
-      apVerified: await this.#isAnchoredApActive(activated),
+      apVerified,
     };
   }
 
@@ -1693,6 +1749,8 @@ export class NetworkManagerDbusAdapter {
   }
 
   async scanWifi() {
+    const generation = this.#nmGeneration;
+    this.#assertCurrentNm(generation);
     const device = await this.#wifiDevice();
     const paths = await this.#client.getAccessPointPaths(device.path);
     const networks = [];
@@ -1706,6 +1764,7 @@ export class NetworkManagerDbusAdapter {
         security: securityLabel(ap),
       });
     }
+    this.#assertCurrentNm(generation);
     return networks;
   }
 

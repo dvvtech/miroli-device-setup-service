@@ -1,4 +1,5 @@
 import { createRequire } from "node:module";
+import { AsyncLocalStorage } from "node:async_hooks";
 
 const require = createRequire(import.meta.url);
 const NM = "org.freedesktop.NetworkManager";
@@ -116,17 +117,24 @@ export function wrapDbusSettings(settings, Variant) {
  * ActivateConnection. Callers gate enablement; this client stays read-only
  * unless those methods are invoked explicitly.
  */
-// Real D-Bus match rule for "NetworkManager got a (new) owner": the
+// Real D-Bus match rule for changes to NetworkManager's owner: the
 // bus driver is the sender of NameOwnerChanged, and arg0 restricts the
 // subscription to the org.freedesktop.NetworkManager name only.
 export const NM_NAME_OWNER_CHANGED_MATCH_RULE =
   "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',"
-  + "member='NameOwnerChanged',arg0='org.freedesktop.NetworkManager'";
+  + "path='/org/freedesktop/DBus',member='NameOwnerChanged',arg0='org.freedesktop.NetworkManager'";
+
+function isOwnerName(name) {
+  return typeof name === "string" && (name === "" ||
+    (name.length <= 255 && /^:[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+$/u.test(name)));
+}
 
 export class NmDbusClient {
   #busFactory;
   #bus = null;
   #proxies = new Map();
+  #ownerLost = false;
+  #ownerScope = new AsyncLocalStorage();
   // Active watchNmRestarts entries { bus, handler, active, registered,
   // holdsMatch, matchReleased }, plus per-bus match state for the shared
   // rule above: { refCount, registered, busy, queue }. Match state is per
@@ -162,17 +170,16 @@ export class NmDbusClient {
    * safe to call more than once, and a no-op if no bus was ever created.
    * One-off CLI entry points must call this (in a finally) — a live bus
    * keeps the event loop alive, so the process would otherwise never exit.
-   * The long-lived helper runtime also calls it when NetworkManager
-   * (re)appears (D10 recovery): the next operation lazily opens a fresh
-   * bus and re-creates proxies, so no stale proxy of the previous
-   * NetworkManager incarnation is ever used again. Any watchNmRestarts
+   * An explicit transport reset also calls it. A name owner change
+   * alone retires proxies without disconnecting the watch. Any watchNmRestarts
    * subscription lived on the old bus and must be re-established by the
    * caller after close().
    */
   close() {
     const bus = this.#bus;
     this.#bus = null;
-    this.#proxies.clear();
+    this.#proxies = new Map();
+    this.#ownerLost = false;
     // Best-effort teardown of every NameOwnerChanged watch on the old
     // bus: handlers are removed locally and, for registrations that
     // completed, RemoveMatch is sent before disconnecting. A watch
@@ -362,25 +369,38 @@ export class NmDbusClient {
 
   async #proxy(path) {
     const key = String(path);
-    if (!this.#proxies.has(key)) {
+    const proxies = this.#proxies;
+    if (!proxies.has(key)) {
       try {
-        this.#proxies.set(key, await this.#getBus().getProxyObject(NM, key));
+        const proxy = await this.#getBus().getProxyObject(NM, key);
+        if (proxies !== this.#proxies) throw new NmDbusUnavailableError("NetworkManager owner changed");
+        proxies.set(key, proxy);
       } catch (error) {
         if (error instanceof NmDbusUnavailableError) throw error;
         throw new NmDbusUnavailableError("NetworkManager object is unavailable", { cause: error });
       }
     }
-    return this.#proxies.get(key);
+    return proxies.get(key);
   }
 
   async #interface(path, iface) {
     return (await this.#proxy(path)).getInterface(iface);
   }
 
-  /** Run one public read; normalize any D-Bus/NM failure, preserving the cause. */
+  // A multi-call operation must not continue (including cleanup by path)
+  // against the next owner, even if it catches a stale D-Bus reply.
+  withCurrentOwner(operation) {
+    return this.#ownerScope.run(this.#proxies, operation);
+  }
+
+  /** Normalize D-Bus failures and reject calls spanning an owner change. */
   async #guarded(label, operation) {
+    const proxies = this.#ownerScope.getStore() ?? this.#proxies;
     try {
-      return await operation();
+      if (this.#ownerLost || proxies !== this.#proxies) throw new NmDbusUnavailableError("NetworkManager owner changed");
+      const result = await operation();
+      if (proxies !== this.#proxies) throw new NmDbusUnavailableError("NetworkManager owner changed");
+      return result;
     } catch (error) {
       if (error instanceof NmDbusUnavailableError) throw error;
       throw new NmDbusUnavailableError(`NetworkManager ${label} is unavailable`, { cause: error });
@@ -418,7 +438,7 @@ export class NmDbusClient {
   }
 
   /**
-   * Invoke callback when NetworkManager (re)appears on the bus.
+   * Invoke callback on acquisition, replacement and loss of the NM name.
    * Registers a real AddMatch for NameOwnerChanged restricted to the
    * NetworkManager name; the returned promise resolves to an
    * unsubscribe function only after the daemon confirmed the match.
@@ -429,6 +449,7 @@ export class NmDbusClient {
    * handler and, for the last watcher, sends RemoveMatch.
    */
   async watchNmRestarts(callback) {
+    const { MessageType } = require("dbus-next");
     const bus = this.#getBus();
     if (typeof bus.on !== "function") {
       throw new NmDbusUnavailableError("NetworkManager restart watch is unavailable: bus cannot deliver messages");
@@ -436,10 +457,19 @@ export class NmDbusClient {
     const entry = { bus, handler: null, active: true, registered: false, holdsMatch: false, matchReleased: false };
     entry.handler = (message) => {
       if (!entry.active || !entry.registered) return;
-      if (message?.type === "signal" && message?.member === "NameOwnerChanged"
-        && message.body?.[0] === NM && typeof message.body?.[2] === "string" && message.body[2] !== "") {
-        callback();
-      }
+      // AddMatch is a routing rule, not authentication. Directed signals
+      // and other subscriptions also reach this connection's message event.
+      if (message?.type !== MessageType.SIGNAL || message.sender !== "org.freedesktop.DBus"
+        || message.interface !== "org.freedesktop.DBus" || message.path !== "/org/freedesktop/DBus"
+        || message.member !== "NameOwnerChanged" || message.signature !== "sss"
+        || !Array.isArray(message.body) || message.body.length !== 3) return;
+      const [name, oldOwner, newOwner] = message.body;
+      if (name !== NM || !isOwnerName(oldOwner) || !isOwnerName(newOwner) || oldOwner === newOwner) return;
+      // Keep the daemon subscription live across loss and reacquisition.
+      // Outstanding reads and late introspection belong to the old map.
+      this.#proxies = new Map();
+      this.#ownerLost = newOwner === "";
+      this.#ownerScope.exit(() => callback({ oldOwner, newOwner }));
     };
     bus.on("message", entry.handler);
     this.#nmWatches.add(entry);

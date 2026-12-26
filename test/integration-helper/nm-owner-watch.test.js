@@ -1,0 +1,67 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { createInterface } from "node:readline";
+import dbus from "dbus-next";
+import { NmDbusClient } from "../../helper/network/nm-dbus-client.js";
+
+test("D10: private D-Bus delivers genuine NM owner changes only", {
+  skip: process.platform !== "linux", timeout: 15000,
+}, async (t) => {
+  const daemon = spawn("dbus-daemon", ["--session", "--nofork", "--print-address=1", "--address=unix:tmpdir=/tmp"]);
+  const buses = [];
+  t.after(() => {
+    for (const bus of buses) bus.disconnect();
+    daemon.kill();
+  });
+  const lines = createInterface({ input: daemon.stdout });
+  const [busAddress] = await Promise.race([
+    once(lines, "line"),
+    once(daemon, "exit").then(() => { throw new Error("private bus exited before startup"); }),
+  ]);
+  assert.match(busAddress, /^unix:/); // Never fall back to the host bus.
+  for (let i = 0; i < 3; i++) buses.push(dbus.sessionBus({ busAddress }));
+  const [watch, a, b] = buses;
+  const client = new NmDbusClient({ busFactory: () => watch });
+  const name = "org.freedesktop.NetworkManager";
+  const driver = "org.freedesktop.DBus";
+  const path = "/org/freedesktop/DBus";
+  const changes = [];
+  const delivered = [];
+  watch.on("message", m => {
+    if (m.member === "NameOwnerChanged" && m.body[0] === name) {
+      delivered.push([m.type, m.sender, ...m.body.slice(1)]);
+    }
+  });
+  const stop = await client.watchNmRestarts(change => changes.push(change));
+  // The driver sends replies in order. A round trip after each action
+  // witnesses delivery even when the code under test misses a callback.
+  const barrier = () => watch.call(new dbus.Message({
+    destination: driver, path, interface: driver, member: "GetId",
+  }));
+  await a.requestName(name, dbus.NameFlag.ALLOW_REPLACEMENT | dbus.NameFlag.DO_NOT_QUEUE);
+  await barrier();
+  assert.deepEqual(delivered, [[4, driver, "", a.name]]);
+  assert.deepEqual(changes, [{ oldOwner: "", newOwner: a.name }]);
+  const spoof = dbus.Message.newSignal(path, driver, "NameOwnerChanged", "sss", [name, a.name, ""]);
+  spoof.destination = watch.name;
+  b.send(spoof);
+  await b.requestName(name, dbus.NameFlag.REPLACE_EXISTING);
+  await b.releaseName(name);
+  await a.requestName(name, 0);
+  await barrier();
+  assert.deepEqual(delivered.slice(1), [
+    [4, b.name, a.name, ""], [4, driver, a.name, b.name],
+    [4, driver, b.name, ""], [4, driver, "", a.name],
+  ]);
+  assert.deepEqual(changes, [
+    { oldOwner: "", newOwner: a.name }, { oldOwner: a.name, newOwner: b.name },
+    { oldOwner: b.name, newOwner: "" }, { oldOwner: "", newOwner: a.name },
+  ]);
+  stop();
+  await barrier();
+  await a.releaseName(name);
+  await barrier();
+  assert.equal(changes.length, 4);
+});
