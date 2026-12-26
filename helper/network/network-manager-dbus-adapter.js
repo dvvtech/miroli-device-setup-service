@@ -1668,10 +1668,16 @@ export class NetworkManagerDbusAdapter {
       this.#assertCurrentNm(generation);
       this.#startupReconciled = true;
       this.#startupBlocked = false;
+      // Reconciliation proves the current STA, not which POST caused it.
+      // Keep generation-zero startup diagnostics. Only the attempt itself
+      // can establish success for a positive generation in this NM lifetime.
+      const restoredSuccess = this.#connectGeneration === 0 ||
+        (this.#attemptDone?.nmGeneration === generation && this.#attemptDone.outcome === "connected")
+        ? "connected" : null;
       if (result.action === "promoted") {
         const promoted = result.promoted;
         if (promoted?.outcome === "connected" && promoted.tempDeleted === true) {
-          this.#lastConnectOutcome = "connected";
+          this.#lastConnectOutcome = restoredSuccess;
         } else {
           // Promotion finished without the full contract (temp unverified /
           // not deleted): fail closed at startup level only (#startupBlocked
@@ -1683,7 +1689,7 @@ export class NetworkManagerDbusAdapter {
       } else if (result.action === "normal") {
         // Only a strictly owned permanent profile proves a completed setup;
         // a user/home STA connection is normal operation with no outcome.
-        this.#lastConnectOutcome = result.permanentActive === true ? "connected" : null;
+        this.#lastConnectOutcome = result.permanentActive === true ? restoredSuccess : null;
       } else if (result.action === "ap-active" || result.action === "ap-restored") {
         this.#lastConnectOutcome = result.action === "ap-restored" && result.restored !== true
           ? "recovery_failed" : "failed";

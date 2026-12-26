@@ -9,6 +9,7 @@ import { SetupModeController } from "../../helper/setup-mode/controller.js";
 import { MockSetupModeAdapter, createDeferred } from "../../helper/setup-mode/mock-adapter.js";
 import { SetupModeControlService } from "../../helper/control/setup-mode-control-service.js";
 import { HelperService } from "../../helper/service/helper-service.js";
+import { NetworkManagerDbusAdapter } from "../../helper/network/network-manager-dbus-adapter.js";
 import { encodeHelperRequest, parseHelperResponse } from "../../helper/protocol/helper-protocol.js";
 import { createProductionServer } from "../../src/server/production-main.js";
 import { createSetupServer } from "../../src/server/api-server.js";
@@ -150,13 +151,87 @@ function baseUrlOf(app) {
   return `http://127.0.0.1:${address.port}`;
 }
 
-async function connectPost(baseUrl, cookie, password = "synthetic-test-secret") {
+async function connectPost(baseUrl, cookie, password = "synthetic-test-secret", ssid = "Example-Home") {
   return fetch(`${baseUrl}/api/v1/wifi/connect`, {
     method: "POST",
     headers: { cookie, "content-type": "application/json" },
-    body: JSON.stringify({ ssid: "Example-Home", password, security: "WPA2-PSK" }),
+    body: JSON.stringify({ ssid, password, security: "WPA2-PSK" }),
   });
 }
+
+test("F1: recovered OldNet is not the interrupted HomeNet POST's outcome", { timeout: 10000 }, async t => {
+  const ap = randomUUID(), old = randomUUID();
+  const profiles = {
+    "/AP": {
+      connection: { id: "miroli-setup-ap", uuid: ap, type: "802-11-wireless", "interface-name": "wlan0" },
+      "802-11-wireless": { mode: "ap", ssid: Buffer.from("Miroli-Setup") },
+    },
+    "/Old": {
+      connection: { id: `miroli-permanent-${old}`, uuid: old, type: "802-11-wireless",
+        "interface-name": "wlan0", autoconnect: true },
+      "802-11-wireless": { mode: "infrastructure", ssid: Buffer.from("OldNet") },
+      ipv4: { method: "auto" }, ipv6: { method: "auto" },
+    },
+  };
+  let active = "/AP", change, mutations = 0;
+  const entered = createDeferred(), release = createDeferred(), recovered = createDeferred();
+  const mutate = () => { mutations++; throw new Error("unexpected mutation"); };
+  const client = {
+    watchNmRestarts(cb) { change = cb; return () => {}; },
+    getDevices: async () => [{ path: "/D", interfaceName: "wlan0", deviceType: 2,
+      state: 100, mode: active === "/AP" ? 3 : 2 }],
+    listProfilePaths: async () => Object.keys(profiles),
+    getProfileSettings: async path => profiles[path],
+    getActiveConnections: async () => [{
+      ...profiles[active].connection, path: "/Active", connection: active, devices: ["/D"], state: 2,
+      ipv4Addresses: [{ address: active === "/AP" ? "192.168.4.1" : "192.168.0.10", prefix: 24 }],
+    }],
+    getAccessPointPaths: async () => ["/Home"],
+    async getAccessPointProps() {
+      entered.resolve();
+      await release.promise;
+      return { ssidBytes: Buffer.from("HomeNet"), flags: 1, wpaFlags: 0, rsnFlags: 0x100 };
+    },
+    addConnection2: mutate, deleteConnection: mutate, activateConnection: mutate, deactivateConnection: mutate,
+  };
+  const adapter = new NetworkManagerDbusAdapter({ client, enableTryConnect: true,
+    enableSetupModeMutations: true, setupAp: { expectedApUuid: ap }, requireStartupReconciliation: true });
+  t.after(() => adapter.close());
+  const controller = new SetupModeController({ adapter });
+  const control = new SetupModeControlService({ controller });
+  adapter.setOnNmRecoverySettled(async result => {
+    await control.reconcileAndNote();
+    if (result.action === "normal") recovered.resolve(result);
+  }, () => control.noteReconciliationStarted());
+  adapter.startNmRestartWatch();
+  await adapter.reconcileStartupOnce();
+  await control.reconcileAndNote();
+  const helper = new HelperService({ adapter, setupController: controller,
+    getSetupModeStatus: () => control.getStatusSnapshot(), smcConnectAcceptanceMs: 2000 });
+  const harness = new HarnessAdapter(helper, adapter);
+  const app = appFor(t, { harness }, { dynamicPollIntervalMs: 60000 });
+  await app.start();
+  assert.ok(await waitUntil(() => app.listening));
+  const base = baseUrlOf(app), cookie = await sessionCookie(base);
+  assert.equal((await connectPost(base, cookie, undefined, "HomeNet")).status, 202);
+  await entered.promise;
+  change({ oldOwner: ":1.41", newOwner: "" });
+  active = "/Old";
+  change({ oldOwner: "", newOwner: ":1.42" });
+  release.resolve();
+  assert.deepEqual(await adapter.waitForConnectOutcome(), { generation: 1, outcome: null });
+  assert.equal((await recovered.promise).permanentActive, true);
+  assert.equal(mutations, 0);
+  const status = await harness.getStatus();
+  assert.equal(status.activeConnection, old);
+  assert.equal(status.connectGeneration, 1);
+  const response = await fetch(`${base}/api/v1/status`, { headers: { cookie } });
+  assert.equal(response.status, 200);
+  const web = await response.json();
+  assert.equal(status.connectOutcome, null);
+  assert.ok(web.state && web.state !== "CONNECTED");
+  assert.equal(web.connectOutcome, undefined);
+});
 
 test("capability ON + SMC NORMAL: Web process alive, listener absent until SMC enters setup", async (t) => {
   const { app, controller } = await makeApp(t);

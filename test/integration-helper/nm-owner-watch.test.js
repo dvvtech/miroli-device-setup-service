@@ -6,9 +6,7 @@ import { createInterface } from "node:readline";
 import dbus from "dbus-next";
 import { NmDbusClient } from "../../helper/network/nm-dbus-client.js";
 
-test("D10: private D-Bus delivers genuine NM owner changes only", {
-  skip: process.platform !== "linux", timeout: 15000,
-}, async (t) => {
+async function privateBus(t) {
   const daemon = spawn("dbus-daemon", ["--session", "--nofork", "--print-address=1", "--address=unix:tmpdir=/tmp"]);
   const buses = [];
   t.after(() => {
@@ -22,6 +20,13 @@ test("D10: private D-Bus delivers genuine NM owner changes only", {
   ]);
   assert.match(busAddress, /^unix:/); // Never fall back to the host bus.
   for (let i = 0; i < 3; i++) buses.push(dbus.sessionBus({ busAddress }));
+  return buses;
+}
+
+test("D10: private D-Bus delivers genuine NM owner changes only", {
+  skip: process.platform !== "linux", timeout: 15000,
+}, async (t) => {
+  const buses = await privateBus(t);
   const [watch, a, b] = buses;
   const client = new NmDbusClient({ busFactory: () => watch });
   const name = "org.freedesktop.NetworkManager";
@@ -64,4 +69,45 @@ test("D10: private D-Bus delivers genuine NM owner changes only", {
   await a.releaseName(name);
   await barrier();
   assert.equal(changes.length, 4);
+});
+
+test("F2: a Delete delayed in transport cannot follow the NM name to a new owner", {
+  skip: process.platform !== "linux", timeout: 15000,
+}, async t => {
+  const [watch, a, b] = await privateBus(t);
+  const name = "org.freedesktop.NetworkManager";
+  const path = "/Settings/1";
+  const received = [];
+  class Profile extends dbus.interface.Interface {
+    constructor(id) { super(name + ".Settings.Connection"); this.id = id; }
+    Delete() { received.push(this.id); }
+  }
+  Profile.configureMembers({ methods: { Delete: { inSignature: "", outSignature: "" } } });
+  a.export(path, new Profile("a"));
+  b.export(path, new Profile("b"));
+  await a.requestName(name, dbus.NameFlag.ALLOW_REPLACEMENT | dbus.NameFlag.DO_NOT_QUEUE);
+  const client = new NmDbusClient({ busFactory: () => watch });
+  let replaced;
+  const changed = new Promise(resolve => { replaced = resolve; });
+  const stop = await client.watchNmRestarts(() => replaced());
+  await client.deleteConnection(path); // already owned before AddMatch
+  assert.deepEqual(received, ["a"]);
+  const call = watch.call.bind(watch);
+  let destination;
+  watch.call = async message => {
+    if (message.member === "Delete") {
+      destination = message.destination;
+      await b.requestName(name, dbus.NameFlag.REPLACE_EXISTING);
+      await changed;
+    }
+    return call(message);
+  };
+  await assert.rejects(client.withCurrentOwner(() => client.deleteConnection(path)),
+    { code: "network_manager_unavailable" });
+  assert.deepEqual(received, ["a", "a"]);
+  assert.equal(destination, a.name);
+  watch.call = call;
+  await client.deleteConnection(path);
+  assert.deepEqual(received, ["a", "a", "b"]);
+  stop();
 });

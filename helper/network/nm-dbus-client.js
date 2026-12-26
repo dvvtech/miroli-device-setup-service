@@ -133,6 +133,7 @@ export class NmDbusClient {
   #busFactory;
   #bus = null;
   #proxies = new Map();
+  #owner = null;
   #ownerLost = false;
   #ownerScope = new AsyncLocalStorage();
   // Active watchNmRestarts entries { bus, handler, active, registered,
@@ -179,6 +180,7 @@ export class NmDbusClient {
     const bus = this.#bus;
     this.#bus = null;
     this.#proxies = new Map();
+    this.#owner = null;
     this.#ownerLost = false;
     // Best-effort teardown of every NameOwnerChanged watch on the old
     // bus: handlers are removed locally and, for registrations that
@@ -349,7 +351,7 @@ export class NmDbusClient {
   async #callBusDriver(bus, member, rule) {
     if (typeof bus?.call === "function") {
       const { Message } = require("dbus-next");
-      await bus.call(new Message({
+      return bus.call(new Message({
         path: "/org/freedesktop/DBus",
         destination: "org.freedesktop.DBus",
         interface: "org.freedesktop.DBus",
@@ -357,8 +359,8 @@ export class NmDbusClient {
         signature: "s",
         body: [rule],
       }));
-      return;
     }
+    if (member === "GetNameOwner") throw new NmDbusUnavailableError("Cannot resolve NetworkManager owner");
     const fallback = member === "AddMatch" ? bus?._addMatch : bus?._removeMatch;
     if (typeof fallback === "function") {
       await fallback.call(bus, rule);
@@ -372,7 +374,20 @@ export class NmDbusClient {
     const proxies = this.#proxies;
     if (!proxies.has(key)) {
       try {
-        const proxy = await this.#getBus().getProxyObject(NM, key);
+        const bus = this.#getBus();
+        // The name may already be owned when the watch starts. Bind reads
+        // and writes to the same unique destination, never the movable alias.
+        if (!this.#owner) {
+          const reply = await this.#callBusDriver(bus, "GetNameOwner", NM);
+          const owner = reply?.body?.[0];
+          if (proxies !== this.#proxies || reply?.sender !== "org.freedesktop.DBus"
+            || reply.signature !== "s" || !Array.isArray(reply.body) || reply.body.length !== 1
+            || !owner || !isOwnerName(owner) || (this.#owner && this.#owner !== owner)) {
+            throw new NmDbusUnavailableError("NetworkManager owner unavailable or changed");
+          }
+          this.#owner = owner;
+        }
+        const proxy = await bus.getProxyObject(this.#owner, key);
         if (proxies !== this.#proxies) throw new NmDbusUnavailableError("NetworkManager owner changed");
         proxies.set(key, proxy);
       } catch (error) {
@@ -398,7 +413,7 @@ export class NmDbusClient {
     const proxies = this.#ownerScope.getStore() ?? this.#proxies;
     try {
       if (this.#ownerLost || proxies !== this.#proxies) throw new NmDbusUnavailableError("NetworkManager owner changed");
-      const result = await operation();
+      const result = await operation(proxies);
       if (proxies !== this.#proxies) throw new NmDbusUnavailableError("NetworkManager owner changed");
       return result;
     } catch (error) {
@@ -468,6 +483,7 @@ export class NmDbusClient {
       // Keep the daemon subscription live across loss and reacquisition.
       // Outstanding reads and late introspection belong to the old map.
       this.#proxies = new Map();
+      this.#owner = newOwner || null;
       this.#ownerLost = newOwner === "";
       this.#ownerScope.exit(() => callback({ oldOwner, newOwner }));
     };
@@ -582,12 +598,22 @@ export class NmDbusClient {
     });
   }
 
-  // --- stage-3 mutations (invoked only by TryConnector) --------------------
+  // Even a cached interface yields to the event loop. Check the original
+  // generation in the same synchronous turn that dispatches the method.
+  // After dispatch the unique destination prevents delivery to a successor.
+  #mutate(label, path, iface, send) {
+    return this.#guarded(label, async proxies => {
+      const target = await this.#interface(path, iface);
+      if (proxies !== this.#proxies || !this.#owner) {
+        throw new NmDbusUnavailableError("NetworkManager owner changed");
+      }
+      return send(target);
+    });
+  }
 
   async addConnection2(settings, flags) {
-    return this.#guarded("profile creation", async () => {
+    return this.#mutate("profile creation", SETTINGS_PATH, IFACE_SETTINGS, async settingsIface => {
       const { Variant } = require("dbus-next");
-      const settingsIface = await this.#interface(SETTINGS_PATH, IFACE_SETTINGS);
       const [path, result] = await settingsIface.AddConnection2(
         wrapDbusSettings(settings, Variant), Number(flags) >>> 0, {},
       );
@@ -596,17 +622,12 @@ export class NmDbusClient {
   }
 
   async deleteConnection(path) {
-    return this.#guarded("profile deletion", async () => {
-      const conn = await this.#interface(path, IFACE_CONN);
-      await conn.Delete();
-    });
+    await this.#mutate("profile deletion", path, IFACE_CONN, conn => conn.Delete());
   }
 
   async activateConnection(connectionPath, devicePath) {
-    return this.#guarded("connection activation", async () => {
-      const nm = await this.#interface(NM_PATH, IFACE_NM);
-      return String(await nm.ActivateConnection(String(connectionPath), String(devicePath), "/"));
-    });
+    return String(await this.#mutate("connection activation", NM_PATH, IFACE_NM,
+      nm => nm.ActivateConnection(String(connectionPath), String(devicePath), "/")));
   }
 
   /**
@@ -617,9 +638,7 @@ export class NmDbusClient {
    * itself performs no ownership checks.
    */
   async deactivateConnection(activePath) {
-    return this.#guarded("connection deactivation", async () => {
-      const nm = await this.#interface(NM_PATH, IFACE_NM);
-      await nm.DeactivateConnection(String(activePath));
-    });
+    await this.#mutate("connection deactivation", NM_PATH, IFACE_NM,
+      nm => nm.DeactivateConnection(String(activePath)));
   }
 }

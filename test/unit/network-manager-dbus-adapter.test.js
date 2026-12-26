@@ -119,9 +119,11 @@ test("unwrapDbusValue unwraps variants, bigints and redacts secret keys", () => 
 
 // --- D-Bus error normalization in NmDbusClient ----------------------------
 
+const ownerReply = () => ({ sender: "org.freedesktop.DBus", signature: "s", body: [":1.41"] });
+
 function clientWithInterfaces(interfaces) {
   const proxy = { getInterface: (iface) => interfaces[iface] };
-  return new NmDbusClient({ busFactory: () => ({ getProxyObject: async () => proxy }) });
+  return new NmDbusClient({ busFactory: () => ({ call: ownerReply, getProxyObject: async () => proxy }) });
 }
 
 async function assertUnavailable(promise, causeMessage) {
@@ -220,6 +222,7 @@ class FakeWatchBus {
   }
   async call(msg) {
     this.calls.push({ member: msg.member, path: msg.path, destination: msg.destination, body: [...(msg.body ?? [])] });
+    if (msg.member === "GetNameOwner") return ownerReply();
     if (msg.member === "AddMatch") {
       if (this.addMatchError) throw this.addMatchError;
       if (this.addMatchGate) await this.addMatchGate;
@@ -244,6 +247,8 @@ test("owner replacement discards pending proxy introspection and old replies", a
   const client = new NmDbusClient({ busFactory: () => bus });
   const stop = await client.watchNmRestarts(() => {});
   const change = nmAppeared();
+  bus.emitMessage({ ...change, body: [change.body[0], "", ":1.41"] });
+  change.body[1] = ":1.41";
   let release;
   const stale = new Promise(resolve => { release = resolve; });
   let calls = 0;
@@ -271,6 +276,64 @@ test("owner replacement discards pending proxy introspection and old replies", a
   await assert.rejects(pending, { code: "network_manager_unavailable" });
   stop();
   client.close();
+});
+
+test("F2: invalid or superseded GetNameOwner cannot authorize a mutation", async () => {
+  const bus = new FakeWatchBus();
+  const client = new NmDbusClient({ busFactory: () => bus });
+  const stop = await client.watchNmRestarts(() => {});
+  const destinations = [];
+  bus.getProxyObject = owner => {
+    destinations.push(owner);
+    return { getInterface: () => ({ Delete() {} }) };
+  };
+  const call = bus.call.bind(bus);
+  const [name] = nmAppeared().body;
+  for (const bad of [{ sender: ":1.43" }, { body: [name] }, { body: [""] }, { signature: "o" }]) {
+    bus.call = async () => ({ ...ownerReply(), ...bad });
+    await assert.rejects(client.deleteConnection("/Settings/1"), { code: "network_manager_unavailable" });
+  }
+  let release;
+  bus.call = () => new Promise(resolve => { release = resolve; });
+  const pending = client.deleteConnection("/Settings/1");
+  bus.emitMessage({ ...nmAppeared(), body: [name, ":1.41", ":1.42"] });
+  release(ownerReply());
+  await assert.rejects(pending, { code: "network_manager_unavailable" });
+  bus.call = call;
+  await client.deleteConnection("/Settings/1");
+  assert.deepEqual(destinations, [":1.42"]);
+  stop();
+  client.close();
+});
+
+test("F2: replacement before dispatch cancels all four mutations on warm proxies", async () => {
+  const bus = new FakeWatchBus();
+  const client = new NmDbusClient({ busFactory: () => bus });
+  const sent = [];
+  bus.getProxyObject = destination => ({ getInterface: () => ({
+    Delete: () => sent.push([destination, "Delete"]),
+    ActivateConnection: () => sent.push([destination, "ActivateConnection"]),
+    DeactivateConnection: () => sent.push([destination, "DeactivateConnection"]),
+    AddConnection2: () => { sent.push([destination, "AddConnection2"]); return ["/Settings/1", {}]; },
+  }) });
+  const stop = await client.watchNmRestarts(() => {});
+  const [name] = nmAppeared().body;
+  const actions = [
+    () => client.deleteConnection("/Settings/1"), () => client.activateConnection("/Settings/1", "/D"),
+    () => client.deactivateConnection("/Active"), () => client.addConnection2({}, 0),
+  ];
+  let owner = 41;
+  bus.emitMessage({ ...nmAppeared(), body: [name, "", ":1.41"] });
+  for (const action of actions) {
+    await action();
+    const pending = client.withCurrentOwner(action);
+    bus.emitMessage({ ...nmAppeared(), body: [name, ":1." + owner, ":1." + ++owner] });
+    await assert.rejects(pending, { code: "network_manager_unavailable" });
+  }
+  stop();
+  client.close();
+  assert.deepEqual(sent, [[":1.41", "Delete"], [":1.42", "ActivateConnection"],
+    [":1.43", "DeactivateConnection"], [":1.44", "AddConnection2"]]);
 });
 
 test("owner loss blocks calls and stale cleanup cannot target a replacement owner", async () => {
