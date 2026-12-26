@@ -71,22 +71,65 @@ test("D10: private D-Bus delivers genuine NM owner changes only", {
   assert.equal(changes.length, 4);
 });
 
-test("F2: a Delete delayed in transport cannot follow the NM name to a new owner", {
-  skip: process.platform !== "linux", timeout: 15000,
-}, async t => {
+async function profileBus(t) {
   const [watch, a, b] = await privateBus(t);
   const name = "org.freedesktop.NetworkManager";
   const path = "/Settings/1";
   const received = [];
   class Profile extends dbus.interface.Interface {
     constructor(id) { super(name + ".Settings.Connection"); this.id = id; }
+    GetSettings() { return { connection: { id: new dbus.Variant("s", this.id) } }; }
     Delete() { received.push(this.id); }
   }
-  Profile.configureMembers({ methods: { Delete: { inSignature: "", outSignature: "" } } });
+  Profile.configureMembers({ methods: {
+    GetSettings: { inSignature: "", outSignature: "a{sa{sv}}" },
+    Delete: { inSignature: "", outSignature: "" },
+  } });
   a.export(path, new Profile("a"));
   b.export(path, new Profile("b"));
   await a.requestName(name, dbus.NameFlag.ALLOW_REPLACEMENT | dbus.NameFlag.DO_NOT_QUEUE);
   const client = new NmDbusClient({ busFactory: () => watch });
+  return { watch, a, b, name, path, received, client };
+}
+
+for (const disconnect of [true, false]) {
+  test(`F3: retry after missed replacement, old owner ${disconnect ? "disconnected" : "still reachable"}`, {
+    skip: process.platform !== "linux", timeout: 15000,
+  }, async t => {
+    const { watch, a, b, name, path, received, client } = await profileBus(t);
+    const call = watch.call.bind(watch);
+    watch.call = message => {
+      if (message.member === "AddMatch") throw new Error("first AddMatch failed");
+      return call(message);
+    };
+    const changes = [];
+    const subscribe = () => client.watchNmRestarts(change => changes.push(change));
+    await assert.rejects(subscribe(), { code: "network_manager_unavailable" });
+    watch.call = call;
+    assert.equal((await client.getProfileSettings(path)).connection.id, "a");
+    const oldOwner = a.name;
+    if (disconnect) {
+      a.disconnect();
+      const driver = "org.freedesktop.DBus";
+      while ((await b.call(new dbus.Message({
+        destination: driver, path: "/org/freedesktop/DBus", interface: driver,
+        member: "NameHasOwner", signature: "s", body: [oldOwner],
+      }))).body[0]) { /* wait for the driver to observe the disconnect */ }
+    }
+    await b.requestName(name, dbus.NameFlag.REPLACE_EXISTING | dbus.NameFlag.DO_NOT_QUEUE);
+    const stop = await subscribe();
+    const settings = await client.getProfileSettings(path);
+    await client.deleteConnection(path);
+    assert.deepEqual([settings.connection.id, received], ["b", ["b"]]);
+    assert.deepEqual(changes, [{ oldOwner, newOwner: b.name }]);
+    stop();
+  });
+}
+
+test("F2: a Delete delayed in transport cannot follow the NM name to a new owner", {
+  skip: process.platform !== "linux", timeout: 15000,
+}, async t => {
+  const { watch, a, b, name, path, received, client } = await profileBus(t);
   let replaced;
   const changed = new Promise(resolve => { replaced = resolve; });
   const stop = await client.watchNmRestarts(() => replaced());

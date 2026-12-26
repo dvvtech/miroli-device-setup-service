@@ -135,6 +135,9 @@ export class NmDbusClient {
   #proxies = new Map();
   #owner = null;
   #ownerLost = false;
+  // Reads may probe readiness after AddMatch fails. Writes must wait for
+  // a verified subscription, and the retry must not serve cached reads.
+  #watchGap = false;
   #ownerScope = new AsyncLocalStorage();
   // Active watchNmRestarts entries { bus, handler, active, registered,
   // holdsMatch, matchReleased }, plus per-bus match state for the shared
@@ -182,6 +185,7 @@ export class NmDbusClient {
     this.#proxies = new Map();
     this.#owner = null;
     this.#ownerLost = false;
+    this.#watchGap = false;
     // Best-effort teardown of every NameOwnerChanged watch on the old
     // bus: handlers are removed locally and, for registrations that
     // completed, RemoveMatch is sent before disconnecting. A watch
@@ -369,6 +373,16 @@ export class NmDbusClient {
     throw new Error(`D-Bus bus object cannot issue ${member}`);
   }
 
+  async #getNameOwner(bus) {
+    const reply = await this.#callBusDriver(bus, "GetNameOwner", NM);
+    const owner = reply?.body?.[0];
+    if (reply?.sender !== "org.freedesktop.DBus" || reply.signature !== "s"
+      || !Array.isArray(reply.body) || reply.body.length !== 1 || !owner || !isOwnerName(owner)) {
+      throw new NmDbusUnavailableError("NetworkManager owner unavailable");
+    }
+    return owner;
+  }
+
   async #proxy(path) {
     const key = String(path);
     const proxies = this.#proxies;
@@ -378,11 +392,8 @@ export class NmDbusClient {
         // The name may already be owned when the watch starts. Bind reads
         // and writes to the same unique destination, never the movable alias.
         if (!this.#owner) {
-          const reply = await this.#callBusDriver(bus, "GetNameOwner", NM);
-          const owner = reply?.body?.[0];
-          if (proxies !== this.#proxies || reply?.sender !== "org.freedesktop.DBus"
-            || reply.signature !== "s" || !Array.isArray(reply.body) || reply.body.length !== 1
-            || !owner || !isOwnerName(owner) || (this.#owner && this.#owner !== owner)) {
+          const owner = await this.#getNameOwner(bus);
+          if (proxies !== this.#proxies || (this.#owner && this.#owner !== owner)) {
             throw new NmDbusUnavailableError("NetworkManager owner unavailable or changed");
           }
           this.#owner = owner;
@@ -411,10 +422,12 @@ export class NmDbusClient {
   /** Normalize D-Bus failures and reject calls spanning an owner change. */
   async #guarded(label, operation) {
     const proxies = this.#ownerScope.getStore() ?? this.#proxies;
+    const stale = () => this.#ownerLost || proxies !== this.#proxies
+      || (this.#watchGap && this.#nmWatches.size > 0);
     try {
-      if (this.#ownerLost || proxies !== this.#proxies) throw new NmDbusUnavailableError("NetworkManager owner changed");
+      if (stale()) throw new NmDbusUnavailableError("NetworkManager owner changed");
       const result = await operation(proxies);
-      if (proxies !== this.#proxies) throw new NmDbusUnavailableError("NetworkManager owner changed");
+      if (stale()) throw new NmDbusUnavailableError("NetworkManager owner changed");
       return result;
     } catch (error) {
       if (error instanceof NmDbusUnavailableError) throw error;
@@ -470,6 +483,13 @@ export class NmDbusClient {
       throw new NmDbusUnavailableError("NetworkManager restart watch is unavailable: bus cannot deliver messages");
     }
     const entry = { bus, handler: null, active: true, registered: false, holdsMatch: false, matchReleased: false };
+    const ownerChanged = (oldOwner, newOwner) => {
+      this.#proxies = new Map();
+      this.#owner = newOwner || null;
+      this.#ownerLost = newOwner === "";
+      this.#watchGap = false;
+      this.#ownerScope.exit(() => callback({ oldOwner, newOwner }));
+    };
     entry.handler = (message) => {
       if (!entry.active || !entry.registered) return;
       // AddMatch is a routing rule, not authentication. Directed signals
@@ -482,11 +502,10 @@ export class NmDbusClient {
       if (name !== NM || !isOwnerName(oldOwner) || !isOwnerName(newOwner) || oldOwner === newOwner) return;
       // Keep the daemon subscription live across loss and reacquisition.
       // Outstanding reads and late introspection belong to the old map.
-      this.#proxies = new Map();
-      this.#owner = newOwner || null;
-      this.#ownerLost = newOwner === "";
-      this.#ownerScope.exit(() => callback({ oldOwner, newOwner }));
+      ownerChanged(oldOwner, newOwner);
     };
+    const first = this.#nmWatches.size === 0;
+    if (first && (this.#owner || this.#ownerLost)) this.#watchGap = true;
     bus.on("message", entry.handler);
     this.#nmWatches.add(entry);
     try {
@@ -499,6 +518,7 @@ export class NmDbusClient {
       entry.holdsMatch = false;
       this.#removeBusMessageHandler(bus, entry.handler);
       this.#nmWatches.delete(entry);
+      if (entry.bus === this.#bus) this.#watchGap = true;
       throw new NmDbusUnavailableError(
         "NetworkManager restart watch registration (AddMatch) failed", { cause: error },
       );
@@ -514,6 +534,36 @@ export class NmDbusClient {
       return () => {};
     }
     entry.registered = true;
+    // AddMatch cannot replay changes missed while unsubscribed. Listen first:
+    // a concurrent authenticated signal retires this map and wins over the probe.
+    if (this.#watchGap || (first && this.#owner)) {
+      this.#watchGap = true;
+      const proxies = this.#proxies;
+      let owner;
+      try {
+        owner = await this.#getNameOwner(bus);
+      } catch (error) {
+        if (error?.type === "org.freedesktop.DBus.Error.NameHasNoOwner"
+          && error.reply?.sender === "org.freedesktop.DBus") {
+          owner = "";
+        } else if (entry.active && proxies === this.#proxies) {
+          this.#teardownNmWatch(entry);
+          if (this.#owner) ownerChanged(this.#owner, "");
+          this.#watchGap = true;
+          throw new NmDbusUnavailableError("NetworkManager owner verification failed", { cause: error });
+        }
+      }
+      if (entry.active && proxies === this.#proxies) {
+        this.#watchGap = false;
+        const previous = this.#owner ?? "";
+        if ((previous || this.#ownerLost) && previous !== owner) {
+          ownerChanged(previous, owner);
+        } else {
+          this.#owner = owner || null;
+          this.#ownerLost = !owner;
+        }
+      }
+    }
     return () => this.#teardownNmWatch(entry);
   }
 
@@ -604,7 +654,7 @@ export class NmDbusClient {
   #mutate(label, path, iface, send) {
     return this.#guarded(label, async proxies => {
       const target = await this.#interface(path, iface);
-      if (proxies !== this.#proxies || !this.#owner) {
+      if (this.#watchGap || proxies !== this.#proxies || !this.#owner) {
         throw new NmDbusUnavailableError("NetworkManager owner changed");
       }
       return send(target);

@@ -458,11 +458,109 @@ test("4K-F watch: a failed initial AddMatch leaves no active subscription; the n
 
   bus.addMatchError = null; // bus recovers: next real opportunity retries
   const unsubscribe = await client.watchNmRestarts(() => { calls += 1; });
-  assert.deepEqual(bus.members(), ["AddMatch", "AddMatch"], "retry issues a fresh AddMatch");
+  assert.deepEqual(bus.members(), ["AddMatch", "AddMatch", "GetNameOwner"], "retry verifies the owner after AddMatch");
   bus.emitMessage(nmAppeared());
   assert.equal(calls, 1, "retried subscription is live");
   unsubscribe();
-  assert.deepEqual(bus.members(), ["AddMatch", "AddMatch", "RemoveMatch"]);
+  assert.deepEqual(bus.members(), ["AddMatch", "AddMatch", "GetNameOwner", "RemoveMatch"]);
+});
+
+test("F3: missed replacement invalidates the adapter and reconciles on the new owner", { timeout: 3000 }, async t => {
+  const bus = new FakeWatchBus();
+  const client = new NmDbusClient({ busFactory: () => bus });
+  const adapter = new NetworkManagerDbusAdapter({ client });
+  t.after(() => adapter.close());
+  const events = [];
+  bus.getProxyObject = owner => ({ getInterface: () => ({
+    Get: (_, property) => property === "Version" ? owner : [],
+    GetDevices: () => { events.push(owner); return ["/D"]; },
+    GetAll: () => ({ DeviceType: 2, Interface: "wlan0" }),
+    ListConnections: () => [],
+  }) });
+  bus.addMatchError = new Error("offline");
+  adapter.startNmRestartWatch();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(await client.getVersion(), ":1.41");
+  const settled = new Promise(resolve => adapter.setOnNmRecoverySettled(resolve, () => events.push("invalidated")));
+  bus.addMatchError = null;
+  const call = bus.call.bind(bus);
+  bus.call = msg => msg.member === "GetNameOwner" ? { ...ownerReply(), body: [":1.42"] } : call(msg);
+  adapter.startNmRestartWatch();
+  assert.equal((await settled).action, "idle");
+  assert.deepEqual(events, ["invalidated", ":1.42"]);
+  assert.equal((await adapter.getFacts()).nmGeneration, 1);
+});
+
+test("F3: retry blocks stale operations and a concurrent signal supersedes the owner probe", async () => {
+  const bus = new FakeWatchBus();
+  const client = new NmDbusClient({ busFactory: () => bus });
+  const changes = [], deletes = [];
+  const subscribe = () => client.watchNmRestarts(change => changes.push(change));
+  bus.getProxyObject = owner => ({ getInterface: () => ({
+    Get: () => owner, Delete: () => deletes.push(owner),
+  }) });
+  bus.addMatchError = new Error("offline");
+  await assert.rejects(subscribe(), { code: "network_manager_unavailable" });
+  assert.equal(await client.getVersion(), ":1.41");
+  await assert.rejects(client.deleteConnection("/Settings/1"), { code: "network_manager_unavailable" });
+  bus.addMatchError = null;
+  const call = bus.call.bind(bus);
+  let release;
+  bus.call = msg => msg.member === "GetNameOwner"
+    ? new Promise(resolve => { release = resolve; }) : call(msg);
+  const retry = subscribe();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(typeof release, "function");
+  await assert.rejects(client.getVersion(), { code: "network_manager_unavailable" });
+  await assert.rejects(client.deleteConnection("/Settings/1"), { code: "network_manager_unavailable" });
+  const signal = nmAppeared();
+  bus.emitMessage({ ...signal, body: [signal.body[0], ":1.42", ":1.43"] });
+  release({ ...ownerReply(), body: [":1.42"] });
+  const stop = await retry;
+  assert.deepEqual(changes, [{ oldOwner: ":1.42", newOwner: ":1.43" }]);
+  assert.equal(await client.getVersion(), ":1.43");
+  await client.deleteConnection("/Settings/1");
+  assert.deepEqual(deletes, [":1.43"]);
+  stop();
+});
+
+test("F3: confirmed absence invalidates the old owner and keeps the match live", async () => {
+  const bus = new FakeWatchBus();
+  const client = new NmDbusClient({ busFactory: () => bus });
+  bus.getProxyObject = owner => ({ getInterface: () => ({ Get: () => owner }) });
+  assert.equal(await client.getVersion(), ":1.41");
+  const call = bus.call.bind(bus);
+  bus.call = async msg => {
+    if (msg.member !== "GetNameOwner") return call(msg);
+    throw Object.assign(new Error("absent"), {
+      type: "org.freedesktop.DBus.Error.NameHasNoOwner", reply: { sender: "org.freedesktop.DBus" },
+    });
+  };
+  const changes = [];
+  const stop = await client.watchNmRestarts(change => changes.push(change));
+  await assert.rejects(client.getVersion(), { code: "network_manager_unavailable" });
+  bus.emitMessage(nmAppeared());
+  assert.equal(await client.getVersion(), ":1.42");
+  assert.deepEqual(changes, [{ oldOwner: ":1.41", newOwner: "" }, { oldOwner: "", newOwner: ":1.42" }]);
+  stop();
+});
+
+test("F3: failed owner verification invalidates cached facts and permits a clean retry", async () => {
+  const bus = new FakeWatchBus();
+  const client = new NmDbusClient({ busFactory: () => bus });
+  const changes = [];
+  const subscribe = () => client.watchNmRestarts(change => changes.push(change));
+  bus.getProxyObject = owner => ({ getInterface: () => ({ Get: () => owner }) });
+  assert.equal(await client.getVersion(), ":1.41");
+  const call = bus.call.bind(bus);
+  bus.call = msg => msg.member === "GetNameOwner" ? {} : call(msg);
+  await assert.rejects(subscribe(), { code: "network_manager_unavailable" });
+  await assert.rejects(client.getVersion(), { code: "network_manager_unavailable" });
+  bus.call = call;
+  const stop = await subscribe();
+  assert.equal(await client.getVersion(), ":1.41");
+  assert.deepEqual(changes, [{ oldOwner: ":1.41", newOwner: "" }, { oldOwner: "", newOwner: ":1.41" }]);
+  stop();
 });
 
 test("4K-F watch: two parallel installs share one AddMatch and a correct refcount", async () => {
